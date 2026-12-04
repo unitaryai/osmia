@@ -2311,7 +2311,7 @@ The controller logs list every available state in your workspace if the name doe
 <p><strong>The webhook is not triggering.</strong>
 - Confirm port 8081 is reachable from Shortcut's servers.
 - Confirm the webhook secret in Shortcut matches <code>webhook.shortcut.secret</code> in your config.
-- Check controller logs for <code>"shortcut webhook signature mismatch"</code>.</p>
+- Check controller logs for <code>"invalid shortcut webhook signature"</code> or <code>"shortcut webhook secret not configured"</code>.</p>
 <p><strong>No Slack message received.</strong>
 - Confirm the bot is invited to the channel (<code>/invite @Osmia</code>).
 - Verify the channel ID (<code>C0XXXXXXXXX</code>) is correct, not the channel name.

@@ -1894,8 +1894,8 @@ reconciles. Each source has its own endpoint under <code>/webhooks/</code>:</p>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>POST /webhooks/incident-io
 </code></pre></div>
 <p>Every endpoint validates a signature or token before processing the request
-body, with two exceptions: Shortcut checks its signature only when a secret is
-configured, and the generic endpoint depends on its <code>auth_mode</code>. See <a href="webhooks/">Webhook API</a> for the
+body. The generic endpoint is the exception: its check depends on its
+<code>auth_mode</code>. See <a href="webhooks/">Webhook API</a> for the
 full reference.</p>
 <h2 id="plugin-grpc-api">Plugin gRPC API<a class="headerlink" href="#plugin-grpc-api" title="Permanent link">&para;</a></h2>
 <p>All plugin interfaces are defined as protobuf services in <code>proto/</code>, which is

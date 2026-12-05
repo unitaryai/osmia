@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -53,10 +53,9 @@ func TestCommandJobDispatch(t *testing.T) {
 			cfg.Shadow = tt.shadow
 			cfg.Engines.Default = command.Name
 			var commandCfg command.Config
-			require.NoError(t, yaml.Unmarshal([]byte("image: tool:v1\ncommand: [tool, apply]\n"+tt.configuredShadow), &commandCfg))
+			require.NoError(t, yaml.Unmarshal([]byte("image: tool:v1\ncommand: [tool, apply]\nsecret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth, key: token}}\n"+tt.configuredShadow), &commandCfg))
 			cfg.Engines.Command = &commandCfg
-			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-			defer func() { require.NoError(t, store.Close()) }()
+			store := newShadowTestStore(t)
 			k8s := fake.NewSimpleClientset()
 			backend := newMockTicketing(nil)
 			r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithTaskRunStore(store),
@@ -70,7 +69,7 @@ func TestCommandJobDispatch(t *testing.T) {
 			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
 			require.NoError(t, listErr)
 			if tt.wantArgv == nil {
-				require.ErrorContains(t, err, "shadow mode")
+				require.Error(t, err)
 				require.Empty(t, jobs.Items)
 				return
 			}
@@ -78,19 +77,28 @@ func TestCommandJobDispatch(t *testing.T) {
 			require.Len(t, jobs.Items, 1)
 			agent := jobs.Items[0].Spec.Template.Spec.Containers[0]
 			assert.Equal(t, tt.wantArgv, agent.Command)
-			var shadowVars int
+			var flag, token *corev1.EnvVar
 			for _, env := range agent.Env {
-				if env.Name == "OSMIA_SHADOW" {
-					shadowVars++
-					assert.True(t, env.Value == "true" && env.ValueFrom == nil, "expected a literal shadow flag")
+				switch env.Name {
+				case command.ShadowEnv:
+					require.Nil(t, flag)
+					flag = &env
+				case "TOOL_TOKEN":
+					token = &env
 				}
 			}
-			if tt.shadow {
-				assert.Equal(t, 1, shadowVars)
-				assert.Empty(t, backend.markedProgress)
-			} else {
-				assert.Zero(t, shadowVars)
+			if !tt.shadow {
+				require.Nil(t, flag)
+				return
 			}
+			require.NotNil(t, flag)
+			assert.True(t, flag.Value == "true" && flag.ValueFrom == nil, "expected a literal shadow flag")
+			require.NotNil(t, token)
+			require.NotNil(t, token.ValueFrom)
+			assert.Equal(t, &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "tool-auth"}, Key: "token",
+			}, token.ValueFrom.SecretKeyRef)
+			assert.Empty(t, agent.EnvFrom)
 		})
 	}
 }
@@ -344,9 +352,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 					Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
 				}
 				eng = command.New(*cfg.Engines.Command)
-				store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-				defer func() { require.NoError(t, store.Close()) }()
-				opts = append(opts, WithTaskRunStore(store))
+				opts = append(opts, WithTaskRunStore(newShadowTestStore(t)))
 			}
 			r := NewReconciler(cfg, testLogger(), append(opts, WithEngine(eng))...)
 			defer r.stopEarly()

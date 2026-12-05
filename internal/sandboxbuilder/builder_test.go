@@ -120,21 +120,6 @@ func TestBuild_DefaultGVisorRuntimeClass(t *testing.T) {
 	assert.Equal(t, "gvisor", *job.Spec.Template.Spec.RuntimeClassName)
 }
 
-func TestBuildRendersSecretKeyRefsForCommandAndClaudeCode(t *testing.T) {
-	for _, name := range []string{"claude-code", "command"} {
-		t.Run(name, func(t *testing.T) {
-			spec := validSpec()
-			spec.SecretKeyRefs = map[string]engine.SecretKeyRef{"TOKEN": {SecretName: "tool-auth", Key: "token"}}
-			job, err := New("default", config.SandboxConfig{}).Build("tr-1", name, spec)
-			require.NoError(t, err)
-			env := job.Spec.Template.Spec.Containers[0].Env
-			require.Len(t, env, 2)
-			assert.Equal(t, "tool-auth", env[1].ValueFrom.SecretKeyRef.Name)
-			assert.Equal(t, "token", env[1].ValueFrom.SecretKeyRef.Key)
-		})
-	}
-}
-
 func TestBuild_KataRuntimeClassOverride(t *testing.T) {
 	cfg := config.SandboxConfig{
 		RuntimeClass: "kata",

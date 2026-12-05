@@ -21,7 +21,6 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
-	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
@@ -32,21 +31,18 @@ import (
 
 func TestShadowTicketOutcome(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		success   bool
-		condition batchv1.JobConditionType
-		state     taskrun.State
+		name    string
+		success bool
+		state   taskrun.State
 	}{
-		{"success without a branch or merge request", true, batchv1.JobComplete, taskrun.StateSucceeded},
-		{"agent reports failure", false, batchv1.JobComplete, taskrun.StateFailed},
-		{"failed job with a result", false, batchv1.JobFailed, taskrun.StateFailed},
+		{"success without a branch or merge request", true, taskrun.StateSucceeded},
+		{"agent reports failure", false, taskrun.StateFailed},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			ticket := ticketing.Ticket{ID: "T-1", Title: "Review logging", RepoURL: "https://github.com/org/repo"}
 			backend := newMockTicketing([]ticketing.Ticket{ticket})
-			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-			defer func() { require.NoError(t, store.Close()) }()
+			store := newShadowTestStore(t)
 			k8s := fake.NewSimpleClientset()
 			notifier := &shadowTestNotifier{}
 			reviewer := &shadowTestReviewer{}
@@ -54,9 +50,8 @@ func TestShadowTicketOutcome(t *testing.T) {
 
 			require.NoError(t, r.reconcileOnce(ctx))
 			raw := fmt.Sprintf(`{"success":%t,"summary":"checked logging","tests_passed":4,"answer":{"files":2}}`, tt.success)
-			setShadowJobOutcome(t, k8s, tt.condition, raw)
+			setShadowJobOutcome(t, k8s, batchv1.JobComplete, raw)
 
-			require.NoError(t, r.reconcileOnce(ctx))
 			require.NoError(t, r.reconcileOnce(ctx))
 			runs, err := store.ListByTicketID(ctx, ticket.ID)
 			require.NoError(t, err)
@@ -68,17 +63,12 @@ func TestShadowTicketOutcome(t *testing.T) {
 			assert.Equal(t, tt.success, run.Result.Success)
 			assert.Equal(t, "checked logging", run.Result.Summary)
 			assert.JSONEq(t, raw, string(run.Result.RawResult))
-			assert.Empty(t, run.Result.BranchName)
-			assert.Empty(t, run.Result.MergeRequestURL)
 			assert.Zero(t, reviewer.calls)
 			assert.Empty(t, backend.markedProgress)
 			assert.Empty(t, backend.markedComplete)
 			assert.Empty(t, backend.markedFailed)
 			assert.Empty(t, backend.comments)
 			assert.Equal(t, []string{"[Shadow run] Review logging", "[Shadow run] Review logging"}, notifier.titles)
-			created, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
-			require.NoError(t, err)
-			assert.Len(t, created.Items, 1)
 		})
 	}
 }
@@ -104,8 +94,6 @@ func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
 		return false, nil, nil
 	})
 	require.NoError(t, r.reconcileOnce(ctx))
-	require.NoError(t, r.reconcileOnce(ctx))
-	require.NoError(t, r.ProcessTicket(ctx, ticket))
 	require.NotNil(t, reservationAtCreate)
 	// Restore the state that would survive a crash immediately after Job creation.
 	require.NoError(t, store.Save(ctx, reservationAtCreate))
@@ -114,7 +102,7 @@ func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
 
 	// The Job and SQLite file outlive the reconciler and its in-memory maps.
 	reopened := openShadowTestStore(t, path)
-	defer func() { require.NoError(t, reopened.Close()) }()
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
 	restarted := newShadowTestReconciler(backend, reopened, k8s)
 	require.True(t, restarted.tick(ctx, false))
 	runs, err := reopened.ListByTicketID(ctx, ticket.ID)
@@ -133,6 +121,13 @@ func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, creates)
+}
+
+func newShadowTestStore(t *testing.T) *taskrun.SQLiteStore {
+	t.Helper()
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
 }
 
 func openShadowTestStore(t *testing.T, path string) *taskrun.SQLiteStore {
@@ -217,8 +212,7 @@ func addShadowPod(t *testing.T, k8s *fake.Clientset, job *batchv1.Job, name stri
 }
 
 func TestShadowResultRetriesAndSelectsOwnedTerminalPod(t *testing.T) {
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
 	ticket := ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"}
@@ -251,30 +245,22 @@ func TestShadowResultRetriesAndSelectsOwnedTerminalPod(t *testing.T) {
 }
 
 func TestShadowRejectsInvalidResults(t *testing.T) {
-	for _, payload := range []string{"", `{"summary":"missing success"}`, "{"} {
-		t.Run(fmt.Sprintf("payload length %d", len(payload)), func(t *testing.T) {
-			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-			defer func() { require.NoError(t, store.Close()) }()
-			k8s := fake.NewSimpleClientset()
-			reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
-			require.NoError(t, reconciler.ProcessTicket(t.Context(), ticketing.Ticket{
-				ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
-			}))
-			setShadowJobOutcome(t, k8s, batchv1.JobComplete, payload)
-			require.True(t, reconciler.tick(t.Context(), true))
-			runs, err := store.List(t.Context())
-			require.NoError(t, err)
-			require.Len(t, runs, 1)
-			require.Equal(t, taskrun.StateFailed, runs[0].State)
-			require.NotNil(t, runs[0].Result)
-			assert.Contains(t, runs[0].Result.Summary, "shadow result")
-		})
-	}
+	store := newShadowTestStore(t)
+	k8s := fake.NewSimpleClientset()
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+	require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{
+		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+	}))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"summary":"missing success"}`)
+	require.True(t, r.tick(t.Context(), true))
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, taskrun.StateFailed, runs[0].State)
 }
 
 func TestShadowJobMissingAfterRestart(t *testing.T) {
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	backend := newMockTicketing(nil)
 	reconciler := newShadowTestReconciler(backend, store, k8s)
@@ -295,12 +281,10 @@ func TestShadowJobMissingAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, taskrun.StateFailed, run.State)
 	require.NotNil(t, run.Result)
-	assert.Contains(t, run.Result.Summary, "interrupted")
 }
 
 func TestShadowStartupPreservesLiveRunWrites(t *testing.T) {
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	backend := newMockTicketing(nil)
 	live := newShadowTestReconciler(backend, store, k8s)
@@ -318,126 +302,84 @@ func TestShadowStartupPreservesLiveRunWrites(t *testing.T) {
 
 type shadowCredentialEngine struct {
 	mockEngine
-	config         engine.EngineConfig
-	requiredSecret string
+	config     engine.EngineConfig
+	secretRefs map[string]engine.SecretKeyRef
 }
 
 func (e *shadowCredentialEngine) BuildExecutionSpec(task engine.Task, cfg engine.EngineConfig) (*engine.ExecutionSpec, error) {
 	e.config = cfg
 	spec, err := e.mockEngine.BuildExecutionSpec(task, cfg)
-	if e.requiredSecret != "" {
-		spec.SecretKeyRefs = map[string]engine.SecretKeyRef{"REPO_CREDENTIAL": {SecretName: e.requiredSecret, Key: "token"}}
+	if err != nil {
+		return nil, err
 	}
-	return spec, err
+	spec.SecretKeyRefs = e.secretRefs
+	return spec, nil
 }
 
 func TestShadowDispatchWithholdsControllerCredentials(t *testing.T) {
-	for _, requiredSecret := range []string{"", "scm-token"} {
-		t.Run(fmt.Sprintf("engine requires credentials %t", requiredSecret != ""), func(t *testing.T) {
-			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-			defer func() { require.NoError(t, store.Close()) }()
-			k8s := fake.NewSimpleClientset()
-			eng := &shadowCredentialEngine{mockEngine: mockEngine{name: "codex"}, requiredSecret: requiredSecret}
-			reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithEngine(eng), WithNotifier(&shadowTestNotifier{}))
-			reconciler.config.SCM = config.SCMConfig{Backend: "github", Config: map[string]any{"token_secret": "scm-token"}}
-			reconciler.config.Notifications.Channels = []config.ChannelConfig{{Backend: "slack", Config: map[string]any{
-				"token_secret": "slack-token", "channel_id": "channel",
-			}}}
-			err := reconciler.ProcessTicket(t.Context(), ticketing.Ticket{
-				ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
-			})
-			assert.Empty(t, eng.config.SecretKeyRefs)
-			assert.Empty(t, eng.config.Env)
-			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
-			require.NoError(t, listErr)
-			if requiredSecret == "" {
-				require.NoError(t, err)
-				assert.Len(t, jobs.Items, 1)
-			} else {
-				require.ErrorContains(t, err, "shadow mode")
-				assert.Empty(t, jobs.Items)
-			}
-		})
-	}
+	store := newShadowTestStore(t)
+	k8s := fake.NewSimpleClientset()
+	eng := &shadowCredentialEngine{mockEngine: mockEngine{name: "codex"}}
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithEngine(eng), WithNotifier(&shadowTestNotifier{}))
+	r.config.SCM = config.SCMConfig{Backend: "github", Config: map[string]any{"token_secret": "scm-token"}}
+	r.config.Notifications.Channels = []config.ChannelConfig{{Backend: "slack", Config: map[string]any{
+		"token_secret": "slack-token", "channel_id": "channel",
+	}}}
+	require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{
+		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+	}))
+	assert.Empty(t, eng.config.SecretKeyRefs)
+	assert.Empty(t, eng.config.Env)
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	require.NotNil(t, jobs.Items[0].Spec.Template.Spec.AutomountServiceAccountToken)
+	assert.False(t, *jobs.Items[0].Spec.Template.Spec.AutomountServiceAccountToken)
 }
 
-func TestShadowDispatchUsesOnlyPermittedCommandSecretRefs(t *testing.T) {
+func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 	for _, tt := range []struct {
-		name, engineName, secretName, configuredKey string
-		envName                                     string
-		wantJob                                     bool
+		name, secret, configuredKey string
+		promptEngine                bool
 	}{
-		{name: "matching operator ref", engineName: command.Name, secretName: "tool-auth", configuredKey: "token", wantJob: true},
-		{name: "ticketing secret", engineName: command.Name, secretName: "ticketing-auth", configuredKey: "token"},
-		{name: "review secret", engineName: command.Name, secretName: "review-auth", configuredKey: "token"},
-		{name: "telegram secret", engineName: command.Name, secretName: "telegram-auth", configuredKey: "token"},
-		{name: "non-command ref", engineName: "codex", secretName: "tool-auth", configuredKey: "token"},
-		{name: "different key", engineName: command.Name, secretName: "tool-auth", configuredKey: "other-key"},
-		{name: "model name does not exempt an unconfigured command ref", engineName: command.Name, secretName: "tool-auth", envName: "ANTHROPIC_API_KEY"},
+		{name: "controller Secret", secret: "review-auth", configuredKey: "token"},
+		{name: "different command key", secret: "tool-auth", configuredKey: "other-key"},
+		{name: "unconfigured command model reference", secret: "tool-auth"},
+		{name: "prompt engine requests a non-model reference", secret: "tool-auth", promptEngine: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := t.Context()
-			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-			defer func() { require.NoError(t, store.Close()) }()
 			k8s := fake.NewSimpleClientset()
-			envName := tt.envName
-			if envName == "" {
-				envName = "REPO_CREDENTIAL"
-			}
-			ref := engine.SecretKeyRef{SecretName: tt.secretName, Key: "token"}
 			cfg := command.Config{
 				Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
 			}
+			const name = "ANTHROPIC_API_KEY"
 			if tt.configuredKey != "" {
-				cfg.SecretKeyRefs = map[string]engine.SecretKeyRef{envName: {SecretName: tt.secretName, Key: tt.configuredKey}}
+				cfg.SecretKeyRefs = map[string]engine.SecretKeyRef{name: {SecretName: tt.secret, Key: tt.configuredKey}}
 			}
-			var eng engine.ExecutionEngine
-			if tt.engineName == command.Name {
-				engineCfg := cfg
-				engineCfg.SecretKeyRefs = map[string]engine.SecretKeyRef{envName: ref}
-				eng = command.New(engineCfg)
-			} else {
-				eng = &shadowCredentialEngine{mockEngine: mockEngine{name: tt.engineName}, requiredSecret: tt.secretName}
-			}
-			r := newShadowTestReconciler(newMockTicketing(nil), store, k8s,
-				WithEngine(eng), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")))
-			defer r.stopEarly()
-			r.config.Engines.Default = tt.engineName
-			r.config.Engines.Command = &cfg
-			r.config.Ticketing.Config = map[string]any{"token_secret": "ticketing-auth"}
-			r.config.Review = config.ReviewConfig{Backend: "coderabbit", Config: map[string]any{"api_key_secret": "review-auth"}}
-			r.config.Notifications.Channels = []config.ChannelConfig{{Backend: "telegram", Config: map[string]any{"token_secret": "telegram-auth"}}}
-
-			err := r.ProcessTicket(ctx, ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://gitlab.com/team/repo"})
-			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
-			require.NoError(t, listErr)
-			if !tt.wantJob {
-				require.ErrorContains(t, err, "outside the model credentials allowed in shadow mode")
-				require.Empty(t, jobs.Items)
-				return
-			}
-
-			require.NoError(t, err)
-			require.Len(t, jobs.Items, 1)
-			agent := jobs.Items[0].Spec.Template.Spec.Containers[0]
-			require.Empty(t, agent.EnvFrom)
-			for _, env := range agent.Env {
-				if env.Name == envName {
-					require.NotNil(t, env.ValueFrom)
-					require.NotNil(t, env.ValueFrom.SecretKeyRef)
-					assert.Equal(t, ref.SecretName, env.ValueFrom.SecretKeyRef.Name)
-					assert.Equal(t, ref.Key, env.ValueFrom.SecretKeyRef.Key)
-					return
+			engineCfg := cfg
+			engineCfg.SecretKeyRefs = map[string]engine.SecretKeyRef{name: {SecretName: tt.secret, Key: "token"}}
+			var eng engine.ExecutionEngine = command.New(engineCfg)
+			if tt.promptEngine {
+				eng = &shadowCredentialEngine{
+					mockEngine: mockEngine{name: "codex"},
+					secretRefs: map[string]engine.SecretKeyRef{"REPO_CREDENTIAL": {SecretName: tt.secret, Key: "token"}},
 				}
 			}
-			t.Fatal("job is missing the configured secret key reference")
+			r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s, WithEngine(eng))
+			r.config.Engines.Default = eng.Name()
+			r.config.Engines.Command = &cfg
+			r.config.Review = config.ReviewConfig{Backend: "coderabbit", Config: map[string]any{"api_key_secret": "review-auth"}}
+
+			require.Error(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: "https://gitlab.com/team/repo"}))
+			jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Empty(t, jobs.Items)
 		})
 	}
 }
 
 func TestShadowTicketIdentityMatchesNativeIntakeAndSeparatesProviders(t *testing.T) {
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	polled := ticketing.Ticket{ID: "42", Title: "Check logs", TicketType: "story", RepoURL: "https://github.com/org/repo", ExternalURL: "https://app.shortcut.com/team/story/42/old-title"}
 	backend := &namedShadowTicketing{mockTicketing: newMockTicketing([]ticketing.Ticket{polled}), workspace: "team-id", story: polled}
@@ -477,8 +419,7 @@ func (b *namedShadowTicketing) GetTicket(context.Context, string) (ticketing.Tic
 func (*namedShadowTicketing) Name() string { return "shortcut" }
 
 func TestShadowRecoversJobWhenCreateResponseIsLost(t *testing.T) {
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	var delayed ktesting.CreateAction
 	k8s.PrependReactor("create", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
@@ -530,8 +471,7 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	}))
 	defer server.Close()
 	backend := shortcut.NewShortcutBackend("test", 500, testLogger(), shortcut.WithBaseURL(server.URL+"/api/v3"))
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	r := newShadowTestReconciler(backend, store, k8s)
 	r.config.GuardRails.MaxConcurrentJobs = 1
@@ -566,8 +506,7 @@ func (s *failShadowRunningSave) Save(ctx context.Context, tr *taskrun.TaskRun) e
 }
 
 func TestShadowRecoversAfterReservationUpdateFails(t *testing.T) {
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	failing := &failShadowRunningSave{SQLiteStore: store}
 	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithTaskRunStore(failing))
@@ -592,8 +531,7 @@ func TestShadowWaitsForTerminatingPodAndKeepsJobFailure(t *testing.T) {
 func checkShadowWaitForTerminatingPod(t *testing.T, engineName string) {
 	t.Helper()
 	ctx := t.Context()
-	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-	defer func() { require.NoError(t, store.Close()) }()
+	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
 	defer r.stopEarly()

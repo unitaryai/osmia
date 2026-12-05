@@ -315,15 +315,7 @@ func WithSessionStore(s engine.SessionStore) ReconcilerOption {
 // that behaviour is unchanged when the real engine is unavailable.
 var claudeCodeAPIKeyKeyCandidates = []string{"ANTHROPIC_API_KEY", "api_key"}
 
-// baseEngineConfig returns an EngineConfig pre-populated with the fields that
-// are common across all job creation sites: timeout, image, secret refs, env,
-// and the API key secret name resolved from the engine's auth config.
-//
-// The API key secret/key merge only applies to engines that declare
-// engine.CredentialHints (currently only claude-code, falling back to its
-// defaults if the registered engine instance doesn't implement the
-// interface) so that engines without hints keep their pre-existing
-// behaviour of relying on SecretEnv in BuildExecutionSpec instead.
+// baseEngineConfig adds live SCM and Slack configuration to the model settings.
 func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) engine.EngineConfig {
 	cfg := r.modelEngineConfig(ctx, engineName)
 	if engineName == command.Name {
@@ -629,20 +621,18 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 		return fmt.Errorf("no ticketing backend configured")
 	}
 
-	if r.config.Shadow {
-		if paged, ok := r.ticketing.(ticketing.ReadyTicketVisitor); ok {
-			r.drainReviewFollowUps(ctx)
-			if err := paged.VisitReadyTickets(ctx, func(ticket ticketing.Ticket) bool {
-				if r.activeJobCount() >= maxConcurrent {
-					return false
-				}
-				r.processPolledTicket(ctx, ticket)
-				return r.activeJobCount() < maxConcurrent
-			}); err != nil {
-				return fmt.Errorf("polling ticket pages: %w", err)
+	if paged, ok := r.ticketing.(ticketing.ReadyTicketVisitor); r.config.Shadow && ok {
+		r.drainReviewFollowUps(ctx)
+		if err := paged.VisitReadyTickets(ctx, func(ticket ticketing.Ticket) bool {
+			if r.activeJobCount() >= maxConcurrent {
+				return false
 			}
-			return nil
+			r.processPolledTicket(ctx, ticket)
+			return r.activeJobCount() < maxConcurrent
+		}); err != nil {
+			return fmt.Errorf("polling ticket pages: %w", err)
 		}
+		return nil
 	}
 
 	tickets, err := r.ticketing.PollReadyTickets(ctx)
@@ -1105,13 +1095,6 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun) {
 	if tr.Shadow {
 		r.cancelStreamReader(tr.ID)
-		r.mu.RLock()
-		missing := tr.Result == nil
-		r.mu.RUnlock()
-		if missing {
-			r.handleJobFailed(ctx, tr, "shadow result missing from agent output")
-			return
-		}
 	} else {
 		r.drainStreamReader(ctx, tr.ID)
 	}
@@ -1293,7 +1276,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
 	r.mu.RUnlock()
 
-	if backend := r.ticketingForRun(tr); backend != nil {
+	if backend := r.ticketingForPolicy(tr.Shadow); backend != nil {
 		if err := backend.MarkComplete(ctx, tr.TicketID, result); err != nil {
 			r.logger.ErrorContext(ctx, "failed to mark ticket complete",
 				"ticket_id", tr.TicketID,
@@ -1855,7 +1838,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
-	if backend := r.ticketingForRun(tr); backend != nil {
+	if backend := r.ticketingForPolicy(tr.Shadow); backend != nil {
 		if err := backend.MarkFailed(ctx, tr.TicketID, reason); err != nil {
 			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
 				"ticket_id", tr.TicketID,

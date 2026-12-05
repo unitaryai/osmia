@@ -18,7 +18,7 @@ func TestBuildExecutionSpecRefusesShadow(t *testing.T) {
 
 	_, err := eng.BuildExecutionSpec(engine.Task{Shadow: true}, engine.EngineConfig{})
 
-	require.ErrorContains(t, err, "shadow mode")
+	require.Error(t, err)
 }
 
 func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {

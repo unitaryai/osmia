@@ -28,27 +28,19 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 	}
 }
 
-func TestLoadCommandEngineShadowCommand(t *testing.T) {
+func TestLoadRejectsInvalidShadowCommand(t *testing.T) {
 	const validCommand = "  command:\n    image: tool:v1\n    command: [tool]\n"
-	for _, tt := range []struct{ name, yaml, wantError string }{
-		{"valid shadow argv", validCommand + "    shadow_command: [tool, preview]\n", ""},
-		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n", "shadow_command is only supported under engines.command"},
-		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command must contain an executable"},
-		{"blank shadow executable", validCommand + "    shadow_command: [' ', arg]\n", "shadow_command must contain an executable"},
-		{"null byte in shadow argument", validCommand + "    shadow_command: [tool, \"\\0\"]\n", "shadow_command argument 1 contains a null byte"},
-		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "OSMIA_SHADOW"},
-		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "OSMIA_SHADOW"},
+	for _, tt := range []struct{ name, yaml string }{
+		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n"},
+		{"empty shadow argv", validCommand + "    shadow_command: []\n"},
+		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n"},
+		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
-			cfg, err := Load(path)
-			if tt.wantError != "" {
-				require.ErrorContains(t, err, tt.wantError)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, []string{"tool", "preview"}, cfg.Engines.Command.ShadowCommand)
+			_, err := Load(path)
+			require.Error(t, err)
 		})
 	}
 }

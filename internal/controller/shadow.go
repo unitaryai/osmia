@@ -60,11 +60,7 @@ func (s shadowTicketing) skipWrite(ctx context.Context, ticketID, operation stri
 	return nil
 }
 
-// A shadow run retains its write policy if it is recovered with shadow mode disabled.
-func (r *Reconciler) ticketingForRun(tr *taskrun.TaskRun) ticketing.Backend {
-	return r.ticketingForPolicy(tr.Shadow)
-}
-
+// Use the persisted shadow policy for writes on an existing run.
 func (r *Reconciler) ticketingForPolicy(shadow bool) ticketing.Backend {
 	if shadow {
 		return shadowTicketing{backend: r.ticketing, logger: r.logger}

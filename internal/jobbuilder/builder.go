@@ -73,7 +73,7 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	}
 
 	envVars := buildEnvVars(spec.Env)
-	envVars = append(envVars, BuildSecretKeyRefVars(spec.SecretKeyRefs)...)
+	envVars = append(envVars, SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
 	volumes, volumeMounts := buildVolumes(spec.Volumes)
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)
@@ -168,11 +168,11 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	return job, nil
 }
 
-// BuildSecretKeyRefVars converts a map of secret key references into Kubernetes
+// SecretKeyRefEnvVars converts a map of secret key references into Kubernetes
 // EnvVar entries using valueFrom.secretKeyRef. This allows an env var name to
 // be mapped to a specific key inside a named Secret, without mounting the
 // entire secret via envFrom.
-func BuildSecretKeyRefVars(refs map[string]engine.SecretKeyRef) []corev1.EnvVar {
+func SecretKeyRefEnvVars(refs map[string]engine.SecretKeyRef) []corev1.EnvVar {
 	if len(refs) == 0 {
 		return nil
 	}

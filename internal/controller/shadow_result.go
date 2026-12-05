@@ -195,17 +195,16 @@ func applyShadowTelemetry(result *engine.TaskResult, cost *agentstream.CostEvent
 
 func parseShadowPayload(raw []byte) *engine.TaskResult {
 	raw = bytes.TrimSpace(raw)
-	var required struct {
+	var payload struct {
+		engine.TaskResult
 		Success *bool   `json:"success"`
 		Summary *string `json:"summary"`
 	}
-	if json.Unmarshal(raw, &required) != nil || required.Success == nil || required.Summary == nil || strings.TrimSpace(*required.Summary) == "" {
+	if json.Unmarshal(raw, &payload) != nil || payload.Success == nil || payload.Summary == nil || strings.TrimSpace(*payload.Summary) == "" {
 		return nil
 	}
-	var result engine.TaskResult
-	if json.Unmarshal(raw, &result) != nil {
-		return nil
-	}
+	result := payload.TaskResult
+	result.Success, result.Summary = *payload.Success, *payload.Summary
 	// Engine output may contain arbitrary extra fields, including fields
 	// whose names match the controller's result envelopes.
 	result.RawStructured, result.RawResult = nil, json.RawMessage(bytes.Clone(raw))

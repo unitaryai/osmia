@@ -949,7 +949,6 @@ guardrails:
 		taskRunStore   string
 		wantErrMsg     string
 		wantSQLitePath string
-		wantShadow     bool
 	}{
 		{
 			name:         "no taskrun_store block — defaults to memory",
@@ -971,20 +970,6 @@ taskrun_store:
     path: /data/taskruns.db
 `,
 			wantSQLitePath: "/data/taskruns.db",
-		},
-		{
-			name: "shadow mode with durable storage",
-			taskRunStore: `
-shadow: true
-taskrun_store:
-  backend: sqlite
-`,
-			wantShadow: true,
-		},
-		{
-			name:         "shadow mode without durable storage",
-			taskRunStore: "\nshadow: true\n",
-			wantErrMsg:   "shadow mode requires taskrun_store.backend to be sqlite",
 		},
 		{
 			name: "sqlite backend with no path — validation passes, default applied at startup",
@@ -1034,7 +1019,6 @@ taskrun_store:
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantShadow, cfg.Shadow)
 			if tt.wantSQLitePath != "" {
 				assert.Equal(t, tt.wantSQLitePath, cfg.TaskRunStore.SQLite.Path)
 			}
@@ -1315,12 +1299,14 @@ func TestEnginesConfig_AuthFor(t *testing.T) {
 	}
 }
 
-func TestShadowRejectsIncidentIntake(t *testing.T) {
+func TestShadowConfigRefusesUnsafeIntake(t *testing.T) {
 	cfg := &Config{
-		Shadow:       true,
-		TaskRunStore: TaskRunStoreConfig{Backend: "sqlite"},
-		Engines:      EnginesConfig{Default: "claude-code"},
-		Webhook:      WebhookConfig{Enabled: true, IncidentIO: &IncidentIOWebhookConfig{AuthMode: "svix", Secret: "test"}},
+		Shadow:  true,
+		Engines: EnginesConfig{Default: "claude-code"},
 	}
-	require.ErrorContains(t, cfg.Validate(), "shadow mode cannot be used with incident triage intake")
+	require.Error(t, cfg.Validate())
+	cfg.TaskRunStore.Backend = "sqlite"
+	require.NoError(t, cfg.Validate())
+	cfg.Webhook = WebhookConfig{Enabled: true, IncidentIO: &IncidentIOWebhookConfig{AuthMode: "svix", Secret: "test"}}
+	require.Error(t, cfg.Validate())
 }

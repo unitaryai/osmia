@@ -31,9 +31,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 	isCommand := engineName == command.Name
 	var commandRefs map[string]engine.SecretKeyRef
 	if isCommand {
-		if cfg := r.config.Engines.Command; cfg != nil && len(cfg.ShadowCommand) != 0 {
-			commandRefs = cfg.SecretKeyRefs
-		}
+		commandRefs = r.config.Engines.Command.SecretKeyRefs
 		// Claude's model Secret is available to Claude, but the controller
 		// also reads it to select the API key and must withhold it from commands.
 		if claude := r.config.Engines.ClaudeCode; claude != nil && claude.Auth.APIKeySecret != "" {

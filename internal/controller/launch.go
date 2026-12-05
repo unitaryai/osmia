@@ -23,8 +23,7 @@ import (
 // EngineConfig overrides — is built by the caller and handed in
 // already formed; launchTaskRun does not re-derive any of it.
 type launchSpec struct {
-	// TaskRun is the already-constructed TaskRun for this launch (see
-	// newLaunchTaskRun), already persisted before launch.
+	// TaskRun is persisted before launch.
 	TaskRun *taskrun.TaskRun
 
 	// IdempotencyKey is the map key under r.taskRuns / r.engineChains.
@@ -56,12 +55,7 @@ type launchSpec struct {
 	// config.
 	EngineConfig engine.EngineConfig
 
-	// OnLaunched, if set, runs after metrics are recorded and before
-	// the stream-reader gate — the exact position of
-	// ticketing.MarkInProgress in the pre-refactor ProcessTicket.
-	// Ticketing supplies a closure that calls MarkInProgress and logs
-	// (but does not return) any error; incident triage has no
-	// equivalent step and leaves this nil.
+	// OnLaunched runs after recording metrics and before starting the stream reader.
 	OnLaunched func(ctx context.Context)
 
 	// LogMessage and LogFields describe the per-flow "job created" log

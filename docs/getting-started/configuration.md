@@ -50,17 +50,15 @@ taskrun_store:
     path: /data/taskruns.db
 ```
 
-Shadow mode reads real tickets through polling and webhooks. The controller records the policy on each new ticket run and logs its attempted ticketing writes as no-ops. Recovered runs keep the policy they started with. Shadow runs skip approval holds, code review, PR/MR monitoring, and competitive execution. Shadow mode and incident triage intake cannot be enabled together.
+Shadow mode reads real tickets through polling and webhooks. The controller logs skipped ticketing writes, and each run keeps its write policy across restarts. Shadow runs skip approval holds, code review, PR/MR monitoring and competitive execution. Shadow mode requires incident triage intake to be disabled.
 
 The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Shadow agents need repository access independent of the controller’s SCM credentials.
 
-The controller reserves each provider-scoped ticket in the SQLite TaskRun store before dispatching a Job. Shortcut polling and native webhooks use the configured token’s workspace to identify stories. A native webhook can supply just the story ID. Keep the database on a persistent volume. A restart adopts a surviving Job or records an interrupted launch if the Job is gone. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
+Keep the SQLite database on a persistent volume so shadow runs are deduplicated across restarts. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store` and enable `persistence.enabled`. Shortcut polling and native webhooks deduplicate stories within the configured token’s workspace. Native webhooks accept a story ID.
 
 The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run. Configured notifications identify shadow runs.
 
-To opt the command engine into shadow mode, set `engines.command.shadow_command` to the argument list for a command that performs no external writes. The controller requires this list for shadow command jobs, sets `OSMIA_SHADOW=true`, and reads the final NDJSON result from the Job's logs. Live jobs use `command` and leave `OSMIA_SHADOW` unset.
-
-In shadow mode, the command engine receives the operator's configured `secret_key_refs`. These references must point to read-only credentials in a Secret the controller does not use.
+To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Any `secret_key_refs` must point to read-only credentials in a Secret the controller does not use.
 
 ### GitHub Issues
 

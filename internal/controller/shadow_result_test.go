@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,8 +46,7 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 				_, _ = fmt.Fprintln(w, tc.extraLog)
 			}))
 			defer server.Close()
-			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
-			defer func() { require.NoError(t, store.Close()) }()
+			store := newShadowTestStore(t)
 			k8s := fake.NewSimpleClientset()
 			var boundedRead atomic.Bool
 			logClient := kubernetes.NewForConfigOrDie(&rest.Config{

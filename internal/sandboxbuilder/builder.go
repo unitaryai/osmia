@@ -91,7 +91,7 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 	}
 
 	envVars := buildEnvVars(spec.Env)
-	envVars = append(envVars, jobbuilder.BuildSecretKeyRefVars(spec.SecretKeyRefs)...)
+	envVars = append(envVars, jobbuilder.SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
 	volumes, volumeMounts := buildVolumes(spec.Volumes)
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)

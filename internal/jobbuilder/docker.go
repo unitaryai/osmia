@@ -45,7 +45,7 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 	}
 
 	envVars := buildEnvVars(spec.Env)
-	envVars = append(envVars, BuildSecretKeyRefVars(spec.SecretKeyRefs)...)
+	envVars = append(envVars, SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
 	volumes, volumeMounts := buildVolumes(spec.Volumes)
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)

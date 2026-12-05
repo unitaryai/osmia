@@ -12,6 +12,7 @@ import (
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
+	"github.com/unitaryai/osmia/internal/agentstream/adapters"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
@@ -323,9 +324,10 @@ func (c *Config) Validate() error {
 	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
 		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
 	}
-	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" &&
-		len(PromptEngineChain([]string{judge}, c.Engines.enablesPromptEngine)) == 0 {
-		return fmt.Errorf("competitive_execution.judge_engine must name an eligible configured engine")
+	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {
+		if _, ok := adapters.ForEngine(c.Engines.configuredPromptEngine(judge)); !ok {
+			return fmt.Errorf("competitive_execution.judge_engine must name a configured prompt engine with a readable decision stream")
+		}
 	}
 
 	if g := c.Webhook.Generic; g != nil {

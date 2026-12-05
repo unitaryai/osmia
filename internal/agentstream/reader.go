@@ -67,6 +67,12 @@ func NewReader(logger *slog.Logger, opts ...ReaderOption) *Reader {
 // Malformed lines are logged and skipped. The stream is closed when
 // reading completes or the context is cancelled.
 func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh chan<- *StreamEvent) error {
+	return r.readStream(ctx, stream, func(event *StreamEvent) error {
+		return sendEvent(ctx, eventCh, event)
+	})
+}
+
+func (r *Reader) readStream(ctx context.Context, stream io.ReadCloser, sink func(*StreamEvent) error) error {
 	defer func() { _ = stream.Close() }()
 
 	// bufio.Reader lets readLine skip a line over the limit and carry on.
@@ -77,7 +83,7 @@ func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh c
 			result = event
 			return nil
 		}
-		return sendEvent(ctx, eventCh, event)
+		return sink(event)
 	}
 	for {
 		line, tooLong, readErr := readLine(br, r.maxLineBytes)
@@ -94,7 +100,7 @@ func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh c
 		}
 		if readErr == io.EOF {
 			if result != nil {
-				return sendEvent(ctx, eventCh, result)
+				return sink(result)
 			}
 			return nil
 		}
@@ -194,4 +200,24 @@ func (r *Reader) ReadPodLogs(
 	}
 
 	return r.ReadStream(ctx, stream, eventCh)
+}
+
+// ReadCompletedResult rereads a completed container's logs without following them.
+// A nil result with no error means the logs were read but contained no valid result.
+func (r *Reader) ReadCompletedResult(
+	ctx context.Context, client kubernetes.Interface, namespace, podName, containerName string,
+) (*ResultEvent, error) {
+	opts := &corev1.PodLogOptions{Container: containerName}
+	stream, err := client.CoreV1().Pods(namespace).GetLogs(podName, opts).Stream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var result *ResultEvent
+	err = r.readStream(ctx, stream, func(event *StreamEvent) error {
+		if parsed, ok := event.Parsed.(*ResultEvent); ok {
+			result = parsed
+		}
+		return nil
+	})
+	return result, err
 }

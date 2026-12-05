@@ -914,9 +914,11 @@ Cline does not support a hooks system. Guard rails are appended directly to the 
 
 ### Command
 
-The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. The pod receives `OSMIA_TASK_ID`, `OSMIA_TICKET_ID`, `OSMIA_REPO_URL` and any environment and secret references defined in that engine block.
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. The engine is available for tasks. Review follow-ups and tournament judging require a prompt-driven engine.
 
-The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason.
+The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. Kubernetes combines stdout and stderr in the pod logs Osmia reads, so flush all diagnostics before emitting the result. It must be the last line across both streams. [Kubernetes logging](https://kubernetes.io/docs/concepts/cluster-administration/logging/).
+
+A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason. If the running log stream misses the result, Osmia reads the completed pod's logs again. If those logs remain unreadable, the TaskRun fails without relaunching the tool.
 
 ## Engine selection
 

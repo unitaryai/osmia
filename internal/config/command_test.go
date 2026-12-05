@@ -68,7 +68,7 @@ func TestLoadCommandEngine(t *testing.T) {
 		{name: "valid", yaml: `  default: command
   command:
     image: registry.example.com/tool:v1
-    command: [tool, check]
+    command: [tool, check, '$(OSMIA_TICKET_ID)', '$$(OSMIA_TICKET_ID)']
     env:
       TOOL_MODE: check
     secret_env:
@@ -99,6 +99,13 @@ func TestLoadCommandEngine(t *testing.T) {
     active_deadline_seconds: 120
 `},
 	}
+	for _, name := range []string{"OSMIA_TASK_ID", "OSMIA_TICKET_ID", "OSMIA_REPO_URL"} {
+		base := "  command:\n    image: tool:v1\n    command: [tool]\n"
+		tests = append(tests,
+			struct{ name, yaml, errMsg string }{name + " literal override", base + "    env: {" + name + ": override}\n", name},
+			struct{ name, yaml, errMsg string }{name + " secret override", base + "    secret_key_refs: {" + name + ": {secret_name: tool-auth, key: token}}\n", name},
+		)
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
@@ -110,14 +117,14 @@ func TestLoadCommandEngine(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, []string{"tool", "check"}, cfg.Engines.Command.Command)
-			require.Equal(t, "tool-config", cfg.Engines.Command.SecretEnv["TOOL_CONFIG"])
+			spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})
+			require.NoError(t, err)
+			require.Empty(t, spec.SecretEnv)
+			require.Equal(t, []string{"tool", "check", "$(OSMIA_TICKET_ID)", "$$(OSMIA_TICKET_ID)"}, spec.Command)
 			require.Equal(t, "tool-auth", cfg.Engines.Command.SecretKeyRefs["TOOL_TOKEN"].SecretName)
 			require.Equal(t, "64Mi", cfg.Engines.Command.ResourceRequests.Memory)
 			require.Equal(t, 120, cfg.Engines.Command.ActiveDeadlineSeconds)
 
-			spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})
-			require.NoError(t, err)
 			require.Equal(t, []engine.VolumeMount{
 				{Name: "socket", MountPath: "/run/session"},
 				{Name: "settings", ConfigMapName: "tool-settings"},

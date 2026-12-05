@@ -28,7 +28,13 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 	if r.reviewPoller == nil || prURL == "" {
 		return
 	}
+	if r.config.ReviewResponse.Enabled {
+		r.registerReviewComments(tr, prURL)
+	}
+	r.registerForMergeRelease(tr)
+}
 
+func (r *Reconciler) registerReviewComments(tr *taskrun.TaskRun, prURL string) {
 	title, description, repoURL := tr.TicketTitle, tr.TicketDescription, tr.RepoURL
 
 	r.mu.RLock()
@@ -52,27 +58,40 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 // TaskRun store does persist which PR each task opened, so the list is
 // rebuilt from it. With the in-memory store this finds nothing, which is
 // correct: there is nothing to restore from.
-func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
+func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 	if r.reviewPoller == nil || r.taskRunStore == nil {
-		return
+		return true
 	}
 
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		r.logger.WarnContext(ctx, "could not restore review monitoring; PRs opened before this restart will not be followed up",
+		r.logger.WarnContext(ctx, "could not restore pull request monitoring; will try again",
 			"error", err,
 		)
+		return false
+	}
+
+	if r.config.ReviewResponse.Enabled {
+		for _, pr := range reviewTrackingFromTaskRuns(runs, time.Now()) {
+			r.reviewPoller.Restore(pr)
+		}
+	}
+
+	if r.config.MergeRelease.Enabled {
+		for _, tr := range runs {
+			r.registerForMergeRelease(tr)
+		}
+	}
+	return true
+}
+
+func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
+	if r.reviewPoller == nil || !r.config.MergeRelease.Enabled || tr.MergeReleaseWatch != taskrun.MergeReleasePending ||
+		tr.State != taskrun.StateSucceeded || tr.VerifiedMergeRequest == nil {
 		return
 	}
-
-	restored := reviewTrackingFromTaskRuns(runs, time.Now())
-	for _, pr := range restored {
-		r.reviewPoller.Restore(pr)
-	}
-
-	r.logger.InfoContext(ctx, "restored review monitoring from persisted task runs",
-		"prs", len(restored),
-	)
+	prURL := tr.VerifiedMergeRequest.URL
+	r.reviewPoller.WatchMerge(prURL, tr.ID, repoURLFromPRURL(prURL))
 }
 
 // reviewTrackingFromTaskRuns works out which PRs to resume watching from the
@@ -99,7 +118,8 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 			}
 			continue
 		}
-		if tr.State != taskrun.StateSucceeded || tr.Result == nil || tr.Result.MergeRequestURL == "" {
+		if tr.State != taskrun.StateSucceeded || tr.Result == nil || tr.Result.MergeRequestURL == "" ||
+			tr.MergeRelease != nil || tr.MergeReleaseWatch == taskrun.MergeReleaseClosed {
 			continue
 		}
 		if now.Sub(tr.UpdatedAt) > reviewRestoreWindow {
@@ -149,9 +169,9 @@ func repoURLFromPRURL(prURL string) string {
 	path := u.Path
 	switch {
 	case strings.Contains(path, "/-/merge_requests/"):
-		path = path[:strings.Index(path, "/-/merge_requests/")]
+		path = path[:strings.LastIndex(path, "/-/merge_requests/")]
 	case strings.Contains(path, "/pull/"):
-		path = path[:strings.Index(path, "/pull/")]
+		path = path[:strings.LastIndex(path, "/pull/")]
 	default:
 		return prURL
 	}

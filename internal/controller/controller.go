@@ -473,6 +473,9 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	if r.taskRunStore == nil {
 		r.taskRunStore = taskrun.NewMemoryStore()
 	}
+	if cfg.MergeRelease.Enabled && r.reviewPoller != nil {
+		r.reviewPoller.WithMergeRelease(r.observeMergeRelease)
+	}
 	r.useCases = newUseCaseRegistry()
 
 	// Work started before Run needs a context that Run can cancel.
@@ -540,14 +543,14 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 		go r.wd.Start(ctx, r.runWatchdogChecks)
 	}
 
-	// Resume watching the PRs/MRs that were being monitored before this
-	// process started; that list is otherwise held only in memory.
-	r.restoreReviewTracking(ctx)
-
 	// Re-adopt agent Jobs that were still running when the previous process
 	// stopped, so their results are collected. Retried on later ticks if a
 	// store or API error stopped it finishing.
 	jobsRecovered := r.restoreRunningJobs(ctx)
+	reviewsRestored := r.restoreReviewTracking(ctx)
+	if r.reviewPoller != nil {
+		go r.reviewPoller.Start(ctx)
+	}
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -558,6 +561,9 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 			r.logger.InfoContext(ctx, "reconciliation loop stopped")
 			return ctx.Err()
 		case <-ticker.C:
+			if !reviewsRestored {
+				reviewsRestored = r.restoreReviewTracking(ctx)
+			}
 			jobsRecovered = r.tick(ctx, jobsRecovered)
 		}
 	}
@@ -568,6 +574,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 // tracked, so the concurrency limit would undercount them: the Jobs that are
 // tracked keep moving, but no new work is taken on.
 func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
+	r.pollMergeReleaseComments(ctx)
 	if !jobsRecovered {
 		jobsRecovered = r.restoreRunningJobs(ctx)
 	}
@@ -958,7 +965,11 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 			return
 		}
 		defer r.releaseJobAttempt(tr.ID)
-		if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
+		format, emitsStream := r.streamFormatFor(engineName)
+		if tr.MergeRelease != nil {
+			format, emitsStream = adapters.For(engine.StreamFormatCommand)
+		}
+		if emitsStream && format.FinalResult {
 			r.completeCommandAttempt(ctx, tr, job, condition, format)
 			return
 		}
@@ -974,7 +985,17 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 
 // handleJobComplete processes a successfully completed job.
 func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun) {
+	if err := r.completeJob(ctx, tr); err != nil {
+		r.logger.ErrorContext(ctx, "completing task run", "task_run_id", tr.ID, "error", err)
+	}
+}
+
+func (r *Reconciler) completeJob(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.drainStreamReader(ctx, tr.ID)
+	if tr.MergeRelease != nil {
+		r.finishMergeRelease(ctx, tr, taskrun.StateSucceeded, "")
+		return nil
+	}
 
 	// A job that exits cleanly only means the agent stopped. When the agent
 	// says it could not do the task, the run has failed, and the ticket must
@@ -982,7 +1003,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// taken, so that diagnosis can still see what the agent did.
 	if reason, failed := r.agentReportedFailure(tr); failed {
 		r.handleJobFailed(ctx, tr, reason)
-		return
+		return nil
 	}
 
 	r.takeRunEvents(tr.ID)
@@ -993,7 +1014,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// Dispatch review follow-up completions before any other handling.
 	if tr.ParentTicketID != "" {
 		r.handleFollowUpComplete(ctx, tr)
-		return
+		return nil
 	}
 
 	// Dispatch to tournament-specific handler when this is a candidate or judge run.
@@ -1004,10 +1025,10 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	switch role {
 	case "candidate":
 		r.handleCandidateComplete(ctx, tr, tournamentID)
-		return
+		return nil
 	case "judge":
 		r.handleJudgeComplete(ctx, tr, tournamentID)
-		return
+		return nil
 	}
 
 	// Check whether to prompt the user for a continuation before treating the
@@ -1015,7 +1036,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// K8s job exits cleanly (JobComplete) even when --max-turns is hit.
 	if r.shouldPromptContinuation(tr) {
 		r.promptContinuation(ctx, tr)
-		return
+		return nil
 	}
 
 	// Check pre-merge approval gate: hold the TaskRun in NeedsHuman state
@@ -1028,7 +1049,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 				"task_run_id", tr.ID,
 				"error", err,
 			)
-			return
+			return nil
 		}
 		tr.HumanQuestion = "approve merge of completed task?"
 		tr.ApprovalGateType = "pre_merge"
@@ -1056,7 +1077,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 			"task_run_id", tr.ID,
 			"ticket_id", tr.TicketID,
 		)
-		return
+		return nil
 	}
 
 	// Optional code review gate — only runs when explicitly enabled. When the
@@ -1113,35 +1134,16 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 				if r.ticketing != nil {
 					_ = r.ticketing.MarkFailed(ctx, tr.TicketID, "code review gate did not pass: "+gateResult.Summary)
 				}
-				return
+				return nil
 			}
 		}
 	}
 
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateSucceeded); err != nil {
-		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to transition task run to succeeded",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		return
+	completed, err := r.persistSuccessfulTask(ctx, tr)
+	if err != nil || !completed {
+		return err
 	}
-	// Use the result captured by the stream reader processor; fall back to a
-	// generic success result if the stream reader did not capture one yet.
-	// It is set before the save so that a merge request restored from an
-	// earlier attempt is stored, and the review poller finds it after a
-	// restart.
-	result := completedResult(tr)
-	tr.Result = &result
-	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run to store",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	result := *tr.Result
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -1197,6 +1199,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		"ticket_id", tr.TicketID,
 		"duration", time.Since(tr.CreatedAt),
 	)
+	return nil
 }
 
 // handleFollowUpComplete processes the completion of a review follow-up job.
@@ -1482,6 +1485,10 @@ func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason st
 	// Drain rather than cancel, so the diagnosis below sees the agent's
 	// final events.
 	r.drainStreamReader(ctx, tr.ID)
+	if tr.MergeRelease != nil {
+		r.finishMergeRelease(ctx, tr, taskrun.StateFailed, reason)
+		return
+	}
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupHintFile(ctx, tr.ID)
 	r.cleanupPodName(tr.ID)
@@ -2073,23 +2080,11 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 // resolvePreMergeApproval completes a task run that was held at the pre-merge
 // approval gate.
 func (r *Reconciler) resolvePreMergeApproval(ctx context.Context, tr *taskrun.TaskRun) error {
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateSucceeded); err != nil {
-		r.mu.Unlock()
-		return fmt.Errorf("transitioning task run to succeeded: %w", err)
+	completed, err := r.persistSuccessfulTask(ctx, tr)
+	if err != nil || !completed {
+		return err
 	}
-	// Set before the save, as in handleJobComplete, so a restored merge
-	// request is stored.
-	result := completedResult(tr)
-	tr.Result = &result
-	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after pre-merge approval",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	result := *tr.Result
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()

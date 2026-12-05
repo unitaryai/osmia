@@ -920,6 +920,22 @@ The tool writes NDJSON to stdout, ending with a result such as `{"type":"result"
 
 A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason. If the running log stream misses the result, Osmia reads the completed pod's logs again. If those logs remain unreadable, the TaskRun fails without relaunching the tool.
 
+#### Merge release
+
+```yaml
+merge_release:
+  enabled: true
+  command: [tool, release]
+```
+
+While merge release is enabled, the current successful command attempt must report an open request in the ticket's repository and the branch named by `scm.branch_prefix` followed by the ticket ID. Osmia verifies both with SCM and records the target branch. A merge to that target can start one release Job per SCM backend, project, request number and merge SHA. A merge to a different target closes the watch and posts the reason on the original ticket.
+
+The Job uses the command engine's image and secret references, the release argv above, and the usual task environment plus `OSMIA_MERGE_REQUEST_URL` and `OSMIA_MERGE_SHA`. It has zero retries and disables service-account token automount. If a controller restarts during launch, it adopts the original Job if present. A missing Job needs manual investigation. Osmia durably queues an original-ticket comment with the release key and final NDJSON summary, and leaves the ticket's state as it was.
+
+Merge release works with `review_response` disabled and is incompatible with `shadow: true`. It uses the SQLite TaskRun store. Mount persistent storage at `/data` for the default database path, or configure a SQLite path on persistent storage. In Helm, set `persistence.enabled: true`.
+
+The SCM backend must return the merged commit SHA. When the provider reports a merge without that SHA, Osmia keeps watching and logs the missing SHA.
+
 ## Engine selection
 
 The controller selects engines in this order:

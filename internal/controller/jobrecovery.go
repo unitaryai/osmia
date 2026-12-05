@@ -54,6 +54,16 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	}
 
 	counts := r.adoptRunningJobs(ctx, runs)
+	for _, run := range runs {
+		if run.MergeRelease != nil {
+			if err := r.restoreMergeRelease(ctx, run); err != nil {
+				r.logger.ErrorContext(ctx, "recovering merge release", "task_run_id", run.ID, "error", err)
+				counts.failed++
+			}
+		} else if run.CommentPending != "" {
+			r.deliverMergeReleaseComment(ctx, run)
+		}
+	}
 
 	r.logger.InfoContext(ctx, "restored running jobs from persisted task runs",
 		"restored", counts.restored,
@@ -69,6 +79,9 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	for _, tr := range runningTaskRunsToRestore(runs) {
+		if tr.MergeRelease != nil {
+			continue
+		}
 		if tr.TournamentID != "" {
 			// Tournament progress is held by the in-memory coordinator, which
 			// a restart has lost; a lone candidate cannot be completed.
@@ -96,10 +109,6 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		}
 
 		if r.adoptTaskRun(tr) {
-			// The gauge starts at zero in a new process; the adopted Job is
-			// decremented when it finishes, like any other.
-			metrics.ActiveJobs.Inc()
-			r.startStreamReader(ctx, tr)
 			counts.restored++
 		}
 	}
@@ -127,6 +136,10 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if _, tracked := r.taskRuns[tr.IdempotencyKey]; tracked {
 		return false
 	}
+	if tr.MergeRelease != nil {
+		snapshot := *tr
+		tr = &snapshot
+	}
 	r.taskRuns[tr.IdempotencyKey] = tr
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
@@ -141,6 +154,10 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
 		}
+	}
+	metrics.ActiveJobs.Inc()
+	if format, ok := r.streamFormatFor(tr.CurrentEngine); ok {
+		r.startStreamReaderLocked(tr, format)
 	}
 	return true
 }

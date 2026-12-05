@@ -140,6 +140,21 @@ message GetPullRequestStatusResponse {
 
   // pull_request_url is the web URL of the pull/merge request.
   string pull_request_url = 5;
+
+  // merge_sha identifies the target commit after a successful merge.
+  string merge_sha = 6;
+
+  // project_id identifies the repository the request targets.
+  int64 project_id = 7;
+
+  // source_project_id identifies the repository containing the source branch.
+  int64 source_project_id = 8;
+
+  // number is the request's number within its project.
+  int32 number = 9;
+
+  string source_branch = 10;
+  string target_branch = 11;
 }
 
 // PullRequestState represents the lifecycle state of a pull/merge request.

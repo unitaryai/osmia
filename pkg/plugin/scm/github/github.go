@@ -88,20 +88,24 @@ type ghObject struct {
 
 // ghPR is the subset of the GitHub pull request response we parse.
 type ghPR struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	HTMLURL string `json:"html_url"`
-	State   string `json:"state"`
-	Merged  bool   `json:"merged"`
-	Head    ghHead `json:"head"`
-	Base    ghHead `json:"base"`
+	Number   int    `json:"number"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	HTMLURL  string `json:"html_url"`
+	State    string `json:"state"`
+	Merged   bool   `json:"merged"`
+	MergeSHA string `json:"merge_commit_sha"`
+	Head     ghHead `json:"head"`
+	Base     ghHead `json:"base"`
 }
 
 // ghHead is the head/base branch info from a PR response.
 type ghHead struct {
-	Ref string `json:"ref"`
-	SHA string `json:"sha"`
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo struct {
+		ID int64 `json:"id"`
+	} `json:"repo"`
 }
 
 // CreateBranch creates a new branch in the repository from the specified
@@ -420,18 +424,23 @@ func (b *GitHubSCMBackend) GetDiff(ctx context.Context, repoURL string, baseBran
 // prFromGH converts a GitHub PR response to the scm.PullRequest type.
 func prFromGH(pr ghPR) *scm.PullRequest {
 	state := pr.State
+	var mergeSHA string
 	if pr.Merged {
 		state = "merged"
+		mergeSHA = pr.MergeSHA
 	}
 	return &scm.PullRequest{
-		ID:          strconv.Itoa(pr.Number),
-		Number:      pr.Number,
-		Title:       pr.Title,
-		Description: pr.Body,
-		URL:         pr.HTMLURL,
-		BranchName:  pr.Head.Ref,
-		BaseBranch:  pr.Base.Ref,
-		State:       state,
+		ID:              strconv.Itoa(pr.Number),
+		Number:          pr.Number,
+		Title:           pr.Title,
+		Description:     pr.Body,
+		URL:             pr.HTMLURL,
+		BranchName:      pr.Head.Ref,
+		BaseBranch:      pr.Base.Ref,
+		State:           state,
+		MergeSHA:        mergeSHA,
+		ProjectID:       pr.Base.Repo.ID,
+		SourceProjectID: pr.Head.Repo.ID,
 	}
 }
 

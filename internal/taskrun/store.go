@@ -15,12 +15,23 @@ type TaskRunStore interface {
 	// Save persists a TaskRun, creating or updating it by ID.
 	Save(ctx context.Context, tr *TaskRun) error
 
+	// SaveIfState writes a run only if its persisted state matches expected.
+	// An empty expected state inserts a run whose ID does not yet exist.
+	SaveIfState(ctx context.Context, tr *TaskRun, expected State) (bool, error)
+
+	// UpdateIfState loads and updates an existing run under a write lock.
+	// The callback returns true to persist its changes and must not call the store.
+	UpdateIfState(ctx context.Context, id string, expected State, update func(*TaskRun) (bool, error)) (*TaskRun, error)
+
 	// Get retrieves a TaskRun by its unique ID. Returns an error if the
 	// TaskRun does not exist.
 	Get(ctx context.Context, id string) (*TaskRun, error)
 
 	// List returns all stored TaskRuns.
 	List(ctx context.Context) ([]*TaskRun, error)
+
+	// ListPendingComments returns TaskRuns with an undelivered ticket comment.
+	ListPendingComments(ctx context.Context) ([]*TaskRun, error)
 
 	// ListByTicketID returns all TaskRuns associated with the given ticket.
 	ListByTicketID(ctx context.Context, ticketID string) ([]*TaskRun, error)
@@ -50,6 +61,45 @@ func (m *MemoryStore) Save(_ context.Context, tr *TaskRun) error {
 	return nil
 }
 
+// SaveIfState compares and writes the state under the same lock.
+func (m *MemoryStore) SaveIfState(_ context.Context, tr *TaskRun, expected State) (bool, error) {
+	if tr == nil {
+		return false, fmt.Errorf("cannot save nil task run")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, exists := m.store[tr.ID]
+	if (!exists && expected != "") || (exists && (expected == "" || current.State != expected)) {
+		return false, nil
+	}
+	snapshot := *tr
+	m.store[tr.ID] = &snapshot
+	return true, nil
+}
+
+// UpdateIfState applies the update under the store lock.
+func (m *MemoryStore) UpdateIfState(_ context.Context, id string, expected State, update func(*TaskRun) (bool, error)) (*TaskRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, exists := m.store[id]
+	if !exists {
+		return nil, fmt.Errorf("task run %q not found", id)
+	}
+	snapshot := *current
+	if snapshot.State != expected {
+		return &snapshot, nil
+	}
+	changed, err := update(&snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		saved := snapshot
+		m.store[id] = &saved
+	}
+	return &snapshot, nil
+}
+
 // Get retrieves a TaskRun by ID. Returns an error if not found.
 func (m *MemoryStore) Get(_ context.Context, id string) (*TaskRun, error) {
 	m.mu.RLock()
@@ -68,6 +118,19 @@ func (m *MemoryStore) List(_ context.Context) ([]*TaskRun, error) {
 	result := make([]*TaskRun, 0, len(m.store))
 	for _, tr := range m.store {
 		result = append(result, tr)
+	}
+	return result, nil
+}
+
+// ListPendingComments returns TaskRuns holding an undelivered comment.
+func (m *MemoryStore) ListPendingComments(_ context.Context) ([]*TaskRun, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var result []*TaskRun
+	for _, tr := range m.store {
+		if tr.CommentPending != "" {
+			result = append(result, tr)
+		}
 	}
 	return result, nil
 }

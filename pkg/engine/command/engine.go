@@ -36,23 +36,41 @@ func (c Config) Validate() error {
 	if _, err := reference.Parse(c.Image); err != nil {
 		return fmt.Errorf("image must be a valid container image reference")
 	}
-	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
-		return fmt.Errorf("command must contain an executable")
-	}
-	for i, arg := range c.Command {
-		if strings.ContainsRune(arg, 0) {
-			return fmt.Errorf("command argument %d contains a null byte", i)
-		}
+	if err := ValidateArgv("command", c.Command); err != nil {
+		return err
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	for name := range (engine.Task{}).Environment() {
+	reserved := (engine.Task{}).Environment()
+	reserved[MergeRequestURLEnv] = ""
+	reserved[MergeSHAEnv] = ""
+	for name := range reserved {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}
 		if _, exists := c.SecretKeyRefs[name]; exists {
 			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
+		}
+	}
+	return nil
+}
+
+const (
+	// MergeRequestURLEnv identifies the merged request for a release.
+	MergeRequestURLEnv = "OSMIA_MERGE_REQUEST_URL"
+	// MergeSHAEnv identifies the commit to release.
+	MergeSHAEnv = "OSMIA_MERGE_SHA"
+)
+
+// ValidateArgv requires an executable and arguments that can be passed to it.
+func ValidateArgv(field string, argv []string) error {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return fmt.Errorf("%s must contain an executable", field)
+	}
+	for i, arg := range argv {
+		if strings.ContainsRune(arg, 0) {
+			return fmt.Errorf("%s argument %d contains a null byte", field, i)
 		}
 	}
 	return nil

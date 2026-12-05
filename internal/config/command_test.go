@@ -18,12 +18,40 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"missing executable", "  command:\n    image: tool:v1\n"},
 		{"literal task identity override", validCommand + "    env: {OSMIA_TASK_ID: override}\n"},
 		{"secret task identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n"},
+		{"literal merge URL override", validCommand + "    env: {OSMIA_MERGE_REQUEST_URL: override}\n"},
+		{"secret merge SHA override", validCommand + "    secret_key_refs: {OSMIA_MERGE_SHA: {secret_name: tool-auth, key: token}}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
 			_, err := Load(path)
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoadMergeRelease(t *testing.T) {
+	const commandEngine = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
+	const enabled = "merge_release:\n  enabled: true\n"
+	const releaseCommand = "  command: [tool, release]\n"
+	for _, tt := range []struct{ name, yaml, wantError string }{
+		{"independent of review response", commandEngine + enabled + releaseCommand, ""},
+		{"missing command engine", enabled + releaseCommand, "requires engines.command"},
+		{"empty argv", commandEngine + enabled + "  command: []\n", "must contain an executable"},
+		{"with shadow", commandEngine + "shadow: true\n" + enabled + releaseCommand, "cannot be enabled with shadow"},
+		{"with a volatile store", commandEngine + enabled + releaseCommand + "taskrun_store: {backend: memory}\n", "requires a durable taskrun store"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0o600))
+			cfg, err := Load(path)
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, MergeReleaseConfig{Enabled: true, Command: []string{"tool", "release"}}, cfg.MergeRelease)
+			require.False(t, cfg.ReviewResponse.Enabled)
 		})
 	}
 }

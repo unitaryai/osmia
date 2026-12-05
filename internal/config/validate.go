@@ -313,6 +313,17 @@ func (c *Config) Validate() error {
 	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
 		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
 	}
+	if c.MergeRelease.Enabled {
+		if c.Engines.Command == nil {
+			return fmt.Errorf("merge_release requires engines.command")
+		}
+		if c.Shadow {
+			return fmt.Errorf("merge_release cannot be enabled with shadow")
+		}
+		if err := command.ValidateArgv("merge_release.command", c.MergeRelease.Command); err != nil {
+			return err
+		}
+	}
 	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" &&
 		len(PromptEngineChain([]string{judge}, c.Engines.enablesPromptEngine)) == 0 {
 		return fmt.Errorf("competitive_execution.judge_engine must name an eligible configured engine")
@@ -340,7 +351,10 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("taskrun_store.backend %q is not recognised; use \"memory\" or \"sqlite\"", c.TaskRunStore.Backend)
 	}
-	if c.TaskRunStore.Backend == "sqlite" && c.TaskRunStore.SQLite.Path != "" {
+	if c.MergeRelease.Enabled && c.TaskRunStore.Backend == "memory" {
+		return fmt.Errorf("merge_release requires a durable taskrun store")
+	}
+	if (c.TaskRunStore.Backend == "sqlite" || c.MergeRelease.Enabled) && c.TaskRunStore.SQLite.Path != "" {
 		if !filepath.IsAbs(c.TaskRunStore.SQLite.Path) {
 			return fmt.Errorf("taskrun_store.sqlite.path must be an absolute path, got %q", c.TaskRunStore.SQLite.Path)
 		}

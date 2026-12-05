@@ -94,14 +94,18 @@ type glCommit struct {
 
 // glMR is the subset of the GitLab merge request response we parse.
 type glMR struct {
-	IID          int    `json:"iid"`
-	Title        string `json:"title"`
-	Description  string `json:"description"`
-	WebURL       string `json:"web_url"`
-	State        string `json:"state"` // "opened", "closed", "merged"
-	SourceBranch string `json:"source_branch"`
-	TargetBranch string `json:"target_branch"`
-	SHA          string `json:"sha"`
+	IID             int    `json:"iid"`
+	Title           string `json:"title"`
+	Description     string `json:"description"`
+	WebURL          string `json:"web_url"`
+	State           string `json:"state"` // "opened", "closed", "merged"
+	SourceBranch    string `json:"source_branch"`
+	TargetBranch    string `json:"target_branch"`
+	SHA             string `json:"sha"`
+	MergeSHA        string `json:"merge_commit_sha"`
+	SquashSHA       string `json:"squash_commit_sha"`
+	TargetProjectID int64  `json:"target_project_id"`
+	SourceProjectID int64  `json:"source_project_id"`
 	// HeadPipeline is the pipeline GitLab shows for the MR's current head:
 	// a branch pipeline, or a merged-results pipeline whose SHA is the
 	// temporary merge commit rather than the source branch head.
@@ -487,15 +491,25 @@ func prFromMR(mr glMR) *scm.PullRequest {
 	if state == "opened" {
 		state = "open"
 	}
+	var mergeSHA string
+	if state == "merged" {
+		mergeSHA = mr.MergeSHA
+		if mergeSHA == "" {
+			mergeSHA = mr.SquashSHA
+		}
+	}
 	return &scm.PullRequest{
-		ID:          strconv.Itoa(mr.IID),
-		Number:      mr.IID,
-		Title:       mr.Title,
-		Description: mr.Description,
-		URL:         mr.WebURL,
-		BranchName:  mr.SourceBranch,
-		BaseBranch:  mr.TargetBranch,
-		State:       state,
+		ID:              strconv.Itoa(mr.IID),
+		Number:          mr.IID,
+		Title:           mr.Title,
+		Description:     mr.Description,
+		URL:             mr.WebURL,
+		BranchName:      mr.SourceBranch,
+		BaseBranch:      mr.TargetBranch,
+		State:           state,
+		MergeSHA:        mergeSHA,
+		ProjectID:       mr.TargetProjectID,
+		SourceProjectID: mr.SourceProjectID,
 	}
 }
 

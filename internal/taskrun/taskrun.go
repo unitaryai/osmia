@@ -15,6 +15,8 @@ type State string
 const (
 	// StateQueued indicates the task is waiting to be executed.
 	StateQueued State = "Queued"
+	// StateLaunching indicates that a release Job may have been submitted.
+	StateLaunching State = "Launching"
 	// StateRunning indicates the task is actively being executed.
 	StateRunning State = "Running"
 	// StateNeedsHuman indicates the task requires human intervention.
@@ -31,7 +33,8 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman},
+	StateQueued:     {StateLaunching, StateRunning, StateNeedsHuman},
+	StateLaunching:  {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
 	StateNeedsHuman: {StateRunning, StateFailed},
 	StateFailed:     {StateRetrying},
@@ -134,6 +137,15 @@ type TaskRun struct {
 	// ReviewPRURL is the PR/MR URL used for SCM reply and thread resolution.
 	ReviewPRURL string `json:"review_pr_url,omitempty"`
 
+	// MergeRelease records the merged request that triggered this release.
+	MergeRelease *MergeRelease `json:"merge_release,omitempty"`
+	// MergeReleaseWatch records whether the originating request was registered for release.
+	MergeReleaseWatch MergeReleaseWatch `json:"merge_release_watch,omitempty"`
+	// VerifiedMergeRequest identifies the open SCM request verified at completion.
+	VerifiedMergeRequest *VerifiedMergeRequest `json:"verified_merge_request,omitempty"`
+	// CommentPending is the ticket comment still awaiting delivery.
+	CommentPending string `json:"comment_pending,omitempty"`
+
 	// TicketTitle, TicketDescription and RepoURL record the ticket this run
 	// was launched for. The review poller needs them to follow up on the
 	// PR/MR the run opens, and the only other copy is the controller's
@@ -165,6 +177,32 @@ type TaskRun struct {
 	TenantID string `json:"tenant_id,omitempty"`
 }
 
+// MergeRelease is the SCM identity of a release TaskRun.
+type MergeRelease struct {
+	RequestURL string `json:"request_url"`
+	SHA        string `json:"sha"`
+	OriginID   string `json:"origin_id,omitempty"`
+}
+
+// VerifiedMergeRequest is the identity and target of a request watched for release.
+type VerifiedMergeRequest struct {
+	URL          string `json:"url"`
+	Backend      string `json:"backend"`
+	ProjectID    int64  `json:"project_id"`
+	Number       int    `json:"number"`
+	TargetBranch string `json:"target_branch"`
+}
+
+// MergeReleaseWatch is the persisted registration state of an originating task.
+type MergeReleaseWatch string
+
+const (
+	// MergeReleasePending marks a request registered for release.
+	MergeReleasePending MergeReleaseWatch = "pending"
+	// MergeReleaseClosed marks a request whose watch has ended.
+	MergeReleaseClosed MergeReleaseWatch = "closed"
+)
+
 // Tenant identifiers partition episodic memory per use case. They mirror the
 // registered internal/usecase Definition names, but are declared here rather
 // than imported so that internal/memory can scope facts without depending on
@@ -195,6 +233,10 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 // Transition attempts to move the TaskRun to the given target state.
 // It returns an error if the transition is not valid.
 func (tr *TaskRun) Transition(target State) error {
+	if tr.State == StateNeedsHuman && target == StateSucceeded && tr.ApprovalGateType == "pre_merge" {
+		tr.State, tr.UpdatedAt = target, time.Now()
+		return nil
+	}
 	allowed, ok := validTransitions[tr.State]
 	if !ok {
 		return fmt.Errorf("no transitions defined from state %q", tr.State)

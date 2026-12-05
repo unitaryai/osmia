@@ -252,14 +252,9 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 		assert.Equal(t, "/api/v4/projects/acme%2Fwidgets/merge_requests/42", r.URL.EscapedPath())
 
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(glMR{
-			IID:          42,
-			Title:        "Feature MR",
-			WebURL:       "https://gitlab.com/acme/widgets/-/merge_requests/42",
-			State:        "merged",
-			SourceBranch: "feature/x",
-			TargetBranch: "main",
-		})
+		_, _ = w.Write([]byte(`{"iid":42,"web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42",
+			"state":"merged","merge_commit_sha":"abc123","source_branch":"feature/x","target_branch":"main",
+			"target_project_id":105,"source_project_id":106}`))
 	}))
 	defer srv.Close()
 
@@ -269,6 +264,9 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 
 	assert.Equal(t, 42, pr.Number)
 	assert.Equal(t, "merged", pr.State)
+	assert.Equal(t, "abc123", pr.MergeSHA)
+	assert.EqualValues(t, 105, pr.ProjectID)
+	assert.EqualValues(t, 106, pr.SourceProjectID)
 }
 
 func TestGitLabSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

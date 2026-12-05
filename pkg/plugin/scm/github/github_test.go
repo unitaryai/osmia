@@ -231,15 +231,9 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 		assert.Equal(t, "/repos/acme/widgets/pulls/42", r.URL.Path)
 
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ghPR{
-			Number:  42,
-			Title:   "Feature PR",
-			HTMLURL: "https://github.com/acme/widgets/pull/42",
-			State:   "closed",
-			Merged:  true,
-			Head:    ghHead{Ref: "feature/x"},
-			Base:    ghHead{Ref: "main"},
-		})
+		_, _ = w.Write([]byte(`{"number":42,"html_url":"https://github.com/acme/widgets/pull/42",
+			"state":"closed","merged":true,"merge_commit_sha":"abc123",
+			"head":{"ref":"feature/x","repo":{"id":106}},"base":{"ref":"main","repo":{"id":105}}}`))
 	}))
 	defer srv.Close()
 
@@ -249,6 +243,9 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 
 	assert.Equal(t, 42, pr.Number)
 	assert.Equal(t, "merged", pr.State)
+	assert.Equal(t, "abc123", pr.MergeSHA)
+	assert.EqualValues(t, 105, pr.ProjectID)
+	assert.EqualValues(t, 106, pr.SourceProjectID)
 }
 
 func TestGitHubSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

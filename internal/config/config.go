@@ -15,6 +15,7 @@ import (
 // Config is the top-level configuration for the Osmia controller,
 // loaded from osmia-config.yaml.
 type Config struct {
+	Shadow               bool                       `yaml:"shadow"`
 	Ticketing            TicketingConfig            `yaml:"ticketing"`
 	Notifications        NotificationsConfig        `yaml:"notifications"`
 	Secrets              SecretsConfig              `yaml:"secrets"`
@@ -41,7 +42,14 @@ type Config struct {
 	CompetitiveExecution CompetitiveExecutionConfig `yaml:"competitive_execution"`
 	Audit                AuditConfig                `yaml:"audit"`
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
+	MergeRelease         MergeReleaseConfig         `yaml:"merge_release"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
+}
+
+// MergeReleaseConfig runs an installation-configured command after a merge.
+type MergeReleaseConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Command []string `yaml:"command"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.

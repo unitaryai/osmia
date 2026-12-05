@@ -343,6 +343,8 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 		promptEngine                bool
 	}{
 		{name: "controller Secret", secret: "review-auth", configuredKey: "token"},
+		{name: "ticketing Secret", secret: "ticketing-auth", configuredKey: "token"},
+		{name: "Telegram notification Secret", secret: "telegram-auth", configuredKey: "token"},
 		{name: "different command key", secret: "tool-auth", configuredKey: "other-key"},
 		{name: "unconfigured command model reference", secret: "tool-auth"},
 		{name: "prompt engine requests a non-model reference", secret: "tool-auth", promptEngine: true},
@@ -369,6 +371,10 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 			r.config.Engines.Default = eng.Name()
 			r.config.Engines.Command = &cfg
 			r.config.Review = config.ReviewConfig{Backend: "coderabbit", Config: map[string]any{"api_key_secret": "review-auth"}}
+			r.config.Ticketing.Config = map[string]any{"token_secret": "ticketing-auth"}
+			r.config.Notifications.Channels = []config.ChannelConfig{
+				{Backend: "telegram", Config: map[string]any{"token_secret": "telegram-auth"}},
+			}
 
 			require.Error(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: "https://gitlab.com/team/repo"}))
 			jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
@@ -533,7 +539,8 @@ func checkShadowWaitForTerminatingPod(t *testing.T, engineName string) {
 	ctx := t.Context()
 	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
-	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+	backend := newMockTicketing(nil)
+	r := newShadowTestReconciler(backend, store, k8s)
 	defer r.stopEarly()
 	if engineName == command.Name {
 		cfg := command.Config{Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"}}
@@ -581,4 +588,8 @@ func checkShadowWaitForTerminatingPod(t *testing.T, engineName string) {
 	require.Equal(t, taskrun.StateFailed, run.State)
 	require.NotNil(t, run.Result)
 	assert.Equal(t, reason, run.Result.Summary)
+	assert.Empty(t, backend.markedProgress)
+	assert.Empty(t, backend.markedComplete)
+	assert.Empty(t, backend.markedFailed)
+	assert.Empty(t, backend.comments)
 }

@@ -17,10 +17,14 @@ import (
 // Name identifies the command engine in configuration and ticket labels.
 const Name = "command"
 
+// ShadowEnv identifies a controller-authorised shadow command invocation.
+const ShadowEnv = "OSMIA_SHADOW"
+
 // Config defines the executable and its container settings.
 type Config struct {
 	Image                 string                         `yaml:"image"`
 	Command               []string                       `yaml:"command"`
+	ShadowCommand         []string                       `yaml:"shadow_command,omitempty"`
 	Env                   map[string]string              `yaml:"env,omitempty"`
 	SecretKeyRefs         map[string]engine.SecretKeyRef `yaml:"secret_key_refs,omitempty"`
 	ResourceRequests      engine.Resources               `yaml:"resource_requests,omitempty"`
@@ -36,23 +40,37 @@ func (c Config) Validate() error {
 	if _, err := reference.Parse(c.Image); err != nil {
 		return fmt.Errorf("image must be a valid container image reference")
 	}
-	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
-		return fmt.Errorf("command must contain an executable")
+	if err := validateArgv("command", c.Command); err != nil {
+		return err
 	}
-	for i, arg := range c.Command {
-		if strings.ContainsRune(arg, 0) {
-			return fmt.Errorf("command argument %d contains a null byte", i)
+	if c.ShadowCommand != nil {
+		if err := validateArgv("shadow_command", c.ShadowCommand); err != nil {
+			return err
 		}
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	for name := range (engine.Task{}).Environment() {
+	reserved := (engine.Task{}).Environment()
+	reserved[ShadowEnv] = ""
+	for name := range reserved {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}
 		if _, exists := c.SecretKeyRefs[name]; exists {
 			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
+		}
+	}
+	return nil
+}
+
+func validateArgv(field string, argv []string) error {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return fmt.Errorf("%s must contain an executable", field)
+	}
+	for i, arg := range argv {
+		if strings.ContainsRune(arg, 0) {
+			return fmt.Errorf("%s argument %d contains a null byte", field, i)
 		}
 	}
 	return nil

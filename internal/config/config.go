@@ -317,6 +317,29 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
+// UnmarshalYAML restricts shadow_command to the command engine block.
+func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
+	var blocks map[string]any
+	if err := value.Decode(&blocks); err != nil {
+		return err
+	}
+	if _, exists := blocks["shadow_command"]; exists {
+		return fmt.Errorf("shadow_command is only supported under engines.command")
+	}
+	for name, block := range blocks {
+		if name == command.Name {
+			continue
+		}
+		if fields, ok := block.(map[string]any); ok {
+			if _, exists := fields["shadow_command"]; exists {
+				return fmt.Errorf("shadow_command is only supported under engines.command")
+			}
+		}
+	}
+	type engineFields EnginesConfig
+	return value.Decode((*engineFields)(e))
+}
+
 // DefaultChain returns the configured engines in their attempt order.
 func (e EnginesConfig) DefaultChain() []string {
 	first := e.Default

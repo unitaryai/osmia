@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -132,6 +133,28 @@ func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) 
 	}
 }
 
+func (r *Reconciler) buildLaunchExecutionSpec(spec launchSpec) (*engine.ExecutionSpec, error) {
+	if !spec.TaskRun.Shadow || spec.EngineName != command.Name {
+		return spec.Engine.BuildExecutionSpec(spec.Task, spec.EngineConfig)
+	}
+	cfg := r.config.Engines.Command
+	if cfg == nil || len(cfg.ShadowCommand) == 0 {
+		return nil, fmt.Errorf("command engine requires shadow_command in shadow mode")
+	}
+
+	// The controller has authorised the shadow argv. Use the engine to build the
+	// base spec, then replace the command before the spec can reach a Job builder.
+	task := spec.Task
+	task.Shadow = false
+	execSpec, err := spec.Engine.BuildExecutionSpec(task, spec.EngineConfig)
+	if err != nil {
+		return nil, err
+	}
+	execSpec.Command = slices.Clone(cfg.ShadowCommand)
+	execSpec.Env[command.ShadowEnv] = "true"
+	return execSpec, nil
+}
+
 // launchTaskRun runs the task-launch tail shared by ProcessTicket and
 // ProcessIncidentEvent: prepare session storage, build the execution
 // spec, build and create the Kubernetes Job, transition the TaskRun to
@@ -153,7 +176,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("preparing session storage: %w", err)
 	}
 
-	execSpec, err := spec.Engine.BuildExecutionSpec(spec.Task, spec.EngineConfig)
+	execSpec, err := r.buildLaunchExecutionSpec(spec)
 	if err != nil {
 		return nil, fmt.Errorf("building execution spec: %w", err)
 	}

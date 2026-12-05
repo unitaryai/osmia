@@ -1083,12 +1083,12 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 			return
 		}
 		defer r.releaseJobAttempt(tr.ID)
-		if tr.Shadow {
-			r.completeShadowAttempt(ctx, tr, job, condition)
-			return
-		}
 		if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
 			r.completeCommandAttempt(ctx, tr, job, condition, format)
+			return
+		}
+		if tr.Shadow {
+			r.completeShadowAttempt(ctx, tr, job, condition)
 			return
 		}
 		switch condition.Type {
@@ -2784,7 +2784,7 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 		// Capture the final result event so handleJobComplete can use it.
 		// Merges the latest cost data into the result.
 		resultProcessor := func(_ context.Context, event *agentstream.StreamEvent) {
-			if tr.Shadow || event.Type != agentstream.EventResult {
+			if (tr.Shadow && !format.FinalResult) || event.Type != agentstream.EventResult {
 				return
 			}
 			re, ok := event.Parsed.(*agentstream.ResultEvent)

@@ -56,7 +56,9 @@ The controller withholds its SCM and Slack credentials from shadow agents. Shado
 
 The controller reserves each provider-scoped ticket in the SQLite TaskRun store before dispatching a Job. Shortcut polling and native webhooks use the configured token’s workspace to identify stories. A native webhook can supply just the story ID. Keep the database on a persistent volume. A restart adopts a surviving Job or records an interrupted launch if the Job is gone. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
 
-The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Other engines report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run. Configured notifications identify shadow runs.
+The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run. Configured notifications identify shadow runs.
+
+To opt the command engine into shadow mode, set `engines.command.shadow_command` to the argument list for a command that performs no external writes. The controller requires this list for shadow command jobs, sets `OSMIA_SHADOW=true`, and reads the final NDJSON result from the Job's logs. Live jobs use `command` and leave `OSMIA_SHADOW` unset.
 
 ### GitHub Issues
 

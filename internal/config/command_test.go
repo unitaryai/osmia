@@ -23,10 +23,15 @@ func TestLoadCommandEngine(t *testing.T) {
 		{name: "missing command", yaml: "  command:\n    image: tool:v1\n", errMsg: "engines.command: command"},
 		{name: "blank executable", yaml: "  command:\n    image: tool:v1\n    command: [' ', arg]\n", errMsg: "engines.command: command"},
 		{name: "string command", yaml: "  command:\n    image: tool:v1\n    command: tool\n", errMsg: "parsing config file"},
+		{name: "shadow command on another engine", yaml: "  codex:\n    shadow_command: [tool]\n", errMsg: "shadow_command is only supported under engines.command"},
+		{name: "empty shadow argv", yaml: "  command:\n    image: tool:v1\n    command: [tool]\n    shadow_command: []\n", errMsg: "engines.command: shadow_command must contain an executable"},
+		{name: "blank shadow executable", yaml: "  command:\n    image: tool:v1\n    command: [tool]\n    shadow_command: [' ', arg]\n", errMsg: "engines.command: shadow_command must contain an executable"},
+		{name: "null byte in shadow argument", yaml: "  command:\n    image: tool:v1\n    command: [tool]\n    shadow_command: [tool, \"\\0\"]\n", errMsg: "engines.command: shadow_command argument 1 contains a null byte"},
 		{name: "valid", yaml: `  default: command
   command:
     image: registry.example.com/tool:v1
     command: [tool, check, '$(OSMIA_TICKET_ID)', '$$(OSMIA_TICKET_ID)']
+    shadow_command: [tool, preview]
     env:
       TOOL_MODE: check
     secret_env:
@@ -41,7 +46,7 @@ func TestLoadCommandEngine(t *testing.T) {
     active_deadline_seconds: 120
 `},
 	}
-	for _, name := range []string{"OSMIA_TASK_ID", "OSMIA_TICKET_ID", "OSMIA_REPO_URL"} {
+	for _, name := range []string{"OSMIA_TASK_ID", "OSMIA_TICKET_ID", "OSMIA_REPO_URL", "OSMIA_SHADOW"} {
 		base := "  command:\n    image: tool:v1\n    command: [tool]\n"
 		tests = append(tests,
 			struct{ name, yaml, errMsg string }{name + " literal override", base + "    env: {" + name + ": override}\n", name},
@@ -63,6 +68,7 @@ func TestLoadCommandEngine(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, spec.SecretEnv)
 			require.Equal(t, []string{"tool", "check", "$(OSMIA_TICKET_ID)", "$$(OSMIA_TICKET_ID)"}, spec.Command)
+			require.Equal(t, []string{"tool", "preview"}, cfg.Engines.Command.ShadowCommand)
 			require.Equal(t, "tool-auth", cfg.Engines.Command.SecretKeyRefs["TOOL_TOKEN"].SecretName)
 			require.Equal(t, "64Mi", cfg.Engines.Command.ResourceRequests.Memory)
 			require.Equal(t, 120, cfg.Engines.Command.ActiveDeadlineSeconds)

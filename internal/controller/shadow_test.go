@@ -362,25 +362,34 @@ func TestShadowDispatchWithholdsControllerCredentials(t *testing.T) {
 }
 
 func TestShadowDispatchUsesOnlyPermittedCommandSecretRefs(t *testing.T) {
-	const envName = "REPO_CREDENTIAL"
 	for _, tt := range []struct {
 		name, engineName, secretName, configuredKey string
+		envName                                     string
 		wantJob                                     bool
 	}{
 		{name: "matching operator ref", engineName: command.Name, secretName: "tool-auth", configuredKey: "token", wantJob: true},
 		{name: "ticketing secret", engineName: command.Name, secretName: "ticketing-auth", configuredKey: "token"},
+		{name: "review secret", engineName: command.Name, secretName: "review-auth", configuredKey: "token"},
+		{name: "telegram secret", engineName: command.Name, secretName: "telegram-auth", configuredKey: "token"},
 		{name: "non-command ref", engineName: "codex", secretName: "tool-auth", configuredKey: "token"},
 		{name: "different key", engineName: command.Name, secretName: "tool-auth", configuredKey: "other-key"},
+		{name: "model name does not exempt an unconfigured command ref", engineName: command.Name, secretName: "tool-auth", envName: "ANTHROPIC_API_KEY"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
 			defer func() { require.NoError(t, store.Close()) }()
 			k8s := fake.NewSimpleClientset()
+			envName := tt.envName
+			if envName == "" {
+				envName = "REPO_CREDENTIAL"
+			}
 			ref := engine.SecretKeyRef{SecretName: tt.secretName, Key: "token"}
 			cfg := command.Config{
 				Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
-				SecretKeyRefs: map[string]engine.SecretKeyRef{envName: {SecretName: tt.secretName, Key: tt.configuredKey}},
+			}
+			if tt.configuredKey != "" {
+				cfg.SecretKeyRefs = map[string]engine.SecretKeyRef{envName: {SecretName: tt.secretName, Key: tt.configuredKey}}
 			}
 			var eng engine.ExecutionEngine
 			if tt.engineName == command.Name {
@@ -396,6 +405,8 @@ func TestShadowDispatchUsesOnlyPermittedCommandSecretRefs(t *testing.T) {
 			r.config.Engines.Default = tt.engineName
 			r.config.Engines.Command = &cfg
 			r.config.Ticketing.Config = map[string]any{"token_secret": "ticketing-auth"}
+			r.config.Review = config.ReviewConfig{Backend: "coderabbit", Config: map[string]any{"api_key_secret": "review-auth"}}
+			r.config.Notifications.Channels = []config.ChannelConfig{{Backend: "telegram", Config: map[string]any{"token_secret": "telegram-auth"}}}
 
 			err := r.ProcessTicket(ctx, ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://gitlab.com/team/repo"})
 			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
@@ -571,11 +582,27 @@ func TestShadowRecoversAfterReservationUpdateFails(t *testing.T) {
 }
 
 func TestShadowWaitsForTerminatingPodAndKeepsJobFailure(t *testing.T) {
+	for _, engineName := range []string{"codex", command.Name} {
+		t.Run(engineName, func(t *testing.T) {
+			checkShadowWaitForTerminatingPod(t, engineName)
+		})
+	}
+}
+
+func checkShadowWaitForTerminatingPod(t *testing.T, engineName string) {
+	t.Helper()
 	ctx := t.Context()
 	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
 	defer func() { require.NoError(t, store.Close()) }()
 	k8s := fake.NewSimpleClientset()
 	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+	defer r.stopEarly()
+	if engineName == command.Name {
+		cfg := command.Config{Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"}}
+		r.config.Engines.Default = command.Name
+		r.config.Engines.Command = &cfg
+		WithEngine(command.New(cfg))(r)
+	}
 	require.NoError(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"}))
 	jobs := k8s.BatchV1().Jobs("test-ns")
 	list, err := jobs.List(ctx, metav1.ListOptions{})
@@ -593,7 +620,8 @@ func TestShadowWaitsForTerminatingPodAndKeepsJobFailure(t *testing.T) {
 	terminating := metav1.Now()
 	_, err = k8s.CoreV1().Pods("test-ns").Create(ctx, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "terminating", DeletionTimestamp: &terminating, Labels: map[string]string{batchv1.JobNameLabel: job.Name},
+			Name: "terminating", DeletionTimestamp: &terminating,
+			Labels:          map[string]string{batchv1.JobNameLabel: job.Name, batchv1.ControllerUidLabel: string(job.UID)},
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},

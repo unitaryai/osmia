@@ -39,6 +39,17 @@ type commandOutcome struct {
 // completeCommandAttempt runs with the observed Job attempt claimed.
 func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition, format *adapters.Format) {
 	outcome, err := r.collectFinalResult(ctx, tr, job, condition.Type, format)
+	if errors.Is(err, errShadowPodTerminating) {
+		if time.Since(condition.LastTransitionTime.Time) < shadowPodTerminationWait {
+			return
+		}
+		reason := shadowPodTerminationFailure
+		if condition.Type == batchv1.JobFailed {
+			reason = jobFailureReason(condition, reason)
+		}
+		r.failJob(ctx, tr, reason, false)
+		return
+	}
 	r.mu.Lock()
 	tr.Result = outcome.result
 	r.mu.Unlock()
@@ -84,8 +95,8 @@ func (r *Reconciler) collectFinalResult(ctx context.Context, tr *taskrun.TaskRun
 		}
 		var outcome commandOutcome
 		outcome, err = r.readCompletedResult(ctx, tr, job, condition, reader)
-		if err == nil {
-			return outcome, nil
+		if err == nil || errors.Is(err, errShadowPodTerminating) {
+			return outcome, err
 		}
 	}
 	return commandOutcome{}, err
@@ -94,7 +105,7 @@ func (r *Reconciler) collectFinalResult(ctx context.Context, tr *taskrun.TaskRun
 func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobConditionType, reader *agentstream.Reader) (commandOutcome, error) {
 	ctx, cancel := context.WithTimeout(ctx, finalResultTimeout)
 	defer cancel()
-	pod, err := r.completedCommandPod(ctx, job, condition)
+	pod, err := r.completedCommandPod(ctx, job, condition, tr.Shadow)
 	if err != nil {
 		return commandOutcome{}, err
 	}
@@ -125,7 +136,7 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 
 // completedCommandPod returns nil only when the failed Job did not start the
 // command. Missing or conflicting evidence is an unknown outcome.
-func (r *Reconciler) completedCommandPod(ctx context.Context, job *batchv1.Job, condition batchv1.JobConditionType) (*corev1.Pod, error) {
+func (r *Reconciler) completedCommandPod(ctx context.Context, job *batchv1.Job, condition batchv1.JobConditionType, shadow bool) (*corev1.Pod, error) {
 	if job.UID == "" {
 		return nil, fmt.Errorf("%w: job %s has no uid", errCommandPodUnknown, job.Name)
 	}
@@ -133,6 +144,11 @@ func (r *Reconciler) completedCommandPod(ctx context.Context, job *batchv1.Job, 
 	pods, err := r.k8sClient.CoreV1().Pods(r.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return nil, err
+	}
+	if shadow {
+		if _, _, terminating := shadowResultPod(pods.Items, job, condition); terminating {
+			return nil, errShadowPodTerminating
+		}
 	}
 
 	phase := corev1.PodSucceeded

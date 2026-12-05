@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,9 +23,12 @@ import (
 )
 
 const (
-	shadowPodTerminationWait = time.Minute
-	shadowLogReadTimeout     = 10 * time.Second
+	shadowPodTerminationWait    = time.Minute
+	shadowPodTerminationFailure = "shadow result missing: pod did not finish terminating"
+	shadowLogReadTimeout        = 10 * time.Second
 )
+
+var errShadowPodTerminating = errors.New("owned shadow job pod is still terminating")
 
 func (r *Reconciler) completeShadowAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition) {
 	result, failure, err := r.readShadowResult(ctx, tr.CurrentEngine, job, condition)
@@ -76,9 +80,9 @@ func (r *Reconciler) readShadowResult(ctx context.Context, engineName string, jo
 	podName, terminated, terminating := shadowResultPod(list.Items, job, condition.Type)
 	if terminating {
 		if time.Since(condition.LastTransitionTime.Time) < shadowPodTerminationWait {
-			return nil, "", fmt.Errorf("owned shadow job pod is still terminating")
+			return nil, "", errShadowPodTerminating
 		}
-		return nil, "shadow result missing: pod did not finish terminating", nil
+		return nil, shadowPodTerminationFailure, nil
 	}
 	if terminated == nil {
 		return nil, "shadow result missing: no owned pod matches the job outcome", nil

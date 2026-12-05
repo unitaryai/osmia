@@ -59,6 +59,7 @@ type TaskRun struct {
 	ID             string   `json:"id"`
 	IdempotencyKey string   `json:"idempotency_key"`
 	TicketID       string   `json:"ticket_id"`
+	Shadow         bool     `json:"shadow,omitempty"`
 	Engine         string   `json:"engine"`
 	CurrentEngine  string   `json:"current_engine"`
 	EngineAttempts []string `json:"engine_attempts,omitempty"`
@@ -140,6 +141,7 @@ type TaskRun struct {
 	// in-memory ticket cache, which a restart empties. Persisting them here
 	// lets review monitoring resume after a restart.
 	TicketTitle       string `json:"ticket_title,omitempty"`
+	TicketURL         string `json:"ticket_url,omitempty"`
 	TicketDescription string `json:"ticket_description,omitempty"`
 	RepoURL           string `json:"repo_url,omitempty"`
 

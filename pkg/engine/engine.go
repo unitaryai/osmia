@@ -32,7 +32,12 @@ type TaskResult struct {
 	// own result shape without widening this struct. Nil when the run had no
 	// schema.
 	RawStructured json.RawMessage `json:"raw_structured,omitempty"`
+	// RawResult preserves a shadow agent's result when it has no structured output envelope.
+	RawResult json.RawMessage `json:"raw_result,omitempty"`
 }
+
+// ShadowInstructions keeps changes local and provides a result through the pod status.
+const ShadowInstructions = "This is a shadow run. Work locally and run relevant checks. Do not modify the ticket, push branches, or open or update a pull or merge request. At the end, write one JSON object with success (boolean), summary (string), and any extra result fields to /dev/termination-log. Keep it under 4 KiB.\n"
 
 // Resources describes CPU and memory requirements.
 type Resources struct {
@@ -74,6 +79,8 @@ type Task struct {
 	// URL). Used in the prompt to instruct the agent to reference the ticket
 	// in merge request titles and descriptions.
 	TicketURL string `json:"ticket_url,omitempty"`
+	// Shadow keeps the agent's work in its workspace.
+	Shadow bool `json:"shadow,omitempty"`
 	// BranchPrefix is prepended to the ticket ID to form the branch name
 	// and the ticket reference in MR titles (e.g. "sc-" for Shortcut).
 	// Default: "osmia/".

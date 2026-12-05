@@ -92,27 +92,54 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	return nil
 }
 
+// Exists reports whether a TaskRun with the given ID has been stored.
+func (s *SQLiteStore) Exists(ctx context.Context, id string) (bool, error) {
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return false, fmt.Errorf("checking task run %q: %w", id, err)
+	}
+	return exists, nil
+}
+
+// Create inserts a TaskRun and reports whether it was new.
+func (s *SQLiteStore) Create(ctx context.Context, tr *TaskRun) (bool, error) {
+	result, err := s.write(ctx, tr, "DO NOTHING")
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("counting inserted task runs: %w", err)
+	}
+	return count == 1, nil
+}
+
 // Save persists a TaskRun by upserting its row, keyed by ID.
 func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
-	if tr == nil {
-		return fmt.Errorf("cannot save nil task run")
-	}
-
-	contentJSON, err := json.Marshal(tr)
-	if err != nil {
-		return fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
-	}
-
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
+	_, err := s.write(ctx, tr, `DO UPDATE SET
 			idempotency_key = excluded.idempotency_key,
 			ticket_id = excluded.ticket_id,
 			state = excluded.state,
 			job_name = excluded.job_name,
 			content_json = excluded.content_json,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at`)
+	return err
+}
+
+func (s *SQLiteStore) write(ctx context.Context, tr *TaskRun, onConflict string) (sql.Result, error) {
+	if tr == nil {
+		return nil, fmt.Errorf("cannot save nil task run")
+	}
+
+	contentJSON, err := json.Marshal(tr)
+	if err != nil {
+		return nil, fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
+	}
+
+	result, err := s.db.ExecContext(ctx,
+		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) `+onConflict,
 		tr.ID,
 		tr.IdempotencyKey,
 		tr.TicketID,
@@ -123,9 +150,9 @@ func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
 		tr.UpdatedAt.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
-		return fmt.Errorf("upserting task run %q: %w", tr.ID, err)
+		return nil, fmt.Errorf("writing task run %q: %w", tr.ID, err)
 	}
-	return nil
+	return result, nil
 }
 
 // Get retrieves a TaskRun by ID. Returns an error if not found.

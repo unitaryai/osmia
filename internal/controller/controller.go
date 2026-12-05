@@ -462,6 +462,12 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	if r.taskRunStore == nil {
 		r.taskRunStore = taskrun.NewMemoryStore()
 	}
+	if cfg.Shadow {
+		if r.ticketing != nil {
+			r.ticketing = shadowTicketing{backend: r.ticketing, logger: r.logger}
+		}
+		r.reviewPoller = nil
+	}
 	r.useCases = newUseCaseRegistry()
 
 	// Work started before Run needs a context that Run can cancel.
@@ -634,7 +640,11 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 			)
 			continue
 		}
-		activeCount++
+		if r.config.Shadow {
+			activeCount = r.activeJobCount()
+		} else {
+			activeCount++
+		}
 	}
 
 	return nil
@@ -646,6 +656,20 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket) error {
 	// Generate idempotency key.
 	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
+
+	var store shadowStore
+	if r.config.Shadow {
+		var ok bool
+		store, ok = r.taskRunStore.(shadowStore)
+		if !ok {
+			return fmt.Errorf("shadow mode requires a persistent task run store with atomic creation")
+		}
+		idempotencyKey = shadowRunID(ticket)
+		exists, err := store.Exists(ctx, idempotencyKey)
+		if err != nil || exists {
+			return err
+		}
+	}
 
 	// Check for existing TaskRun (idempotency).
 	r.mu.RLock()
@@ -662,21 +686,24 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		r.mu.RUnlock()
 	}
 
-	// Cache the ticket so completion handlers can access its metadata.
-	r.mu.Lock()
-	r.ticketCache[ticket.ID] = ticket
-	r.mu.Unlock()
+	// Shadow intake caches the ticket after reserving its run.
+	if !r.config.Shadow {
+		r.mu.Lock()
+		r.ticketCache[ticket.ID] = ticket
+		r.mu.Unlock()
+	}
 
 	// Resolve missing repository URL: try to extract from the description,
 	// then fall back to async Slack polling. Without a RepoURL the agent
 	// cannot push work, so reject rather than burning tokens.
 	if ticket.RepoURL == "" {
 		if r.resolveRepoURL(ctx, &ticket) {
-			// Extraction succeeded — update the cache and continue.
-			r.mu.Lock()
-			r.ticketCache[ticket.ID] = ticket
-			r.mu.Unlock()
-		} else if r.repoURLPoller != nil {
+			if !r.config.Shadow {
+				r.mu.Lock()
+				r.ticketCache[ticket.ID] = ticket
+				r.mu.Unlock()
+			}
+		} else if !r.config.Shadow && r.repoURLPoller != nil {
 			// Start async Slack polling; ProcessTicket returns immediately.
 			// Need engine chain for resumption after the URL arrives.
 			engineChain := r.engineSelector.SelectEngines(ticket)
@@ -742,21 +769,37 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	// registered, launch multiple candidate jobs in parallel instead of a
 	// single job. launchTournament handles ticket caching, metrics, and
 	// notification itself, so we return directly after calling it.
-	if r.tournamentCoordinator != nil &&
+	if !r.config.Shadow && r.tournamentCoordinator != nil &&
 		r.config.CompetitiveExecution.Enabled &&
 		r.config.CompetitiveExecution.DefaultCandidates >= 2 &&
 		len(r.engines) >= 2 {
 		return r.launchTournament(ctx, ticket)
 	}
 
-	// Create and persist the TaskRun.
-	tr := r.newLaunchTaskRun(ctx,
-		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
-		idempotencyKey,
-		ticket.ID,
-		engineName,
-		usecase.NameTicketing,
-	)
+	var tr *taskrun.TaskRun
+	if r.config.Shadow {
+		var err error
+		tr, err = newShadowTaskRun(idempotencyKey, ticket, engineName)
+		if err != nil {
+			return err
+		}
+		created, err := store.Create(ctx, tr)
+		if err != nil || !created {
+			return err
+		}
+
+		r.mu.Lock()
+		r.ticketCache[ticket.ID] = ticket
+		r.mu.Unlock()
+	} else {
+		tr = r.newLaunchTaskRun(ctx,
+			fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
+			idempotencyKey,
+			ticket.ID,
+			engineName,
+			usecase.NameTicketing,
+		)
+	}
 
 	// Check pre-start approval gate: if configured, hold the TaskRun in
 	// NeedsHuman state instead of launching a job immediately.
@@ -826,6 +869,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		Description:   ticket.Description,
 		RepoURL:       ticket.RepoURL,
 		TicketURL:     ticket.ExternalURL,
+		Shadow:        tr.Shadow,
 		BranchPrefix:  r.branchPrefix(),
 		Labels:        ticket.Labels,
 		MemoryContext: memoryContext,
@@ -836,7 +880,11 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	// Send start notification before building the spec so that the returned
 	// thread reference can be injected into the container environment, allowing
 	// agent pods to post threaded Slack replies via the MCP server.
-	threadRef := r.runNotifyStart(ctx, ticket)
+	notificationTicket := ticket
+	if tr.Shadow {
+		notificationTicket = shadowNotificationTicket(ticket)
+	}
+	threadRef := r.runNotifyStart(ctx, notificationTicket)
 	tr.NotificationThreadRef = threadRef
 	injectThreadRef(&engineCfg, threadRef)
 
@@ -858,8 +906,11 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 			}
 		},
 		LogMessage: "job created",
-		LogFields:  []any{"ticket_id", ticket.ID},
+		LogFields:  []any{"ticket_id", ticket.ID, "shadow", tr.Shadow},
 	})
+	if err != nil && tr.Shadow {
+		r.recordShadowLaunchFailure(ctx, tr, err)
+	}
 	return err
 }
 
@@ -955,6 +1006,7 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 // handleJobComplete processes a successfully completed job.
 func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun) {
 	r.drainStreamReader(ctx, tr.ID)
+	r.readShadowTerminationResult(ctx, tr)
 
 	// A job that exits cleanly only means the agent stopped. When the agent
 	// says it could not do the task, the run has failed, and the ticket must
@@ -1000,7 +1052,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 
 	// Check pre-merge approval gate: hold the TaskRun in NeedsHuman state
 	// before marking the ticket complete, so a human can review the output.
-	if r.hasApprovalGate("pre_merge") {
+	if !tr.Shadow && r.hasApprovalGate("pre_merge") {
 		r.mu.Lock()
 		if err := tr.Transition(taskrun.StateNeedsHuman); err != nil {
 			r.mu.Unlock()
@@ -1042,7 +1094,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// Optional code review gate — only runs when explicitly enabled. When the
 	// review backend signals that the diff did not pass, the task run is failed
 	// so the ticket is not closed without a passing review.
-	if r.config.CodeReview.Enabled && r.reviewBackend != nil {
+	if !tr.Shadow && !r.config.Shadow && r.config.CodeReview.Enabled && r.reviewBackend != nil {
 		timeoutMinutes := r.config.CodeReview.TimeoutMinutes
 		if timeoutMinutes <= 0 {
 			timeoutMinutes = 15
@@ -1133,8 +1185,8 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
 	r.mu.RUnlock()
 
-	if r.ticketing != nil {
-		if err := r.ticketing.MarkComplete(ctx, tr.TicketID, result); err != nil {
+	if backend := r.ticketingForRun(tr); backend != nil {
+		if err := backend.MarkComplete(ctx, tr.TicketID, result); err != nil {
 			r.logger.ErrorContext(ctx, "failed to mark ticket complete",
 				"ticket_id", tr.TicketID,
 				"error", err,
@@ -1142,6 +1194,12 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		}
 	}
 
+	if tr.Shadow {
+		cachedTicket = shadowNotificationTicket(ticketing.Ticket{
+			ID: tr.TicketID, Title: tr.TicketTitle, ExternalURL: tr.TicketURL,
+		})
+		hasTicket = true
+	}
 	if hasTicket {
 		// Post detailed completion to the thread (no broadcast).
 		for _, n := range r.notifiers {
@@ -1224,7 +1282,7 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 	}
 
 	// Reply to all batched review comments and resolve their threads.
-	if tr.ReviewCommentID != "" && tr.ReviewPRURL != "" {
+	if !r.config.Shadow && tr.ReviewCommentID != "" && tr.ReviewPRURL != "" {
 		backend, scmErr := r.scmFor(tr.ReviewPRURL)
 		if scmErr == nil {
 			replyBody := "Addressed. " + result.Summary
@@ -1464,6 +1522,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	// Drain rather than cancel, so the diagnosis below sees the agent's
 	// final events.
 	r.drainStreamReader(ctx, tr.ID)
+	r.readShadowTerminationResult(ctx, tr)
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupHintFile(ctx, tr.ID)
 	defer r.cleanupPodName(tr.ID)
@@ -1504,8 +1563,8 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	// fallback or retry is actually possible: the analyser may call an LLM.
 	r.mu.RLock()
 	chain := r.engineChains[tr.IdempotencyKey]
-	canFallBack := len(chain) > len(tr.EngineAttempts)
-	canRetry := tr.RetryCount < tr.MaxRetries
+	canFallBack := !tr.Shadow && len(chain) > len(tr.EngineAttempts)
+	canRetry := !tr.Shadow && tr.RetryCount < tr.MaxRetries
 	r.mu.RUnlock()
 
 	var diag *diagnosis.Diagnosis
@@ -1553,7 +1612,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		return
 	}
 
-	if tr.RetryCount < tr.MaxRetries {
+	if !tr.Shadow && tr.RetryCount < tr.MaxRetries {
 		// Optionally enrich the retry with diagnosis-based instructions.
 		retryPrompt := ""
 		shouldDoRetry := true
@@ -1619,6 +1678,9 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	// This run gets no further attempt, even when diagnosis stopped it with
 	// retries left, so mark them spent and let it count as finished.
 	tr.RetryCount = tr.MaxRetries
+	if tr.Shadow && tr.Result == nil {
+		tr.Result = &engine.TaskResult{Summary: reason}
+	}
 	r.mu.Unlock()
 
 	r.finishFailedRun(ctx, tr, reason)
@@ -1685,8 +1747,8 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
-	if r.ticketing != nil {
-		if err := r.ticketing.MarkFailed(ctx, tr.TicketID, reason); err != nil {
+	if backend := r.ticketingForRun(tr); backend != nil {
+		if err := backend.MarkFailed(ctx, tr.TicketID, reason); err != nil {
 			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
 				"ticket_id", tr.TicketID,
 				"error", err,
@@ -1695,8 +1757,12 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	}
 
 	// Update the original notification message with failure status.
-	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
-		fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+	if tr.Shadow {
+		r.notifyShadowFailure(ctx, tr)
+	} else {
+		r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
+			fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+	}
 
 	// Extract knowledge from the failed task into episodic memory.
 	if r.memoryExtractor != nil {
@@ -2227,7 +2293,7 @@ func priorMergeRequestURL(tr *taskrun.TaskRun) string {
 //   - tool-call count meets or exceeds the configured max-turns limit
 //   - the TaskRun has not yet reached its continuation limit
 func (r *Reconciler) shouldPromptContinuation(tr *taskrun.TaskRun) bool {
-	if r.config.Engines.ClaudeCode == nil || !r.config.Engines.ClaudeCode.ContinuationPrompt {
+	if tr.Shadow || r.config.Shadow || r.config.Engines.ClaudeCode == nil || !r.config.Engines.ClaudeCode.ContinuationPrompt {
 		return false
 	}
 	if r.approvalBackend == nil {
@@ -2599,6 +2665,9 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 					InputTokens:  lastCost.InputTokens,
 					OutputTokens: lastCost.OutputTokens,
 				},
+			}
+			if tr.Shadow {
+				tr.Result.RawResult = re.RawJSON
 			}
 			r.mu.Unlock()
 		}
@@ -3151,6 +3220,9 @@ func (r *Reconciler) branchPrefix() string {
 // hasApprovalGate returns true if the given gate name is present in the
 // configured approval gates list.
 func (r *Reconciler) hasApprovalGate(gate string) bool {
+	if r.config.Shadow {
+		return false
+	}
 	for _, g := range r.config.GuardRails.ApprovalGates {
 		if g == gate {
 			return true

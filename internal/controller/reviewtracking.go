@@ -25,7 +25,7 @@ const reviewRestoreWindow = 30 * 24 * time.Hour
 // exactly what a controller restart during a running job produces: that job's
 // PR was then never watched.
 func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
-	if r.reviewPoller == nil || prURL == "" {
+	if tr.Shadow || r.reviewPoller == nil || prURL == "" {
 		return
 	}
 
@@ -92,6 +92,9 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 	lastFollowUp := make(map[string]time.Time)
 
 	for _, tr := range runs {
+		if tr.Shadow {
+			continue
+		}
 		if tr.ReviewPRURL != "" {
 			followUps[tr.ReviewPRURL]++
 			if tr.CreatedAt.After(lastFollowUp[tr.ReviewPRURL]) {

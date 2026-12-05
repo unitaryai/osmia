@@ -268,8 +268,12 @@ func (e *ClineEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("Cline uses .clinerules for project-specific instructions.\n\n")
 
 	b.WriteString("## Instructions\n\n")
-	b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
-	b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
+	if task.Shadow {
+		b.WriteString(engine.ShadowInstructions)
+	} else {
+		b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
+		b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
+	}
 
 	// Guard rails embedded in prompt text (no hooks available).
 	b.WriteString("## Guard Rails\n\n")

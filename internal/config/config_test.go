@@ -949,6 +949,7 @@ guardrails:
 		taskRunStore   string
 		wantErrMsg     string
 		wantSQLitePath string
+		wantShadow     bool
 	}{
 		{
 			name:         "no taskrun_store block — defaults to memory",
@@ -970,6 +971,20 @@ taskrun_store:
     path: /data/taskruns.db
 `,
 			wantSQLitePath: "/data/taskruns.db",
+		},
+		{
+			name: "shadow mode with durable storage",
+			taskRunStore: `
+shadow: true
+taskrun_store:
+  backend: sqlite
+`,
+			wantShadow: true,
+		},
+		{
+			name:         "shadow mode without durable storage",
+			taskRunStore: "\nshadow: true\n",
+			wantErrMsg:   "shadow mode requires taskrun_store.backend to be sqlite",
 		},
 		{
 			name: "sqlite backend with no path — validation passes, default applied at startup",
@@ -1019,6 +1034,7 @@ taskrun_store:
 				return
 			}
 			require.NoError(t, err)
+			assert.Equal(t, tt.wantShadow, cfg.Shadow)
 			if tt.wantSQLitePath != "" {
 				assert.Equal(t, tt.wantSQLitePath, cfg.TaskRunStore.SQLite.Path)
 			}

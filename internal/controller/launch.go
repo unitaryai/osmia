@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/unitaryai/osmia/internal/metrics"
@@ -19,7 +20,7 @@ import (
 // already formed; launchTaskRun does not re-derive any of it.
 type launchSpec struct {
 	// TaskRun is the already-constructed TaskRun for this launch (see
-	// newLaunchTaskRun), already persisted once by its constructor.
+	// newLaunchTaskRun), already persisted before launch.
 	TaskRun *taskrun.TaskRun
 
 	// IdempotencyKey is the map key under r.taskRuns / r.engineChains.
@@ -181,9 +182,21 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("building k8s job: %w", err)
 	}
 
+	if tr.Shadow {
+		tr.JobName = job.Name
+		tr.EngineChain = spec.EngineChain
+		if err := r.taskRunStore.Save(ctx, tr); err != nil {
+			r.discardTaskSecret(ctx, tr.ID, secretPlan)
+			return nil, fmt.Errorf("recording shadow job before creation: %w", err)
+		}
+	}
+
 	if r.k8sClient != nil {
 		created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
 		if err != nil {
+			if tr.Shadow && !apierrors.IsAlreadyExists(err) {
+				r.deleteUnrecordedJob(ctx, tr, job.Name)
+			}
 			r.discardTaskSecret(ctx, tr.ID, secretPlan)
 			return nil, fmt.Errorf("creating k8s job: %w", err)
 		}
@@ -198,10 +211,12 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		}
 	}
 
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		return nil, fmt.Errorf("transitioning task run: %w", err)
+	if !tr.Shadow {
+		if err := tr.Transition(taskrun.StateRunning); err != nil {
+			return nil, fmt.Errorf("transitioning task run: %w", err)
+		}
+		tr.JobName = job.Name
 	}
-	tr.JobName = job.Name
 
 	r.mu.Lock()
 	r.taskRuns[spec.IdempotencyKey] = tr
@@ -209,7 +224,9 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr.EngineChain = spec.EngineChain
 	r.mu.Unlock()
 
-	r.saveTaskRunOrLog(ctx, tr)
+	if !tr.Shadow {
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()

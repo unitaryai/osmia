@@ -118,6 +118,7 @@ func main() {
 	logger.Info("configuration loaded",
 		"ticketing_backend", cfg.Ticketing.Backend,
 		"default_engine", cfg.Engines.Default,
+		"shadow", cfg.Shadow,
 	)
 
 	// --- Build Kubernetes client ---
@@ -454,7 +455,7 @@ func main() {
 	}
 
 	// --- Approval backend (non-critical) ---
-	if cfg.Approval.Backend != "" {
+	if !cfg.Shadow && cfg.Approval.Backend != "" {
 		approvalBackend, approvalErr := initApprovalBackend(cfg, k8sClient, *namespace, logger)
 		if approvalErr != nil {
 			logger.Warn("failed to initialise approval backend, continuing without",
@@ -506,7 +507,7 @@ func main() {
 	}
 
 	// --- Review backend (non-critical) ---
-	if cfg.Review.Backend != "" {
+	if !cfg.Shadow && cfg.Review.Backend != "" {
 		reviewBackend, reviewErr := initReviewBackend(cfg, k8sClient, *namespace, logger)
 		if reviewErr != nil {
 			logger.Warn("failed to initialise review backend, continuing without",
@@ -742,7 +743,7 @@ func main() {
 	}
 
 	// --- Competitive execution (tournament coordinator) ---
-	if cfg.CompetitiveExecution.Enabled {
+	if !cfg.Shadow && cfg.CompetitiveExecution.Enabled {
 		tc := tournament.NewCoordinator(logger.With("component", "tournament"))
 		opts = append(opts, controller.WithTournamentCoordinator(tc))
 		logger.Info("tournament coordinator enabled",
@@ -752,7 +753,7 @@ func main() {
 	}
 
 	// --- Review response (PR/MR comment monitoring) ---
-	if cfg.ReviewResponse.Enabled {
+	if !cfg.Shadow && cfg.ReviewResponse.Enabled {
 		classifier := reviewpoller.NewRuleBasedClassifier(cfg.ReviewResponse.IgnoreSummaryAuthors)
 		poller := reviewpoller.New(cfg.ReviewResponse, classifier, logger.With("component", "review-poller"))
 		if len(cfg.SCM.Backends) > 0 {

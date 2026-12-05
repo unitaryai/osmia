@@ -2,12 +2,13 @@ package config
 
 import (
 	"fmt"
-	apivalidation "k8s.io/apimachinery/pkg/api/validation"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // validateNonNegativeFloat returns an error if v < 0.
@@ -304,6 +305,10 @@ func (c *Config) Validate() error {
 		if g.Secret == "" {
 			return fmt.Errorf("webhook.generic.secret is required")
 		}
+	}
+
+	if c.Shadow && c.TaskRunStore.Backend != "sqlite" {
+		return fmt.Errorf("shadow mode requires taskrun_store.backend to be sqlite")
 	}
 
 	switch c.TaskRunStore.Backend {

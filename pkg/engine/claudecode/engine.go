@@ -550,6 +550,12 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 
 	b.WriteString("## Instructions\n\n")
 
+	if task.Shadow {
+		b.WriteString(engine.ShadowInstructions)
+		b.WriteString("Clone the repository into /workspace/repo and work there. Return the same result in your final response.\n")
+		return b.String(), nil
+	}
+
 	if task.RepoURL != "" {
 		branchName := task.ID
 		if task.TicketID != "" {

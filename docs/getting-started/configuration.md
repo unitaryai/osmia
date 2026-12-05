@@ -6,6 +6,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 
 | Section | Purpose |
 |---|---|
+| `shadow` | Run agents on real tickets without updating the ticketing system (default: `false`) |
 | `ticketing` | Where tasks come from (GitHub Issues, GitLab Issues, Jira via plugin) |
 | `engines` | Which AI coding agents are available and which is the default |
 | `notifications` | Where status updates are sent (Slack, Microsoft Teams via plugin) |
@@ -38,6 +39,22 @@ For the full set of fields and their defaults, see `charts/osmia/values.yaml` an
 ## Ticketing
 
 The ticketing backend is the primary input source. The controller polls it every reconciliation cycle (default: 30 seconds).
+
+### Shadow mode
+
+```yaml
+shadow: true
+taskrun_store:
+  backend: sqlite
+  sqlite:
+    path: /data/taskruns.db
+```
+
+Shadow mode reads real tickets through polling and webhooks. The controller logs attempted ticketing writes and leaves the tickets untouched. Agents are instructed to keep their changes in the workspace. Shadow runs skip approval holds, code review, PR/MR monitoring, and competitive execution.
+
+The controller reserves each ticket in the SQLite TaskRun store before dispatching a Job. Each ticket gets at most one attempt, including across restarts and interrupted launches. Keep the database on a persistent volume. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
+
+The TaskRun records the outcome and any JSON result the agent provides. A result can succeed without a branch or PR/MR URL. Configured notifications identify shadow runs.
 
 ### GitHub Issues
 

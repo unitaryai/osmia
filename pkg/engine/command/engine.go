@@ -71,6 +71,9 @@ func (c Config) validatePodVolumes() error {
 		if _, exists := volumes[volume.Name]; exists {
 			return fmt.Errorf("duplicate volume name %q", volume.Name)
 		}
+		if volume.PVCName != "" || volume.SubPath != "" {
+			return fmt.Errorf("volume %q: pvc_name and sub_path are unsupported", volume.Name)
+		}
 		if volume.MountPath != "" && !path.IsAbs(volume.MountPath) {
 			return fmt.Errorf("volume %q mount_path must be absolute", volume.Name)
 		}

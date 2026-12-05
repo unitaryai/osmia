@@ -12,10 +12,10 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
-func TestCheckSidecarSupport(t *testing.T) {
+func TestCheckSidecarAPIServerVersion(t *testing.T) {
 	t.Run("no sidecars skips discovery", func(t *testing.T) {
 		engines := config.EnginesConfig{Command: &command.Config{}}
-		require.NoError(t, checkSidecarSupport(engines, nil))
+		require.NoError(t, checkSidecarAPIServerVersion(engines, nil))
 	})
 
 	engines := config.EnginesConfig{Command: &command.Config{
@@ -27,7 +27,7 @@ func TestCheckSidecarSupport(t *testing.T) {
 		err     error
 		wantErr string
 	}{
-		{name: "below minimum", current: "v1.28.15", wantErr: "require kubernetes 1.29 or later"},
+		{name: "below minimum", current: "v1.28.15", wantErr: "api server is v1.28.15"},
 		{name: "at minimum", current: "v1.29.0"},
 		{name: "vendor version", current: "v1.30.4-eks-a1b2c3"},
 		{name: "unavailable", err: errors.New("server unavailable"), wantErr: "server unavailable"},
@@ -35,7 +35,7 @@ func TestCheckSidecarSupport(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client := versionDiscovery{current: tt.current, err: tt.err}
-			err := checkSidecarSupport(engines, client)
+			err := checkSidecarAPIServerVersion(engines, client)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return

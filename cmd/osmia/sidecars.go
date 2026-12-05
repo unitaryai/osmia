@@ -9,7 +9,7 @@ import (
 	"github.com/unitaryai/osmia/internal/config"
 )
 
-func checkSidecarSupport(engines config.EnginesConfig, client discovery.ServerVersionInterface) error {
+func checkSidecarAPIServerVersion(engines config.EnginesConfig, client discovery.ServerVersionInterface) error {
 	if engines.Command == nil || len(engines.Command.Sidecars) == 0 {
 		return nil
 	}

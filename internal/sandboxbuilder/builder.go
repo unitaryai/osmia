@@ -241,9 +241,6 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},
 		})
-		if m.MountPath == "" {
-			continue
-		}
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
 			Name:      m.Name,
 			MountPath: m.MountPath,

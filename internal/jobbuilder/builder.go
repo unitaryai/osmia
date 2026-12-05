@@ -75,8 +75,8 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	envVars := buildEnvVars(spec.Env)
 	envVars = append(envVars, SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
-	volumes, volumeMounts, volumeNames := buildVolumes(spec.Volumes)
-	sidecars, err := buildSidecars(spec, volumeNames)
+	volumes, volumeMounts, bindings := buildVolumes(spec.Volumes)
+	sidecars, err := buildSidecars(spec, bindings)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func containerSecurityContext(user int64, group *int64) *corev1.SecurityContext 
 	}
 }
 
-func buildSidecars(spec *engine.ExecutionSpec, volumeNames map[string]string) ([]corev1.Container, error) {
+func buildSidecars(spec *engine.ExecutionSpec, volumes map[string]volumeBinding) ([]corev1.Container, error) {
 	var containers []corev1.Container
 	restartPolicy := corev1.ContainerRestartPolicyAlways
 	for _, sidecar := range spec.Sidecars {
@@ -186,14 +186,14 @@ func buildSidecars(spec *engine.ExecutionSpec, volumeNames map[string]string) ([
 		}
 		var mounts []corev1.VolumeMount
 		for _, mount := range sidecar.VolumeMounts {
-			name, ok := volumeNames[mount.Name]
+			volume, ok := volumes[mount.Name]
 			if !ok {
 				return nil, fmt.Errorf("sidecar %q references unknown volume %q", sidecar.Name, mount.Name)
 			}
 			mounts = append(mounts, corev1.VolumeMount{
-				Name:      name,
+				Name:      volume.name,
 				MountPath: mount.MountPath,
-				ReadOnly:  mount.ReadOnly,
+				ReadOnly:  mount.ReadOnly || volume.readOnly,
 			})
 		}
 		containers = append(containers, corev1.Container{
@@ -202,7 +202,6 @@ func buildSidecars(spec *engine.ExecutionSpec, volumeNames map[string]string) ([
 			ImagePullPolicy: PullPolicyFor(image),
 			Command:         sidecar.Command,
 			Env:             append(buildEnvVars(sidecar.Env), SecretKeyRefEnvVars(sidecar.SecretKeyRefs)...),
-			EnvFrom:         buildEnvFromSources(sidecar.SecretEnv),
 			Resources:       buildResourceRequirements(sidecar.ResourceRequests, sidecar.ResourceLimits),
 			VolumeMounts:    mounts,
 			SecurityContext: containerSecurityContext(sidecar.RunAsUser, sidecar.RunAsGroup),
@@ -267,7 +266,12 @@ func buildEnvFromSources(secretEnv map[string]string) []corev1.EnvFromSource {
 	return sources
 }
 
-// buildVolumes returns pod volumes, agent mounts and the rendered name for each declaration.
+type volumeBinding struct {
+	name     string
+	readOnly bool
+}
+
+// buildVolumes returns pod volumes, agent mounts and bindings for sidecar mounts.
 // The volume source is chosen in priority order: PVCName > ConfigMapName > emptyDir.
 // When ConfigMapKey is also set alongside ConfigMapName, only that key is projected.
 //
@@ -275,19 +279,20 @@ func buildEnvFromSources(secretEnv map[string]string) []corev1.EnvFromSource {
 // emitted for that claim. Subsequent mounts reuse the first volume's name so that the
 // kubelet volume manager sees a single PVC and can call NodePublishVolume once. Without
 // this, the kubelet deadlocks when two Volume specs reference identical claims.
-func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount, map[string]string) {
+func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount, map[string]volumeBinding) {
 	if len(mounts) == 0 {
 		return nil, nil, nil
 	}
 	// pvcVolumeName maps a PVC claim name to the first Volume name declared for it.
 	pvcVolumeName := make(map[string]string)
-	volumeNames := make(map[string]string, len(mounts))
+	bindings := make(map[string]volumeBinding, len(mounts))
 	volumes := make([]corev1.Volume, 0, len(mounts))
 	volumeMounts := make([]corev1.VolumeMount, 0, len(mounts))
 	for _, m := range mounts {
 		// volumeName is the name used in the VolumeMount; it may differ from m.Name
 		// when this PVC has already been declared as a Volume.
 		volumeName := m.Name
+		readOnly := false
 
 		if m.PVCName != "" {
 			if existing, ok := pvcVolumeName[m.PVCName]; ok {
@@ -305,6 +310,7 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 				})
 			}
 		} else if m.ConfigMapName != "" {
+			readOnly = true
 			cmSource := &corev1.ConfigMapVolumeSource{
 				LocalObjectReference: corev1.LocalObjectReference{Name: m.ConfigMapName},
 			}
@@ -324,21 +330,21 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 			})
 		}
 
-		volumeNames[m.Name] = volumeName
+		bindings[m.Name] = volumeBinding{name: volumeName, readOnly: readOnly}
 		if m.MountPath == "" {
 			continue
 		}
 		vm := corev1.VolumeMount{
 			Name:      volumeName,
 			MountPath: m.MountPath,
-			ReadOnly:  m.ReadOnly,
+			ReadOnly:  m.ReadOnly || readOnly,
 		}
 		if m.SubPath != "" {
 			vm.SubPath = m.SubPath
 		}
 		volumeMounts = append(volumeMounts, vm)
 	}
-	return volumes, volumeMounts, volumeNames
+	return volumes, volumeMounts, bindings
 }
 
 // buildResourceRequirements converts engine Resources to K8s ResourceRequirements.

@@ -45,6 +45,26 @@ func TestLoadCommandEngine(t *testing.T) {
       - {name: session, run_as_user: 10001}
       - {name: session, run_as_user: 10002}
 `, errMsg: `duplicate or reserved sidecar name "session"`},
+		{name: "sidecar whole secret", yaml: `  command:
+    image: tool:v1
+    command: [tool]
+    sidecars:
+      - name: session
+        run_as_user: 10001
+        secret_env: {SESSION_CONFIG: session-config}
+`, errMsg: "sidecars require secret_key_refs instead of secret_env"},
+		{name: "PVC volume", yaml: `  command:
+    image: tool:v1
+    command: [tool]
+    volumes:
+      - {name: data, mount_path: /data, pvc_name: data-claim}
+`, errMsg: "pvc_name"},
+		{name: "volume subpath", yaml: `  command:
+    image: tool:v1
+    command: [tool]
+    volumes:
+      - {name: data, mount_path: /data, sub_path: folder}
+`, errMsg: "sub_path"},
 		{name: "valid", yaml: `  default: command
   command:
     image: registry.example.com/tool:v1
@@ -63,10 +83,14 @@ func TestLoadCommandEngine(t *testing.T) {
     volumes:
       - name: socket
         mount_path: /run/session
+      - name: settings
+        configmap_name: tool-settings
     sidecars:
       - name: session
         run_as_user: 10001
         run_as_group: 10001
+        secret_key_refs:
+          SESSION_TOKEN: {secret_name: session-auth, key: token}
         volume_mounts:
           - name: socket
             mount_path: /run/driver
@@ -94,14 +118,62 @@ func TestLoadCommandEngine(t *testing.T) {
 
 			spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})
 			require.NoError(t, err)
-			require.Equal(t, []engine.VolumeMount{{Name: "socket", MountPath: "/run/session"}}, spec.Volumes)
+			require.Equal(t, []engine.VolumeMount{
+				{Name: "socket", MountPath: "/run/session"},
+				{Name: "settings", ConfigMapName: "tool-settings"},
+			}, spec.Volumes)
 			require.Len(t, spec.Sidecars, 1)
 			sidecar := spec.Sidecars[0]
 			require.Equal(t, int64(10001), sidecar.RunAsUser)
 			require.NotNil(t, sidecar.RunAsGroup)
 			require.Equal(t, int64(10001), *sidecar.RunAsGroup)
 			require.Equal(t, []engine.SidecarMount{{Name: "socket", MountPath: "/run/driver"}}, sidecar.VolumeMounts)
+			require.Equal(t, engine.SecretKeyRef{SecretName: "session-auth", Key: "token"}, sidecar.SecretKeyRefs["SESSION_TOKEN"])
 			require.Equal(t, "250m", sidecar.ResourceLimits.CPU)
+		})
+	}
+}
+
+func TestLoadCommandExecutionBackend(t *testing.T) {
+	const base = `engines:
+  command:
+    image: tool:v1
+    command: [tool]
+`
+	const sidecars = `    sidecars:
+      - {name: session, run_as_user: 10001}
+`
+	tests := []struct {
+		name    string
+		backend string
+		extra   string
+		wantErr string
+	}{
+		{name: "local sidecars", backend: "local", extra: sidecars, wantErr: "sidecars require execution.backend: job"},
+		{name: "sandbox sidecars", backend: "sandbox", extra: sidecars, wantErr: "sidecars require execution.backend: job"},
+		{name: "job sidecars", backend: "job", extra: sidecars},
+		{name: "local without sidecars", backend: "local"},
+		{name: "sandbox without sidecars", backend: "sandbox"},
+		{
+			name: "sandbox ConfigMap", backend: "sandbox", wantErr: "sandbox requires mounted emptyDir command volumes",
+			extra: "    volumes: [{name: config, mount_path: /config, configmap_name: config}]\n",
+		},
+		{
+			name: "sandbox unmounted volume", backend: "sandbox", wantErr: "sandbox requires mounted emptyDir command volumes",
+			extra: "    volumes: [{name: data}]\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			yaml := "execution:\n  backend: " + tt.backend + "\n" + base + tt.extra
+			require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+			_, err := Load(path)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

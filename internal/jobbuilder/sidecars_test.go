@@ -17,6 +17,7 @@ func TestBuildNativeSidecar(t *testing.T) {
 	spec.Volumes = append(spec.Volumes,
 		engine.VolumeMount{Name: "socket", MountPath: "/run/session"},
 		engine.VolumeMount{Name: "session-files"},
+		engine.VolumeMount{Name: "settings", MountPath: "/settings", ConfigMapName: "tool-settings"},
 	)
 	group := int64(20002)
 	spec.Sidecars = []engine.Sidecar{{
@@ -25,11 +26,11 @@ func TestBuildNativeSidecar(t *testing.T) {
 		RunAsGroup:    &group,
 		Command:       []string{"/usr/bin/session", "serve"},
 		Env:           map[string]string{"SESSION_MODE": "serve"},
-		SecretEnv:     map[string]string{"SESSION_CONFIG": "session-config"},
 		SecretKeyRefs: map[string]engine.SecretKeyRef{"SESSION_TOKEN": {SecretName: "session-auth", Key: "token"}},
 		VolumeMounts: []engine.SidecarMount{
 			{Name: "socket", MountPath: "/run/driver"},
 			{Name: "session-files", MountPath: "/session", ReadOnly: true},
+			{Name: "settings", MountPath: "/config"},
 		},
 		ResourceLimits: engine.Resources{Memory: "256Mi"},
 	}}
@@ -39,8 +40,10 @@ func TestBuildNativeSidecar(t *testing.T) {
 	pod := job.Spec.Template.Spec
 	require.Len(t, pod.Containers, 1)
 	require.Len(t, pod.InitContainers, 1)
-	require.Len(t, pod.Volumes, 3)
+	require.Len(t, pod.Volumes, 4)
 	assert.NotNil(t, pod.Volumes[1].EmptyDir)
+	require.NotNil(t, pod.Volumes[3].ConfigMap)
+	assert.Equal(t, "tool-settings", pod.Volumes[3].ConfigMap.Name)
 	require.NotNil(t, pod.AutomountServiceAccountToken)
 	assert.False(t, *pod.AutomountServiceAccountToken)
 	assert.Equal(t, defaultRunAsUser, *pod.SecurityContext.FSGroup)
@@ -53,8 +56,6 @@ func TestBuildNativeSidecar(t *testing.T) {
 	assert.Equal(t, corev1.ContainerRestartPolicyAlways, *sidecar.RestartPolicy)
 	assert.Equal(t, spec.Sidecars[0].Command, sidecar.Command)
 	assert.Equal(t, resource.MustParse("256Mi"), sidecar.Resources.Limits[corev1.ResourceMemory])
-	assert.Equal(t, int64(20001), *sidecar.SecurityContext.RunAsUser)
-	assert.Equal(t, group, *sidecar.SecurityContext.RunAsGroup)
 	wantSecurity := agent.SecurityContext.DeepCopy()
 	wantSecurity.RunAsUser = &spec.Sidecars[0].RunAsUser
 	wantSecurity.RunAsGroup = &group
@@ -63,15 +64,16 @@ func TestBuildNativeSidecar(t *testing.T) {
 	assert.Equal(t, []corev1.VolumeMount{
 		{Name: "workspace", MountPath: "/workspace"},
 		{Name: "socket", MountPath: "/run/session"},
+		{Name: "settings", MountPath: "/settings", ReadOnly: true},
 	}, agent.VolumeMounts)
 	assert.Equal(t, []corev1.VolumeMount{
 		{Name: "socket", MountPath: "/run/driver"},
 		{Name: "session-files", MountPath: "/session", ReadOnly: true},
+		{Name: "settings", MountPath: "/config", ReadOnly: true},
 	}, sidecar.VolumeMounts)
 	require.Len(t, agent.EnvFrom, 1)
-	require.Len(t, sidecar.EnvFrom, 1)
+	assert.Empty(t, sidecar.EnvFrom)
 	assert.Equal(t, "agent-secrets", agent.EnvFrom[0].SecretRef.Name)
-	assert.Equal(t, "session-config", sidecar.EnvFrom[0].SecretRef.Name)
 	require.Len(t, agent.Env, 2)
 	require.Len(t, sidecar.Env, 2)
 	assert.Equal(t, "REPO_URL", agent.Env[0].Name)

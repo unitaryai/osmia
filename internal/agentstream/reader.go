@@ -67,7 +67,7 @@ func NewReader(logger *slog.Logger, opts ...ReaderOption) *Reader {
 // Malformed lines are logged and skipped. The stream is closed when
 // reading completes or the context is cancelled.
 func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh chan<- *StreamEvent) error {
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	// bufio.Reader lets readLine skip a line over the limit and carry on.
 	br := bufio.NewReader(stream)

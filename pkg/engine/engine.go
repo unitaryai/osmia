@@ -8,6 +8,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 )
 
 // TokenUsage tracks token consumption for cost accounting.
@@ -73,13 +74,29 @@ type Sidecar struct {
 	Image            string                  `json:"image,omitempty" yaml:"image,omitempty"`
 	Command          []string                `json:"command,omitempty" yaml:"command,omitempty"`
 	Env              map[string]string       `json:"env,omitempty" yaml:"env,omitempty"`
-	SecretEnv        map[string]string       `json:"secret_env,omitempty" yaml:"secret_env,omitempty"`
 	SecretKeyRefs    map[string]SecretKeyRef `json:"secret_key_refs,omitempty" yaml:"secret_key_refs,omitempty"`
 	VolumeMounts     []SidecarMount          `json:"volume_mounts,omitempty" yaml:"volume_mounts,omitempty"`
 	RunAsUser        int64                   `json:"run_as_user" yaml:"run_as_user"`
 	RunAsGroup       *int64                  `json:"run_as_group,omitempty" yaml:"run_as_group,omitempty"`
 	ResourceRequests Resources               `json:"resource_requests,omitempty" yaml:"resource_requests,omitempty"`
 	ResourceLimits   Resources               `json:"resource_limits,omitempty" yaml:"resource_limits,omitempty"`
+}
+
+// UnmarshalYAML decodes a sidecar and rejects whole-Secret imports.
+func (s *Sidecar) UnmarshalYAML(unmarshal func(any) error) error {
+	type fields Sidecar
+	var config struct {
+		fields    `yaml:",inline"`
+		SecretEnv any `yaml:"secret_env"`
+	}
+	if err := unmarshal(&config); err != nil {
+		return err
+	}
+	if config.SecretEnv != nil {
+		return fmt.Errorf("sidecars require secret_key_refs instead of secret_env")
+	}
+	*s = Sidecar(config.fields)
+	return nil
 }
 
 // Task represents a unit of work to be performed by an engine.

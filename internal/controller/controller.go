@@ -2706,7 +2706,8 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 		// Short queue: each event can hold a 1 MiB line.
 		eventCh := make(chan *agentstream.StreamEvent, 16)
 
-		reader := format.NewReader(r.logger.With("component", "stream-reader", "task_run_id", tr.ID))
+		reader := format.NewReader(r.logger.With("component", "stream-reader", "task_run_id", tr.ID),
+			agentstream.WithRawResultLine(tr.Shadow && format.FinalResult))
 		var podUID types.UID
 
 		var forwarderOpts []agentstream.ForwarderOption

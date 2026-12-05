@@ -87,7 +87,7 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 }
 
 func (r *Reconciler) collectFinalResult(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobConditionType, format *adapters.Format) (commandOutcome, error) {
-	reader := format.NewReader(r.logger.With("task_run_id", tr.ID))
+	reader := format.NewReader(r.logger.With("task_run_id", tr.ID), agentstream.WithRawResultLine(tr.Shadow))
 	var err error
 	for attempt := range finalResultAttempts {
 		if attempt > 0 {
@@ -234,6 +234,7 @@ func taskResultFromEvent(result *agentstream.ResultEvent, cost agentstream.CostE
 		MergeRequestURL: result.MergeRequestURL,
 		BranchName:      result.BranchName,
 		RawStructured:   result.RawStructured,
+		RawResult:       result.RawLine,
 		CostEstimateUSD: cost.CostUSD,
 		TokenUsage: &engine.TokenUsage{
 			InputTokens:  cost.InputTokens,

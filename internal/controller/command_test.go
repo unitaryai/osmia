@@ -279,6 +279,7 @@ func commandEngine() *command.Engine {
 }
 
 func TestCommandJobLaunchCollectsResult(t *testing.T) {
+	const finalLine = ` {"type":"result", "success":true, "summary":"checked", "diff":"a < b"} `
 	tests := []struct {
 		name          string
 		fallback      bool
@@ -290,7 +291,8 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 	}{
 		{name: "fallback follows command pod logs", fallback: true},
 		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1, wantReads: 2},
-		{name: "shadow stores the final result without writing to the ticket", shadow: true, followError: true, wantReads: 1},
+		{name: "shadow stores the streamed result without writing to the ticket", shadow: true},
+		{name: "shadow stores the recovered result without writing to the ticket", shadow: true, followError: true, wantReads: 1},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantReads: 3, wantFailure: true},
 	}
 	for _, tt := range tests {
@@ -321,10 +323,10 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 					if req.URL.Query().Get("follow") == "true" {
 						follows.Add(1)
 						if !tt.followError {
-							return commandAPIResponse(http.StatusOK, "text/plain", commandSuccessLog), nil
+							return commandAPIResponse(http.StatusOK, "text/plain", finalLine+"\n"), nil
 						}
 					} else if reads.Add(1) > tt.snapshotFails {
-						return commandAPIResponse(http.StatusOK, "text/plain", commandSuccessLog), nil
+						return commandAPIResponse(http.StatusOK, "text/plain", finalLine+"\n"), nil
 					}
 					return commandAPIResponse(http.StatusInternalServerError, "text/plain", "log unavailable"), nil
 				default:
@@ -378,11 +380,14 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				require.Len(t, runs, 1)
 				require.NotNil(t, runs[0].Result)
 				assert.Equal(t, "checked", runs[0].Result.Summary)
+				assert.Equal(t, finalLine, string(runs[0].Result.RawResult))
 				assert.Empty(t, tb.markedProgress)
 				assert.Empty(t, tb.markedComplete)
 				assert.Empty(t, tb.markedFailed)
 			} else {
 				assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
+				require.NotNil(t, tr.Result)
+				assert.Empty(t, tr.Result.RawResult)
 			}
 			require.NotNil(t, tr.Result)
 			assert.Equal(t, "checked", tr.Result.Summary)

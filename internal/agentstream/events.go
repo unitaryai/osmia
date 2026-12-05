@@ -96,6 +96,9 @@ type ResultEvent struct {
 	// line the agent emitted, and re-emitting the payload twice would double
 	// the size of every result event for consumers that do not want it.
 	RawStructured json.RawMessage `json:"-"`
+
+	// RawLine holds the original result line when the reader retains it.
+	RawLine json.RawMessage `json:"-"`
 }
 
 // SystemEvent carries system-level metadata emitted at session initialisation.

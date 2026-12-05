@@ -15,10 +15,11 @@ import (
 // StreamEvents on a channel. It is tolerant of malformed lines, logging
 // parse errors and continuing to read the stream.
 type Reader struct {
-	logger       *slog.Logger
-	translator   Translator
-	maxLineBytes int
-	finalResult  bool
+	logger           *slog.Logger
+	translator       Translator
+	maxLineBytes     int
+	finalResult      bool
+	retainResultLine bool
 }
 
 // defaultMaxLineBytes caps one stream line. Tool results often pass 64 KiB;
@@ -41,6 +42,13 @@ func WithTranslator(t Translator) ReaderOption {
 func WithFinalResult() ReaderOption {
 	return func(r *Reader) {
 		r.finalResult = true
+	}
+}
+
+// WithRawResultLine controls whether the reader retains the original result line.
+func WithRawResultLine(retain bool) ReaderOption {
+	return func(r *Reader) {
+		r.retainResultLine = retain
 	}
 }
 
@@ -128,6 +136,11 @@ func (r *Reader) handleLine(ctx context.Context, line []byte, emit func(*StreamE
 	}
 
 	for _, ev := range events {
+		if r.retainResultLine {
+			if result, ok := ev.Parsed.(*ResultEvent); ok {
+				result.RawLine = line
+			}
+		}
 		if err := emit(ev); err != nil {
 			return err
 		}

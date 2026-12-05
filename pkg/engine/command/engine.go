@@ -22,7 +22,6 @@ type Config struct {
 	Image                 string                         `yaml:"image"`
 	Command               []string                       `yaml:"command"`
 	Env                   map[string]string              `yaml:"env,omitempty"`
-	SecretEnv             map[string]string              `yaml:"secret_env,omitempty"`
 	SecretKeyRefs         map[string]engine.SecretKeyRef `yaml:"secret_key_refs,omitempty"`
 	ResourceRequests      engine.Resources               `yaml:"resource_requests,omitempty"`
 	ResourceLimits        engine.Resources               `yaml:"resource_limits,omitempty"`
@@ -47,6 +46,14 @@ func (c Config) Validate() error {
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
+	}
+	for name := range (engine.Task{}).Environment() {
+		if _, exists := c.Env[name]; exists {
+			return fmt.Errorf("env.%s is reserved for the task", name)
+		}
+		if _, exists := c.SecretKeyRefs[name]; exists {
+			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
+		}
 	}
 	return nil
 }
@@ -79,7 +86,7 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 	maps.Copy(env, e.config.Env)
 
 	deadline := e.config.ActiveDeadlineSeconds
-	if deadline == 0 {
+	if deadline == 0 || (config.TimeoutSeconds > 0 && deadline > config.TimeoutSeconds) {
 		deadline = config.TimeoutSeconds
 	}
 
@@ -87,7 +94,6 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Image:                 e.config.Image,
 		Command:               slices.Clone(e.config.Command),
 		Env:                   env,
-		SecretEnv:             maps.Clone(e.config.SecretEnv),
 		SecretKeyRefs:         maps.Clone(e.config.SecretKeyRefs),
 		ResourceRequests:      e.config.ResourceRequests,
 		ResourceLimits:        e.config.ResourceLimits,

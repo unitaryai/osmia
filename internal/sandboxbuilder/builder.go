@@ -15,6 +15,7 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/k8sname"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 const (
@@ -91,7 +92,9 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 	}
 
 	envVars := buildEnvVars(spec.Env)
-	envVars = append(envVars, jobbuilder.SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
+	if engineName == command.Name {
+		envVars = append(envVars, jobbuilder.SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
+	}
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
 	volumes, volumeMounts := buildVolumes(spec.Volumes)
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)

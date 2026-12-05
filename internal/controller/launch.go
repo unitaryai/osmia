@@ -206,14 +206,27 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("transitioning task run: %w", err)
 	}
 	tr.JobName = job.Name
+	format, emitsStream := r.streamFormatFor(spec.EngineName)
+	needsFinalResult := emitsStream && format.FinalResult
+
+	// Persist before admitting the Job to completion checks or capturing its result.
+	if needsFinalResult {
+		tr.EngineChain = spec.EngineChain
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	r.mu.Lock()
 	r.taskRuns[spec.IdempotencyKey] = tr
 	r.engineChains[spec.IdempotencyKey] = spec.EngineChain
 	tr.EngineChain = spec.EngineChain
+	if needsFinalResult {
+		r.startStreamReaderLocked(tr, format)
+	}
 	r.mu.Unlock()
 
-	r.saveTaskRunOrLog(ctx, tr)
+	if !needsFinalResult {
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
@@ -222,7 +235,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		spec.OnLaunched(ctx)
 	}
 
-	if r.engineEmitsStream(spec.EngineName) {
+	if emitsStream && !needsFinalResult {
 		r.startStreamReader(ctx, tr)
 	}
 

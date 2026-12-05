@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -879,8 +880,7 @@ type TranscriptConfig struct {
 // This allows operators to inject secrets from Kubernetes Secrets (via the
 // chart's env/envFrom values) without baking them into the ArgoCD-tracked
 // configuration. Unset variables expand to empty strings per os.ExpandEnv
-// semantics. The expansion is not escapable — a literal "$" followed by
-// an identifier must be supplied via an env var.
+// semantics. The Kubernetes escape $$(NAME) is preserved.
 //
 // Important: wrap every reference in YAML double quotes. Substitution
 // happens on the raw bytes before YAML parsing, so a substituted value
@@ -900,7 +900,11 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 
-	data = []byte(os.ExpandEnv(string(data)))
+	parts := strings.Split(string(data), "$$(")
+	for i, part := range parts {
+		parts[i] = os.ExpandEnv(part)
+	}
+	data = []byte(strings.Join(parts, "$$("))
 
 	cfg := &Config{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {

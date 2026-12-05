@@ -223,8 +223,6 @@ engines:
     command: ["/usr/local/bin/repo-check", "check"]
     env:
       CHECK_MODE: strict
-    secret_env:
-      TOOL_CONFIG: repo-check-config
     secret_key_refs:
       TOOL_TOKEN:
         secret_name: repo-check-auth
@@ -238,7 +236,11 @@ engines:
     active_deadline_seconds: 600
 ```
 
-`image` and `command` are required. `secret_env` imports every key from each named Kubernetes Secret. `secret_key_refs` injects individual keys. If omitted, the deadline follows `guardrails.max_job_duration_minutes`. See the [command result format](../plugins/engines.md#command).
+`image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
+
+Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
+
+See the [command result format](../plugins/engines.md#command).
 
 ### Engine image updates
 

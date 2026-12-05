@@ -14,7 +14,6 @@ func TestBuildExecutionSpec(t *testing.T) {
 		Image:                 "registry.example.com/tool:v1",
 		Command:               []string{"/usr/local/bin/tool", "--label", "two words"},
 		Env:                   map[string]string{"TOOL_MODE": "check"},
-		SecretEnv:             map[string]string{"TOOL_CONFIG": "tool-config"},
 		SecretKeyRefs:         map[string]engine.SecretKeyRef{"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"}},
 		ResourceRequests:      engine.Resources{CPU: "100m", Memory: "64Mi"},
 		ResourceLimits:        engine.Resources{CPU: "1", Memory: "256Mi"},
@@ -38,10 +37,16 @@ func TestBuildExecutionSpec(t *testing.T) {
 			"OSMIA_REPO_URL":  "https://git.example.com/team/repo",
 			"TOOL_MODE":       "check",
 		},
-		SecretEnv:             cfg.SecretEnv,
 		SecretKeyRefs:         cfg.SecretKeyRefs,
 		ResourceRequests:      cfg.ResourceRequests,
 		ResourceLimits:        cfg.ResourceLimits,
 		ActiveDeadlineSeconds: 120,
 	}, spec)
+}
+
+func TestBuildExecutionSpecCapsDeadline(t *testing.T) {
+	eng := New(Config{Image: "tool:v1", Command: []string{"tool"}, ActiveDeadlineSeconds: 120})
+	spec, err := eng.BuildExecutionSpec(engine.Task{}, engine.EngineConfig{TimeoutSeconds: 60})
+	require.NoError(t, err)
+	assert.Equal(t, 60, spec.ActiveDeadlineSeconds)
 }

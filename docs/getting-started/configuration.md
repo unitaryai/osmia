@@ -240,6 +240,54 @@ engines:
 
 `image` and `command` are required. `secret_env` imports every key from each named Kubernetes Secret. `secret_key_refs` injects individual keys. If omitted, the deadline follows `guardrails.max_job_duration_minutes`. See the [command result format](../plugins/engines.md#command).
 
+#### Command engine sidecars
+
+Sidecars require Kubernetes 1.29 or later and the Kubernetes execution backend.
+The controller checks the API server version at startup when sidecars are configured.
+Installations without sidecars still support Kubernetes 1.28.
+
+This example runs the driver as `agent` and starts `session` as a native sidecar.
+The containers share a single `emptyDir` for the Unix socket. The driver should
+wait for the socket to accept connections before making its first request.
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/driver:v1
+    command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
+    secret_key_refs:
+      DRIVER_TOKEN:
+        secret_name: driver-auth
+        key: token
+    volumes:
+      - name: session-socket
+        mount_path: /run/session
+    sidecars:
+      - name: session
+        image: registry.example.com/tools/session:v1
+        command: ["/usr/local/bin/session", "--socket", "/run/session/session.sock"]
+        run_as_user: 10001
+        run_as_group: 10001
+        volume_mounts:
+          - name: session-socket
+            mount_path: /run/session
+        resource_requests:
+          cpu: "100m"
+          memory: "64Mi"
+```
+
+Declare each pod volume once under `volumes`. A volume defaults to `emptyDir`
+and mounts into `agent` when its declaration includes `mount_path`. For a
+sidecar-only volume, omit that field and list the mount under the sidecar's
+`volume_mounts`. Each sidecar mount can set `read_only: true`.
+
+Each sidecar needs a unique name and a positive `run_as_user`. It can set its
+own `run_as_group`, `env`, `secret_env`, `secret_key_refs`, `resource_requests`
+and `resource_limits`. Omit `image` to use the driver image. Environment variables
+and Secret references apply only to the container that declares them. Pods with
+sidecars disable automatic service account token mounts. Containers in the pod
+still share its network.
+
 ### Engine image updates
 
 Agent jobs re-check the registry for the engine image every time they start, unless the image is pinned by digest. A tag such as `main` is rewritten on every build, and without this a node that had downloaded an earlier `main` would keep running it, so which version a job got depended on which node it landed on. Layers the node already has are not downloaded again, so an unchanged tag costs one small registry request.

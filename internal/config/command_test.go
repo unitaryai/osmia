@@ -6,6 +6,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 func TestLoadCommandEngine(t *testing.T) {
@@ -20,6 +23,28 @@ func TestLoadCommandEngine(t *testing.T) {
 		{name: "missing command", yaml: "  command:\n    image: tool:v1\n", errMsg: "engines.command: command"},
 		{name: "blank executable", yaml: "  command:\n    image: tool:v1\n    command: [' ', arg]\n", errMsg: "engines.command: command"},
 		{name: "string command", yaml: "  command:\n    image: tool:v1\n    command: tool\n", errMsg: "parsing config file"},
+		{name: "unknown sidecar volume", yaml: `  command:
+    image: tool:v1
+    command: [tool]
+    sidecars:
+      - name: session
+        run_as_user: 10001
+        volume_mounts: [{name: missing, mount_path: /run/session}]
+`, errMsg: `unknown volume "missing"`},
+		{name: "root sidecar", yaml: `  command:
+    image: tool:v1
+    command: [tool]
+    sidecars:
+      - name: session
+        run_as_user: 0
+`, errMsg: "run_as_user must be positive"},
+		{name: "duplicate sidecar name", yaml: `  command:
+    image: tool:v1
+    command: [tool]
+    sidecars:
+      - {name: session, run_as_user: 10001}
+      - {name: session, run_as_user: 10002}
+`, errMsg: `duplicate or reserved sidecar name "session"`},
 		{name: "valid", yaml: `  default: command
   command:
     image: registry.example.com/tool:v1
@@ -35,6 +60,18 @@ func TestLoadCommandEngine(t *testing.T) {
     resource_requests:
       cpu: 100m
       memory: 64Mi
+    volumes:
+      - name: socket
+        mount_path: /run/session
+    sidecars:
+      - name: session
+        run_as_user: 10001
+        run_as_group: 10001
+        volume_mounts:
+          - name: socket
+            mount_path: /run/driver
+        resource_limits:
+          cpu: 250m
     active_deadline_seconds: 120
 `},
 	}
@@ -54,6 +91,17 @@ func TestLoadCommandEngine(t *testing.T) {
 			require.Equal(t, "tool-auth", cfg.Engines.Command.SecretKeyRefs["TOOL_TOKEN"].SecretName)
 			require.Equal(t, "64Mi", cfg.Engines.Command.ResourceRequests.Memory)
 			require.Equal(t, 120, cfg.Engines.Command.ActiveDeadlineSeconds)
+
+			spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})
+			require.NoError(t, err)
+			require.Equal(t, []engine.VolumeMount{{Name: "socket", MountPath: "/run/session"}}, spec.Volumes)
+			require.Len(t, spec.Sidecars, 1)
+			sidecar := spec.Sidecars[0]
+			require.Equal(t, int64(10001), sidecar.RunAsUser)
+			require.NotNil(t, sidecar.RunAsGroup)
+			require.Equal(t, int64(10001), *sidecar.RunAsGroup)
+			require.Equal(t, []engine.SidecarMount{{Name: "socket", MountPath: "/run/driver"}}, sidecar.VolumeMounts)
+			require.Equal(t, "250m", sidecar.ResourceLimits.CPU)
 		})
 	}
 }

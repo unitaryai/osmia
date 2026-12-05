@@ -36,27 +36,50 @@ type TaskResult struct {
 
 // Resources describes CPU and memory requirements.
 type Resources struct {
-	CPU    string `json:"cpu"`
-	Memory string `json:"memory"`
+	CPU    string `json:"cpu" yaml:"cpu"`
+	Memory string `json:"memory" yaml:"memory"`
 }
 
-// VolumeMount describes a volume to mount into the execution container.
+// VolumeMount declares a pod volume and optionally mounts it into the agent.
 // When ConfigMapName is set, the volume uses a ConfigMap source instead of
 // the default emptyDir. SubPath allows mounting a single key as a specific
 // filename without shadowing the mount directory.
 type VolumeMount struct {
-	Name      string `json:"name"`
-	MountPath string `json:"mount_path"`
-	ReadOnly  bool   `json:"read_only,omitempty"`
+	Name      string `json:"name" yaml:"name"`
+	MountPath string `json:"mount_path" yaml:"mount_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
 	// SubPath mounts a single entry from the volume instead of the whole volume.
-	SubPath string `json:"sub_path,omitempty"`
+	SubPath string `json:"sub_path,omitempty" yaml:"sub_path,omitempty"`
 	// ConfigMapName, when set, uses a ConfigMap as the volume source.
-	ConfigMapName string `json:"configmap_name,omitempty"`
+	ConfigMapName string `json:"configmap_name,omitempty" yaml:"configmap_name,omitempty"`
 	// ConfigMapKey, when set alongside ConfigMapName, projects only this key.
-	ConfigMapKey string `json:"configmap_key,omitempty"`
+	ConfigMapKey string `json:"configmap_key,omitempty" yaml:"configmap_key,omitempty"`
 	// PVCName, when set, uses a PersistentVolumeClaim as the volume source.
 	// Takes precedence over ConfigMapName when both are set.
-	PVCName string `json:"pvc_name,omitempty"`
+	PVCName string `json:"pvc_name,omitempty" yaml:"pvc_name,omitempty"`
+}
+
+// SidecarMount mounts a named pod volume into a sidecar.
+type SidecarMount struct {
+	Name      string `json:"name" yaml:"name"`
+	MountPath string `json:"mount_path" yaml:"mount_path"`
+	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
+}
+
+// Sidecar describes an auxiliary container with its own environment and mounts.
+// An empty Image uses the primary container's image.
+type Sidecar struct {
+	Name             string                  `json:"name" yaml:"name"`
+	Image            string                  `json:"image,omitempty" yaml:"image,omitempty"`
+	Command          []string                `json:"command,omitempty" yaml:"command,omitempty"`
+	Env              map[string]string       `json:"env,omitempty" yaml:"env,omitempty"`
+	SecretEnv        map[string]string       `json:"secret_env,omitempty" yaml:"secret_env,omitempty"`
+	SecretKeyRefs    map[string]SecretKeyRef `json:"secret_key_refs,omitempty" yaml:"secret_key_refs,omitempty"`
+	VolumeMounts     []SidecarMount          `json:"volume_mounts,omitempty" yaml:"volume_mounts,omitempty"`
+	RunAsUser        int64                   `json:"run_as_user" yaml:"run_as_user"`
+	RunAsGroup       *int64                  `json:"run_as_group,omitempty" yaml:"run_as_group,omitempty"`
+	ResourceRequests Resources               `json:"resource_requests,omitempty" yaml:"resource_requests,omitempty"`
+	ResourceLimits   Resources               `json:"resource_limits,omitempty" yaml:"resource_limits,omitempty"`
 }
 
 // Task represents a unit of work to be performed by an engine.
@@ -164,6 +187,7 @@ type ExecutionSpec struct {
 	ResourceRequests      Resources               `json:"resource_requests"`
 	ResourceLimits        Resources               `json:"resource_limits"`
 	Volumes               []VolumeMount           `json:"volumes"`
+	Sidecars              []Sidecar               `json:"sidecars,omitempty"`
 	ActiveDeadlineSeconds int                     `json:"active_deadline_seconds"`
 }
 

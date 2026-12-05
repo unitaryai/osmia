@@ -83,6 +83,9 @@ func New(namespace string, cfg config.SandboxConfig, opts ...Option) *SandboxBui
 // container-level isolation and includes annotations for the SandboxClaim
 // abstraction.
 func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine.ExecutionSpec) (*batchv1.Job, error) {
+	if len(spec.Sidecars) > 0 {
+		return nil, fmt.Errorf("sandbox job builder does not support sidecars")
+	}
 	if spec.Image == "" {
 		return nil, fmt.Errorf("execution spec missing required image")
 	}
@@ -238,6 +241,9 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},
 		})
+		if m.MountPath == "" {
+			continue
+		}
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
 			Name:      m.Name,
 			MountPath: m.MountPath,

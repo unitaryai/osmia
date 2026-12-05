@@ -127,6 +127,10 @@ func main() {
 		logger.Error("failed to create kubernetes client", "error", err)
 		os.Exit(1)
 	}
+	if err := checkSidecarSupport(cfg.Engines, k8sClient.Discovery()); err != nil {
+		logger.Error("failed to validate sidecar support", "error", err)
+		os.Exit(1)
+	}
 	logger.Info("kubernetes client initialised")
 
 	// Collect reconciler options.

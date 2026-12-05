@@ -39,6 +39,10 @@ type commandOutcome struct {
 // completeCommandAttempt runs with the observed Job attempt claimed.
 func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition, format *adapters.Format) {
 	outcome, err := r.collectFinalResult(ctx, tr, job, condition.Type, format)
+	jobFailureReason := condition.Message
+	if jobFailureReason == "" {
+		jobFailureReason = condition.Reason
+	}
 	r.mu.Lock()
 	tr.Result = outcome.result
 	r.mu.Unlock()
@@ -49,15 +53,14 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 			reason = errCommandPodUnknown.Error()
 		}
 		r.logger.WarnContext(ctx, reason, "task_run_id", tr.ID, "error", err)
+		if condition.Type == batchv1.JobFailed && jobFailureReason != "" {
+			reason = jobFailureReason
+		}
 		r.failJob(ctx, tr, reason, false)
 		return
 	}
 	if outcome.neverStarted {
-		reason := condition.Message
-		if reason == "" {
-			reason = condition.Reason
-		}
-		r.handleJobFailed(ctx, tr, reason)
+		r.handleJobFailed(ctx, tr, jobFailureReason)
 		return
 	}
 	if outcome.result == nil {
@@ -65,7 +68,7 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 		return
 	}
 	if condition.Type == batchv1.JobFailed {
-		r.failJob(ctx, tr, condition.Message, !outcome.result.Success)
+		r.failJob(ctx, tr, jobFailureReason, !outcome.result.Success)
 		return
 	}
 	r.handleJobComplete(ctx, tr)
@@ -192,6 +195,10 @@ func commandContainerStatus(pod *corev1.Pod) (started, terminated bool) {
 			return true, false
 		}
 		if state := status.State.Terminated; state != nil {
+			// Kubelet can synthesise this status when container history is unavailable.
+			if state.Reason == "ContainerStatusUnknown" {
+				return true, false
+			}
 			if state.StartedAt.IsZero() && (state.Reason == "StartError" || state.Reason == "ContainerCannotRun") {
 				return false, false
 			}

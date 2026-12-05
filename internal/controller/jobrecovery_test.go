@@ -301,11 +301,11 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
 	k8s := fake.NewSimpleClientset()
 	cfg := testConfig()
-	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2, JudgeEngine: "claude-code"}
+	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2}
 	coordinator := tournament.NewCoordinator(testLogger())
 	r := NewReconciler(cfg, testLogger(),
 		WithEngine(&mockEngine{name: "claude-code"}),
-		WithEngine(&mockEngine{name: "codex"}),
+		WithEngine(&mockEngine{name: "aider"}),
 		WithTicketing(newMockTicketing(nil)),
 		WithJobBuilder(&mockJobBuilder{}),
 		WithK8sClient(k8s),
@@ -327,6 +327,7 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	}
 	r.launchJudge(ctx, tournamentID)
 
+	assert.Equal(t, "claude-code", r.taskRuns["TICKET-T-judge"].CurrentEngine)
 	runs, err = store.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, runs, 3, "two candidates and a judge")

@@ -323,7 +323,8 @@ func (c *Config) Validate() error {
 	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
 		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
 	}
-	if judge := c.CompetitiveExecution.JudgeEngine; judge != "" && len(PromptEngineChain([]string{judge}, c.Engines.enablesPromptEngine)) == 0 {
+	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" &&
+		len(PromptEngineChain([]string{judge}, c.Engines.enablesPromptEngine)) == 0 {
 		return fmt.Errorf("competitive_execution.judge_engine must name an eligible configured engine")
 	}
 

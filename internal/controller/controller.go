@@ -43,6 +43,7 @@ import (
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/watchdog"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/approval"
 	"github.com/unitaryai/osmia/pkg/plugin/notifications"
 	"github.com/unitaryai/osmia/pkg/plugin/review"
@@ -316,6 +317,11 @@ var claudeCodeAPIKeyKeyCandidates = []string{"ANTHROPIC_API_KEY", "api_key"}
 // interface) so that engines without hints keep their pre-existing
 // behaviour of relying on SecretEnv in BuildExecutionSpec instead.
 func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) engine.EngineConfig {
+	timeout := r.config.GuardRails.MaxJobDurationMinutes * 60
+	if engineName == command.Name {
+		return engine.EngineConfig{TimeoutSeconds: timeout}
+	}
+
 	apiKeySecret := ""
 	apiKeyKey := ""
 
@@ -343,7 +349,7 @@ func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) en
 	}
 
 	return engine.EngineConfig{
-		TimeoutSeconds: r.config.GuardRails.MaxJobDurationMinutes * 60,
+		TimeoutSeconds: timeout,
 		Image:          r.config.Engines.ImageFor(engineName),
 		SecretKeyRefs:  r.agentSecretKeyRefs(ctx),
 		Env:            r.slackEnv(),
@@ -1464,6 +1470,14 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	// Drain rather than cancel, so the diagnosis below sees the agent's
 	// final events.
 	r.drainStreamReader(ctx, tr.ID)
+	if tr.CurrentEngine == command.Name {
+		r.mu.RLock()
+		result := tr.Result
+		r.mu.RUnlock()
+		if result != nil && !result.Success {
+			reason = reportedFailureReason(result)
+		}
+	}
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupHintFile(ctx, tr.ID)
 	defer r.cleanupPodName(tr.ID)
@@ -1737,6 +1751,9 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	r.mu.RUnlock()
 	if fallbackOK {
 		task.TicketURL = fallbackCachedTicket.ExternalURL
+	}
+	if engineName == command.Name {
+		task.RepoURL = tr.RepoURL
 	}
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
@@ -2152,16 +2169,27 @@ func (r *Reconciler) agentReportedFailure(tr *taskrun.TaskRun) (string, bool) {
 	role := r.taskRunRole[tr.ID]
 	r.mu.RUnlock()
 
-	if result == nil || result.Success {
+	requiresResult := tr.CurrentEngine == command.Name
+	if result == nil {
+		if requiresResult {
+			return "command did not emit a valid final result", true
+		}
 		return "", false
 	}
-	if tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr) {
+	if result.Success {
 		return "", false
 	}
+	if !requiresResult && (tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr)) {
+		return "", false
+	}
+	return reportedFailureReason(result), true
+}
+
+func reportedFailureReason(result *engine.TaskResult) string {
 	if result.Summary == "" {
-		return "agent reported failure", true
+		return "agent reported failure"
 	}
-	return "agent reported failure: " + result.Summary, true
+	return "agent reported failure: " + result.Summary
 }
 
 // clearPreviousAttemptResult drops the result of the attempt a new Job
@@ -2526,14 +2554,17 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 	r.streamDone[tr.ID] = done
 	r.mu.Unlock()
 
+	readerOpts := []agentstream.ReaderOption{agentstream.WithTranslator(translator)}
+	if tr.CurrentEngine == command.Name {
+		readerOpts = append(readerOpts, agentstream.WithFinalResult())
+	}
+
 	go func() {
 		// Short queue: each event can hold a 1 MiB line.
 		eventCh := make(chan *agentstream.StreamEvent, 16)
 
 		reader := agentstream.NewReader(
-			r.logger.With("component", "stream-reader", "task_run_id", tr.ID),
-			agentstream.WithTranslator(translator),
-		)
+			r.logger.With("component", "stream-reader", "task_run_id", tr.ID), readerOpts...)
 
 		var forwarderOpts []agentstream.ForwarderOption
 

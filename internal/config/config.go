@@ -7,6 +7,8 @@ import (
 	"os"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // Config is the top-level configuration for the Osmia controller,
@@ -307,6 +309,7 @@ type EnginesConfig struct {
 	FallbackEngines []string                `yaml:"fallback_engines"`
 	ClaudeCode      *ClaudeCodeEngineConfig `yaml:"claude-code,omitempty"`
 	Codex           *CodexEngineConfig      `yaml:"codex,omitempty"`
+	Command         *command.Config         `yaml:"command,omitempty"`
 	Aider           *AiderEngineConfig      `yaml:"aider,omitempty"`
 	OpenCode        *OpenCodeEngineConfig   `yaml:"opencode,omitempty"`
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`

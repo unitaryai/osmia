@@ -1,8 +1,6 @@
 // Package adapters registers the agentstream.Translator for each engine
 // stream format, keeping internal/agentstream itself free of engine-specific
-// imports. Only engine.StreamFormatOsmia is registered today, mapping to the
-// passthrough translator; Codex's JSONL format is the next format to land
-// here (Stage B PR 1.6).
+// imports.
 package adapters
 
 import (
@@ -13,7 +11,8 @@ import (
 // translators maps each supported engine.StreamFormat to the Translator that
 // converts its raw stdout lines into agentstream.StreamEvents.
 var translators = map[engine.StreamFormat]agentstream.Translator{
-	engine.StreamFormatOsmia: agentstream.NewPassthroughTranslator(),
+	engine.StreamFormatOsmia:   agentstream.NewPassthroughTranslator(),
+	engine.StreamFormatCommand: agentstream.NewCommandTranslator(),
 }
 
 // For returns the Translator registered for format, and whether one is

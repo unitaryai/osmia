@@ -5,7 +5,7 @@
 
 ## Overview
 
-Execution engines wrap AI coding tools (Claude Code, OpenAI Codex, Aider and others) and produce engine-agnostic `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs. Because the spec is separate from the Job, you can test engines without a cluster, run several AI tools from one controller, and add non-Kubernetes runtimes later.
+Execution engines wrap tools such as Claude Code, OpenAI Codex or an installation-configured command. They produce engine-agnostic `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs. Because the spec is separate from the Job, you can test engines without a cluster, run several tools from one controller, and add non-Kubernetes runtimes later.
 
 ## Interface summary
 
@@ -911,6 +911,12 @@ When `mcp_enabled: true` is set in the engine configuration, the `--mcp` flag is
 #### Guard rails (prompt-embedded)
 
 Cline does not support a hooks system. Guard rails are appended directly to the task prompt.
+
+### Command
+
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. The pod receives `OSMIA_TASK_ID`, `OSMIA_TICKET_ID`, `OSMIA_REPO_URL` and any environment and secret references defined in that engine block.
+
+The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason.
 
 ## Engine selection
 

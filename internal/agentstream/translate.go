@@ -1,5 +1,10 @@
 package agentstream
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 // Translator converts one raw stdout line from an agent pod into zero or
 // more stream events. Implementations exist per engine stream format; the
 // passthrough translator handles Osmia's native NDJSON envelope format.
@@ -35,4 +40,40 @@ func (passthroughTranslator) Translate(line []byte) ([]*StreamEvent, error) {
 		return nil, err
 	}
 	return []*StreamEvent{ev}, nil
+}
+
+type commandTranslator struct{}
+
+// NewCommandTranslator returns a translator requiring explicit command result fields.
+func NewCommandTranslator() Translator {
+	return commandTranslator{}
+}
+
+func (commandTranslator) Translate(line []byte) ([]*StreamEvent, error) {
+	ev, err := parseEvent(line, parseCommandResult)
+	if err != nil {
+		return nil, err
+	}
+	return []*StreamEvent{ev}, nil
+}
+
+func parseCommandResult(line []byte) (*ResultEvent, error) {
+	var result struct {
+		Success         *bool   `json:"success"`
+		Summary         *string `json:"summary"`
+		BranchName      string  `json:"branch_name"`
+		MergeRequestURL string  `json:"merge_request_url"`
+	}
+	if err := json.Unmarshal(line, &result); err != nil {
+		return nil, fmt.Errorf("invalid command result: %w", err)
+	}
+	if result.Success == nil || result.Summary == nil {
+		return nil, fmt.Errorf("command result requires success and summary")
+	}
+	return &ResultEvent{
+		Success:         *result.Success,
+		Summary:         *result.Summary,
+		BranchName:      result.BranchName,
+		MergeRequestURL: result.MergeRequestURL,
+	}, nil
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // launchSpec captures the inputs that genuinely differ between
@@ -158,9 +159,12 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	// so that a task cannot shadow an environment variable the engine sets
 	// for itself. Resolution is fail-closed: a policy violation aborts the
 	// launch rather than starting the agent without the secret.
-	secretPlan, err := r.resolveTaskSecrets(ctx, spec.Task)
-	if err != nil {
-		return nil, err
+	var secretPlan *taskSecrets
+	if spec.EngineName != command.Name {
+		secretPlan, err = r.resolveTaskSecrets(ctx, spec.Task)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := r.createTaskSecret(ctx, tr.ID, spec.EngineName, secretPlan); err != nil {
 		return nil, err

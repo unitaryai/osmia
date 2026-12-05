@@ -44,6 +44,7 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine/claudecode"
 	"github.com/unitaryai/osmia/pkg/engine/cline"
 	"github.com/unitaryai/osmia/pkg/engine/codex"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/engine/opencode"
 
 	// Ticketing backends.
@@ -364,6 +365,11 @@ func main() {
 		codexEngine := codex.New()
 		opts = append(opts, controller.WithEngine(codexEngine))
 		logger.Info("codex engine registered")
+	}
+
+	if cfg.Engines.Command != nil {
+		opts = append(opts, controller.WithEngine(command.New(*cfg.Engines.Command)))
+		logger.Info("command engine registered")
 	}
 
 	// --- Job builder ---

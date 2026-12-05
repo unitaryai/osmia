@@ -7,7 +7,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 | Section | Purpose |
 |---|---|
 | `ticketing` | Where tasks come from (GitHub Issues, GitLab Issues, Jira via plugin) |
-| `engines` | Which AI coding agents are available and which is the default |
+| `engines` | Which execution engines are available and which is the default |
 | `notifications` | Where status updates are sent (Slack, Microsoft Teams via plugin) |
 | `secrets` | How the controller retrieves credentials (`k8s` for Kubernetes Secrets) |
 | `scm` | Source code management backend for cloning and opening PRs |
@@ -214,6 +214,32 @@ engines:
 
 See [Engine Reference](../plugins/engines.md) for the full list of Claude Code fields (skills, agent teams, tool whitelist/blacklist, JSON schema, etc.) and detailed per-engine configuration.
 
+### Command engine
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/repo-check:v1
+    command: ["/usr/local/bin/repo-check", "check"]
+    env:
+      CHECK_MODE: strict
+    secret_env:
+      TOOL_CONFIG: repo-check-config
+    secret_key_refs:
+      TOOL_TOKEN:
+        secret_name: repo-check-auth
+        key: token
+    resource_requests:
+      cpu: "100m"
+      memory: "64Mi"
+    resource_limits:
+      cpu: "1"
+      memory: "256Mi"
+    active_deadline_seconds: 600
+```
+
+`image` and `command` are required. `secret_env` imports every key from each named Kubernetes Secret. `secret_key_refs` injects individual keys. If omitted, the deadline follows `guardrails.max_job_duration_minutes`. See the [command result format](../plugins/engines.md#command).
+
 ### Engine image updates
 
 Agent jobs re-check the registry for the engine image every time they start, unless the image is pinned by digest. A tag such as `main` is rewritten on every build, and without this a node that had downloaded an earlier `main` would keep running it, so which version a job got depended on which node it landed on. Layers the node already has are not downloaded again, so an unchanged tag costs one small registry request.
@@ -302,13 +328,13 @@ without saying so.
   sub-agent's `model` are passed to Claude Code as given. If either names a
   model ID rather than an alias, it must also be one that stays in the
   region. Osmia does not check what kind of ID it is given.
-- **Other engines.** Only Claude Code uses Bedrock; every other engine calls
-  its own provider with its own key, outside the region. So the controller
+- **Other engines.** Only Claude Code uses the configured Bedrock region.
+  Other engines may send task data outside that region, so the controller
   refuses to start when `engines.default`, any entry of
   `engines.fallback_engines`, `competitive_execution.judge_engine` (with
   competitive execution enabled) or `incident_triage.engine` names an engine
   other than `claude-code`, or when any other engine's block
-  (`engines.aider`, `engines.cline`, `engines.codex`, `engines.opencode`) is
+  (`engines.aider`, `engines.cline`, `engines.codex`, `engines.command`, `engines.opencode`) is
   set. A configured engine is registered, and a registered engine can be
   given a task by an `osmia:engine:<name>` ticket label, by intelligent
   routing, or as a tournament candidate or judge, so refusing the block is

@@ -12,6 +12,7 @@ import (
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // launchSpec captures the inputs that genuinely differ between
@@ -167,9 +168,12 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	// so that a task cannot shadow an environment variable the engine sets
 	// for itself. Resolution is fail-closed: a policy violation aborts the
 	// launch rather than starting the agent without the secret.
-	secretPlan, err := r.resolveTaskSecrets(ctx, spec.Task)
-	if err != nil {
-		return nil, err
+	var secretPlan *taskSecrets
+	if spec.EngineName != command.Name {
+		secretPlan, err = r.resolveTaskSecrets(ctx, spec.Task)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := r.createTaskSecret(ctx, tr.ID, spec.EngineName, secretPlan); err != nil {
 		return nil, err
@@ -235,19 +239,29 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("transitioning task run: %w", err)
 	}
 	tr.JobName = job.Name
+	format, emitsStream := r.streamFormatFor(spec.EngineName)
+	needsFinalResult := emitsStream && format.FinalResult
+
+	// Persist before admitting the Job to completion checks or capturing its result.
 	if tr.Shadow {
 		if err := r.taskRunStore.Save(ctx, tr); err != nil {
 			return nil, fmt.Errorf("%w: recording dispatched shadow job: %w", errShadowJobCreatePending, err)
 		}
+	} else if needsFinalResult {
+		tr.EngineChain = spec.EngineChain
+		r.saveTaskRunOrLog(ctx, tr)
 	}
 
 	r.mu.Lock()
 	r.taskRuns[spec.IdempotencyKey] = tr
 	r.engineChains[spec.IdempotencyKey] = spec.EngineChain
 	tr.EngineChain = spec.EngineChain
+	if needsFinalResult {
+		r.startStreamReaderLocked(tr, format)
+	}
 	r.mu.Unlock()
 
-	if !tr.Shadow {
+	if !tr.Shadow && !needsFinalResult {
 		r.saveTaskRunOrLog(ctx, tr)
 	}
 
@@ -258,7 +272,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		spec.OnLaunched(ctx)
 	}
 
-	if r.engineEmitsStream(spec.EngineName) {
+	if emitsStream && !needsFinalResult {
 		r.startStreamReader(ctx, tr)
 	}
 

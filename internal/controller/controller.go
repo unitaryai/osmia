@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -44,6 +47,7 @@ import (
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/watchdog"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/approval"
 	"github.com/unitaryai/osmia/pkg/plugin/notifications"
 	"github.com/unitaryai/osmia/pkg/plugin/review"
@@ -97,7 +101,9 @@ type Reconciler struct {
 	// streamDone holds, per task run ID, a channel closed when that run's
 	// stream reader has forwarded every event it read. handleJobComplete
 	// waits on it so the agent's final result event is not lost.
-	streamDone map[string]chan struct{}
+	streamDone      map[string]chan struct{}
+	commandResults  map[string]commandStreamResult
+	claimedAttempts map[string]struct{}
 
 	// podLookupBackoff is the first wait between attempts to find a Job's
 	// agent pod. Zero means defaultPodLookupBackoff; tests shorten it.
@@ -320,12 +326,20 @@ var claudeCodeAPIKeyKeyCandidates = []string{"ANTHROPIC_API_KEY", "api_key"}
 // behaviour of relying on SecretEnv in BuildExecutionSpec instead.
 func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) engine.EngineConfig {
 	cfg := r.modelEngineConfig(ctx, engineName)
+	if engineName == command.Name {
+		return cfg
+	}
 	cfg.SecretKeyRefs = r.agentSecretKeyRefs(ctx)
 	cfg.Env = r.slackEnv()
 	return cfg
 }
 
 func (r *Reconciler) modelEngineConfig(ctx context.Context, engineName string) engine.EngineConfig {
+	timeout := r.config.GuardRails.MaxJobDurationMinutes * 60
+	if engineName == command.Name {
+		return engine.EngineConfig{TimeoutSeconds: timeout}
+	}
+
 	apiKeySecret := ""
 	apiKeyKey := ""
 
@@ -353,7 +367,7 @@ func (r *Reconciler) modelEngineConfig(ctx context.Context, engineName string) e
 	}
 
 	return engine.EngineConfig{
-		TimeoutSeconds: r.config.GuardRails.MaxJobDurationMinutes * 60,
+		TimeoutSeconds: timeout,
 		Image:          r.config.Engines.ImageFor(engineName),
 		APIKeySecret:   apiKeySecret,
 		APIKeyKey:      apiKeyKey,
@@ -1037,40 +1051,53 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 // checkJobStatus checks the K8s Job status for a single TaskRun and
 // transitions its state accordingly.
 func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
-	if r.k8sClient == nil || tr.JobName == "" {
+	r.mu.RLock()
+	jobName, engineName, state := tr.JobName, tr.CurrentEngine, tr.State
+	r.mu.RUnlock()
+	if r.k8sClient == nil || jobName == "" || state != taskrun.StateRunning {
 		return
 	}
 
-	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
+	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, jobName, metav1.GetOptions{})
 	if err != nil {
 		if tr.Shadow && apierrors.IsNotFound(err) {
+			if !r.claimJobAttempt(tr, jobName, state) {
+				return
+			}
+			defer r.releaseJobAttempt(tr.ID)
 			r.handleJobFailed(ctx, tr, "shadow run interrupted: job could not be recovered")
 			return
 		}
 		r.logger.ErrorContext(ctx, "failed to get job status",
-			"job", tr.JobName,
+			"job", jobName,
 			"error", err,
 		)
 		return
 	}
 
-	if tr.Shadow {
-		r.checkShadowJobStatus(ctx, tr, job)
-		return
-	}
 	for _, condition := range job.Status.Conditions {
+		if condition.Status != corev1.ConditionTrue || (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) {
+			continue
+		}
+		if !r.claimJobAttempt(tr, jobName, state) {
+			return
+		}
+		defer r.releaseJobAttempt(tr.ID)
+		if tr.Shadow {
+			r.completeShadowAttempt(ctx, tr, job, condition)
+			return
+		}
+		if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
+			r.completeCommandAttempt(ctx, tr, job, condition, format)
+			return
+		}
 		switch condition.Type {
 		case batchv1.JobComplete:
-			if condition.Status == corev1.ConditionTrue {
-				r.handleJobComplete(ctx, tr)
-				return
-			}
+			r.handleJobComplete(ctx, tr)
 		case batchv1.JobFailed:
-			if condition.Status == corev1.ConditionTrue {
-				r.handleJobFailed(ctx, tr, condition.Message)
-				return
-			}
+			r.handleJobFailed(ctx, tr, condition.Message)
 		}
+		return
 	}
 }
 
@@ -1434,21 +1461,15 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		TicketType:  "issue",
 	}
 
-	engineChain := r.engineSelector.SelectEngines(ticket)
+	engineChain := config.PromptEngineChain(r.engineSelector.SelectEngines(ticket), r.hasEngine)
 	if len(engineChain) == 0 {
-		r.logger.WarnContext(ctx, "no engine available for review follow-up",
+		r.logger.WarnContext(ctx, "no eligible engine for review follow-up",
 			"ticket_id", req.TicketID,
 		)
 		return
 	}
 	engineName := engineChain[0]
-	eng, ok := r.engines[engineName]
-	if !ok {
-		r.logger.WarnContext(ctx, "engine not registered for review follow-up",
-			"engine", engineName,
-		)
-		return
-	}
+	eng := r.engines[engineName]
 
 	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
 	tr := taskrun.New(
@@ -1600,16 +1621,28 @@ func (r *Reconciler) ticketCacheRepoURL(ticketID string) string {
 // handleJobFailed processes a failed job, attempting engine fallback or
 // retrying with the same engine if allowed.
 func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, reason string) {
+	r.failJob(ctx, tr, reason, true)
+}
+
+func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason string, allowRelaunch bool) {
 	// Drain rather than cancel, so the diagnosis below sees the agent's
 	// final events.
 	if tr.Shadow {
 		r.cancelStreamReader(tr.ID)
 	} else {
 		r.drainStreamReader(ctx, tr.ID)
+		if format, ok := r.streamFormatFor(tr.CurrentEngine); ok && format.FinalResult && allowRelaunch {
+			r.mu.RLock()
+			result := tr.Result
+			r.mu.RUnlock()
+			if result != nil && !result.Success {
+				reason = reportedFailureReason(result)
+			}
+		}
 	}
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupHintFile(ctx, tr.ID)
-	defer r.cleanupPodName(tr.ID)
+	r.cleanupPodName(tr.ID)
 
 	// For tournament candidates/judges, record failure with the coordinator
 	// before falling through to normal failure handling.
@@ -1647,8 +1680,8 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	// fallback or retry is actually possible: the analyser may call an LLM.
 	r.mu.RLock()
 	chain := r.engineChains[tr.IdempotencyKey]
-	canFallBack := !tr.Shadow && len(chain) > len(tr.EngineAttempts)
-	canRetry := !tr.Shadow && tr.RetryCount < tr.MaxRetries
+	canFallBack := !tr.Shadow && allowRelaunch && len(chain) > len(tr.EngineAttempts)
+	canRetry := !tr.Shadow && allowRelaunch && tr.RetryCount < tr.MaxRetries
 	r.mu.RUnlock()
 
 	var diag *diagnosis.Diagnosis
@@ -1696,7 +1729,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		return
 	}
 
-	if !tr.Shadow && tr.RetryCount < tr.MaxRetries {
+	if canRetry {
 		// Optionally enrich the retry with diagnosis-based instructions.
 		retryPrompt := ""
 		shouldDoRetry := true
@@ -1888,6 +1921,9 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	if fallbackOK {
 		task.TicketURL = fallbackCachedTicket.ExternalURL
 	}
+	if engineName == command.Name {
+		task.RepoURL = tr.RepoURL
+	}
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
@@ -1954,12 +1990,15 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	}
 	tr.JobName = job.Name
 	clearPreviousAttemptResult(tr)
-	r.mu.Unlock()
 
 	// Persist the new state and Job name. Without this the store kept the
 	// Retrying state and the previous Job, so a controller restart could not
 	// find the fallback Job to re-adopt.
 	r.saveTaskRunOrLog(ctx, tr)
+	if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
+		r.startStreamReaderLocked(tr, format)
+	}
+	r.mu.Unlock()
 
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
 		fmt.Sprintf("\U0001F504 *Switching engine:* %s", engineName))
@@ -2302,16 +2341,28 @@ func (r *Reconciler) agentReportedFailure(tr *taskrun.TaskRun) (string, bool) {
 	role := r.taskRunRole[tr.ID]
 	r.mu.RUnlock()
 
-	if result == nil || result.Success {
+	format, registered := r.streamFormatFor(tr.CurrentEngine)
+	requiresResult := registered && format.FinalResult
+	if result == nil {
+		if requiresResult {
+			return "command did not emit a valid final result", true
+		}
 		return "", false
 	}
-	if tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr) {
+	if result.Success {
 		return "", false
 	}
+	if !requiresResult && (tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr)) {
+		return "", false
+	}
+	return reportedFailureReason(result), true
+}
+
+func reportedFailureReason(result *engine.TaskResult) string {
 	if result.Summary == "" {
-		return "agent reported failure", true
+		return "agent reported failure"
 	}
-	return "agent reported failure: " + result.Summary, true
+	return "agent reported failure: " + result.Summary
 }
 
 // clearPreviousAttemptResult drops the result of the attempt a new Job
@@ -2618,15 +2669,19 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 	)
 }
 
-// streamTranslatorFor resolves the agentstream.Translator registered for the
+// streamFormatFor resolves the adapter registered for the
 // named engine's stream format, and whether one exists. This is the single
 // source of truth consulted by both engineEmitsStream and startStreamReader:
 // an engine's stream can be read if and only if its StreamFormat has a
 // registered translator, so the gate and the reader construction can never
 // disagree.
-func (r *Reconciler) streamTranslatorFor(engineName string) (agentstream.Translator, bool) {
+func (r *Reconciler) streamFormatFor(engineName string) (*adapters.Format, bool) {
 	eng, ok := r.engines[engineName]
 	if !ok {
+		// A persisted command attempt can finish after its engine is removed.
+		if engineName == command.Name {
+			return adapters.For(engine.StreamFormatCommand)
+		}
 		return nil, false
 	}
 	emitter, ok := eng.(engine.StreamEmitter)
@@ -2642,14 +2697,16 @@ func (r *Reconciler) streamTranslatorFor(engineName string) (agentstream.Transla
 // that don't implement engine.StreamEmitter (or aren't registered), or whose
 // StreamFormat has no registered adapters.For translator, return false.
 func (r *Reconciler) engineEmitsStream(engineName string) bool {
-	_, ok := r.streamTranslatorFor(engineName)
+	_, ok := r.streamFormatFor(engineName)
 	return ok
 }
 
 // startStreamReader launches a background goroutine that reads NDJSON events
 // from the agent pod's logs and forwards them through the event pipeline.
 func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun) {
-	translator, ok := r.streamTranslatorFor(tr.CurrentEngine)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	format, ok := r.streamFormatFor(tr.CurrentEngine)
 	if !ok {
 		r.logger.Warn("no stream translator registered for engine, not starting stream reader",
 			"task_run_id", tr.ID,
@@ -2657,33 +2714,30 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 		)
 		return
 	}
+	r.startStreamReaderLocked(tr, format)
+}
 
+func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapters.Format) {
 	// The pod is found through its Job, not the TaskRun ID: continuation,
 	// retry and fallback Jobs are built with a suffixed ID, so a lookup by
 	// TaskRun ID would miss their pod, or find an earlier attempt's.
-	r.mu.RLock()
 	jobName := tr.JobName
-	r.mu.RUnlock()
 
 	streamCtx, cancel := context.WithCancel(r.backgroundContext())
 	done := make(chan struct{})
 
-	r.mu.Lock()
 	r.streamReaders[tr.ID] = cancel
 	if r.streamDone == nil {
 		r.streamDone = make(map[string]chan struct{})
 	}
 	r.streamDone[tr.ID] = done
-	r.mu.Unlock()
 
 	go func() {
 		// Short queue: each event can hold a 1 MiB line.
 		eventCh := make(chan *agentstream.StreamEvent, 16)
 
-		reader := agentstream.NewReader(
-			r.logger.With("component", "stream-reader", "task_run_id", tr.ID),
-			agentstream.WithTranslator(translator),
-		)
+		reader := format.NewReader(r.logger.With("component", "stream-reader", "task_run_id", tr.ID))
+		var podUID types.UID
 
 		var forwarderOpts []agentstream.ForwarderOption
 
@@ -2738,17 +2792,16 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 				return
 			}
 			r.mu.Lock()
-			tr.Result = &engine.TaskResult{
-				Success:         re.Success,
-				Summary:         re.Summary,
-				MergeRequestURL: re.MergeRequestURL,
-				BranchName:      re.BranchName,
-				RawStructured:   re.RawStructured,
-				CostEstimateUSD: lastCost.CostUSD,
-				TokenUsage: &engine.TokenUsage{
-					InputTokens:  lastCost.InputTokens,
-					OutputTokens: lastCost.OutputTokens,
-				},
+			if r.streamDone[tr.ID] == done && tr.JobName == jobName {
+				result := taskResultFromEvent(re, lastCost)
+				if format.FinalResult {
+					if r.commandResults == nil {
+						r.commandResults = make(map[string]commandStreamResult)
+					}
+					r.commandResults[tr.ID] = commandStreamResult{podUID: podUID, result: result}
+				} else {
+					tr.Result = result
+				}
 			}
 			r.mu.Unlock()
 		}
@@ -2803,7 +2856,7 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 
 			// Resolve the actual pod name. K8s Job pods are named
 			// <jobname>-<random-suffix>, so we cannot use tr.JobName directly.
-			podName, err := r.resolvePodName(streamCtx, jobName)
+			pod, err := r.resolveAgentPod(streamCtx, jobName)
 			if err != nil {
 				if streamCtx.Err() == nil {
 					r.logger.Warn("failed to resolve pod name for stream reader",
@@ -2813,12 +2866,18 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 				}
 				return
 			}
+			podName := pod.Name
+			podUID = pod.UID
 
 			r.logger.Info("stream reader resolved pod",
 				"task_run_id", tr.ID,
 				"pod", podName,
 			)
 			r.mu.Lock()
+			if r.streamDone[tr.ID] != done {
+				r.mu.Unlock()
+				return
+			}
 			r.podNames[tr.ID] = podName
 			r.mu.Unlock()
 
@@ -2862,23 +2921,23 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 
 	r.logger.Info("stream reader started",
 		"task_run_id", tr.ID,
-		"job", tr.JobName,
+		"job", jobName,
 	)
 }
 
-// resolvePodName looks up the name of the pod created by the named K8s Job.
+// resolveAgentPod looks up the pod created by the named K8s Job.
 // It polls until the agent container has started (i.e., is Running or
 // Terminated) or the context is cancelled, using exponential backoff
 // starting at 2 s and capped at 30 s. Waiting for the container to start
 // avoids a "ContainerCreating" error when the log stream is opened. A failed
 // pod list is retried the same way; only cancellation ends the wait.
-func (r *Reconciler) resolvePodName(ctx context.Context, jobName string) (string, error) {
+func (r *Reconciler) resolveAgentPod(ctx context.Context, jobName string) (*corev1.Pod, error) {
 	// Kubernetes limits Job names to 63 characters because the Job controller
 	// copies the name into this pod label, so a name that is not a valid
 	// label value cannot belong to a real Job.
 	selector, err := labels.ValidatedSelectorFromSet(labels.Set{batchv1.JobNameLabel: jobName})
 	if err != nil {
-		return "", fmt.Errorf("job name %q cannot select pods: %w", jobName, err)
+		return nil, fmt.Errorf("job name %q cannot select pods: %w", jobName, err)
 	}
 	labelSelector := selector.String()
 	backoff := r.podLookupBackoff
@@ -2901,14 +2960,14 @@ func (r *Reconciler) resolvePodName(ctx context.Context, jobName string) (string
 				"error", err,
 			)
 		case err == nil:
-			if name := startedAgentPod(pods.Items); name != "" {
-				return name, nil
+			if pod := startedAgentPod(pods.Items); pod != nil {
+				return pod, nil
 			}
 		}
 
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(backoff):
 			if backoff < maxBackoff {
 				backoff *= 2
@@ -2917,17 +2976,16 @@ func (r *Reconciler) resolvePodName(ctx context.Context, jobName string) (string
 	}
 }
 
-// startedAgentPod returns the name of the first pod whose agent container is
-// running or has finished, or "" if there is none yet.
-func startedAgentPod(pods []corev1.Pod) string {
+// startedAgentPod returns the first pod whose agent is running or finished.
+func startedAgentPod(pods []corev1.Pod) *corev1.Pod {
 	for i := range pods {
 		for _, cs := range pods[i].Status.ContainerStatuses {
 			if cs.Name == "agent" && (cs.State.Running != nil || cs.State.Terminated != nil) {
-				return pods[i].Name
+				return &pods[i]
 			}
 		}
 	}
-	return ""
+	return nil
 }
 
 // defaultPodLookupBackoff is the first wait between attempts to find a Job's
@@ -3579,6 +3637,7 @@ func (r *Reconciler) runWatchdogChecks(ctx context.Context) {
 // terminating it if an anomaly is confirmed.
 func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) {
 	r.mu.Lock()
+	observed := *tr
 	seq := r.heartbeatSeqs[tr.ID] + 1
 	r.heartbeatSeqs[tr.ID] = seq
 	current := r.buildHeartbeat(tr, seq)
@@ -3586,9 +3645,15 @@ func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) 
 	r.heartbeats[tr.ID] = current
 	r.mu.Unlock()
 
-	wdReason, action, err := r.wd.Check(tr, current, previous)
+	wdReason, action, err := r.wd.Check(&observed, current, previous)
 	if err != nil || wdReason == nil {
 		return
+	}
+	if action != watchdog.ActionWarn {
+		if !r.claimJobAttempt(tr, observed.JobName, observed.State) {
+			return
+		}
+		defer r.releaseJobAttempt(tr.ID)
 	}
 
 	// Route on the reason: a late approval may already have moved the run on.
@@ -3605,7 +3670,8 @@ func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) 
 
 	switch action {
 	case watchdog.ActionTerminate, watchdog.ActionTerminateWithFeedback, watchdog.ActionTerminateAndNotify:
-		r.handleJobFailed(ctx, tr, wdReason.Message)
+		format, streams := r.streamFormatFor(observed.CurrentEngine)
+		r.failJob(ctx, tr, wdReason.Message, !streams || !format.FinalResult)
 		if r.approvalBackend != nil {
 			_ = r.approvalBackend.CancelPending(ctx, tr.ID)
 		}
@@ -3795,6 +3861,7 @@ func (r *Reconciler) cleanupHintFile(ctx context.Context, taskRunID string) {
 func (r *Reconciler) cleanupPodName(taskRunID string) {
 	r.mu.Lock()
 	delete(r.podNames, taskRunID)
+	delete(r.commandResults, taskRunID)
 	r.mu.Unlock()
 }
 
@@ -3804,6 +3871,14 @@ func (r *Reconciler) cleanupPodName(taskRunID string) {
 func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Ticket) error {
 	cfg := r.config.CompetitiveExecution
 	candidateCount := cfg.DefaultCandidates
+	judges := []string{cfg.JudgeEngine}
+	if cfg.JudgeEngine == "" {
+		judges = slices.Sorted(maps.Keys(r.engines))
+	}
+	judgeChain := config.PromptEngineChain(judges, r.hasEngine)
+	if len(judgeChain) == 0 {
+		return fmt.Errorf("no eligible judge engine for tournament")
+	}
 
 	// Build the ordered list of candidate engines from the selector, padding
 	// with unselected engines when the chain is shorter than candidateCount.
@@ -3968,7 +4043,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	tournamentCfg := tournament.TournamentConfig{
 		CandidateCount:            len(candidateTaskRunIDs),
 		CandidateEngines:          candidateEngines,
-		JudgeEngine:               cfg.JudgeEngine,
+		JudgeEngine:               judgeChain[0],
 		EarlyTerminationThreshold: cfg.EarlyTerminationThreshold,
 		MaxConcurrentTournaments:  cfg.MaxConcurrentTournaments,
 	}
@@ -4121,23 +4196,8 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 		return
 	}
 
-	// Determine the judge engine.
 	judgeEngineName := t.Config.JudgeEngine
-	if judgeEngineName == "" {
-		for name := range r.engines {
-			judgeEngineName = name
-			break
-		}
-	}
-	judgeEng, ok := r.engines[judgeEngineName]
-	if !ok {
-		r.logger.ErrorContext(ctx, "judge engine not registered",
-			"engine", judgeEngineName,
-			"tournament_id", tournamentID,
-		)
-		_ = r.tournamentCoordinator.CancelTournament(ctx, tournamentID)
-		return
-	}
+	judgeEng := r.engines[judgeEngineName]
 
 	// Pre-generate the judge task run ID so it can be passed to BeginJudging
 	// atomically, preventing any concurrent goroutine from launching a second judge.

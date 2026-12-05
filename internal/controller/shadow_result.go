@@ -26,35 +26,29 @@ const (
 	shadowLogReadTimeout     = 10 * time.Second
 )
 
-func (r *Reconciler) checkShadowJobStatus(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) {
-	for _, condition := range job.Status.Conditions {
-		if condition.Status != corev1.ConditionTrue || (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) {
-			continue
-		}
-		result, failure, err := r.readShadowResult(ctx, tr.CurrentEngine, job, condition)
-		if err != nil {
-			r.logger.WarnContext(ctx, "could not read shadow result; will retry",
-				"task_run_id", tr.ID, "error", err)
-			return
-		}
-		if failure != "" {
-			if condition.Type == batchv1.JobFailed {
-				failure = jobFailureReason(condition, failure)
-			}
-			r.handleJobFailed(ctx, tr, failure)
-			return
-		}
-		r.mu.Lock()
-		tr.Result = result
-		tr.CostUSD = result.CostEstimateUSD
-		r.mu.Unlock()
-		if condition.Type == batchv1.JobFailed {
-			r.handleJobFailed(ctx, tr, jobFailureReason(condition, ""))
-		} else {
-			r.handleJobComplete(ctx, tr)
-		}
+func (r *Reconciler) completeShadowAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition) {
+	result, failure, err := r.readShadowResult(ctx, tr.CurrentEngine, job, condition)
+	if err != nil {
+		r.logger.WarnContext(ctx, "could not read shadow result; will retry",
+			"task_run_id", tr.ID, "error", err)
 		return
 	}
+	if failure != "" {
+		if condition.Type == batchv1.JobFailed {
+			failure = jobFailureReason(condition, failure)
+		}
+		r.handleJobFailed(ctx, tr, failure)
+		return
+	}
+	r.mu.Lock()
+	tr.Result = result
+	tr.CostUSD = result.CostEstimateUSD
+	r.mu.Unlock()
+	if condition.Type == batchv1.JobFailed {
+		r.handleJobFailed(ctx, tr, jobFailureReason(condition, ""))
+		return
+	}
+	r.handleJobComplete(ctx, tr)
 }
 
 func jobFailureReason(condition batchv1.JobCondition, fallback string) string {

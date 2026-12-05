@@ -5,8 +5,11 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // Config is the top-level configuration for the Osmia controller,
@@ -308,9 +311,47 @@ type EnginesConfig struct {
 	FallbackEngines []string                `yaml:"fallback_engines"`
 	ClaudeCode      *ClaudeCodeEngineConfig `yaml:"claude-code,omitempty"`
 	Codex           *CodexEngineConfig      `yaml:"codex,omitempty"`
+	Command         *command.Config         `yaml:"command,omitempty"`
 	Aider           *AiderEngineConfig      `yaml:"aider,omitempty"`
 	OpenCode        *OpenCodeEngineConfig   `yaml:"opencode,omitempty"`
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
+}
+
+// DefaultChain returns the configured engines in their attempt order.
+func (e EnginesConfig) DefaultChain() []string {
+	first := e.Default
+	if first == "" {
+		first = claudeCodeEngine
+	}
+	return append([]string{first}, e.FallbackEngines...)
+}
+
+// PromptEngineChain selects available engines that accept role-specific prompts.
+func PromptEngineChain(names []string, available func(string) bool) []string {
+	var eligible []string
+	for _, name := range names {
+		if name != command.Name && available(name) {
+			eligible = append(eligible, name)
+		}
+	}
+	return eligible
+}
+
+func (e EnginesConfig) enablesPromptEngine(name string) bool {
+	switch name {
+	case claudeCodeEngine:
+		return true
+	case "aider":
+		return e.Aider != nil
+	case "cline":
+		return e.Cline != nil
+	case "codex":
+		return e.Codex != nil
+	case "opencode":
+		return e.OpenCode != nil
+	default:
+		return false
+	}
 }
 
 // ImageFor returns the configured container image for the named engine, or an
@@ -877,8 +918,7 @@ type TranscriptConfig struct {
 // This allows operators to inject secrets from Kubernetes Secrets (via the
 // chart's env/envFrom values) without baking them into the ArgoCD-tracked
 // configuration. Unset variables expand to empty strings per os.ExpandEnv
-// semantics. The expansion is not escapable — a literal "$" followed by
-// an identifier must be supplied via an env var.
+// semantics. The Kubernetes escape $$(NAME) is preserved.
 //
 // Important: wrap every reference in YAML double quotes. Substitution
 // happens on the raw bytes before YAML parsing, so a substituted value
@@ -898,7 +938,11 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 
-	data = []byte(os.ExpandEnv(string(data)))
+	parts := strings.Split(string(data), "$$(")
+	for i, part := range parts {
+		parts[i] = os.ExpandEnv(part)
+	}
+	data = []byte(strings.Join(parts, "$$("))
 
 	cfg := &Config{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {

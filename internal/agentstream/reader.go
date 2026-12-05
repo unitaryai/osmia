@@ -18,6 +18,7 @@ type Reader struct {
 	logger       *slog.Logger
 	translator   Translator
 	maxLineBytes int
+	finalResult  bool
 }
 
 // defaultMaxLineBytes caps one stream line. Tool results often pass 64 KiB;
@@ -33,6 +34,13 @@ type ReaderOption func(*Reader)
 func WithTranslator(t Translator) ReaderOption {
 	return func(r *Reader) {
 		r.translator = t
+	}
+}
+
+// WithFinalResult forwards a result only if it is the last line of the stream.
+func WithFinalResult() ReaderOption {
+	return func(r *Reader) {
+		r.finalResult = true
 	}
 }
 
@@ -57,32 +65,41 @@ func NewReader(logger *slog.Logger, opts ...ReaderOption) *Reader {
 // reading completes or the context is cancelled.
 func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh chan<- *StreamEvent) error {
 	return r.VisitStream(ctx, stream, func(event *StreamEvent) error {
-		select {
-		case eventCh <- event:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return sendEvent(ctx, eventCh, event)
 	})
 }
 
 // VisitStream reads bounded NDJSON events and visits them in stream order.
-func (r *Reader) VisitStream(ctx context.Context, stream io.ReadCloser, visit func(*StreamEvent) error) error {
+func (r *Reader) VisitStream(ctx context.Context, stream io.ReadCloser, sink func(*StreamEvent) error) error {
 	defer func() { _ = stream.Close() }()
 
 	// bufio.Reader lets readLine skip a line over the limit and carry on.
 	br := bufio.NewReader(stream)
+	var result *StreamEvent
+	emit := func(event *StreamEvent) error {
+		if r.finalResult && event.Type == EventResult {
+			result = event
+			return nil
+		}
+		return sink(event)
+	}
 	for {
 		line, tooLong, readErr := readLine(br, r.maxLineBytes)
+		if readErr == nil || len(line) > 0 || tooLong {
+			result = nil
+		}
 		if tooLong {
 			r.logger.Warn("skipping agent stream line over the size limit",
 				"limit_bytes", r.maxLineBytes,
 			)
 		}
-		if err := r.handleLine(ctx, line, visit); err != nil {
+		if err := r.handleLine(ctx, line, emit); err != nil {
 			return err
 		}
 		if readErr == io.EOF {
+			if result != nil {
+				return sink(result)
+			}
 			return nil
 		}
 		if readErr != nil {
@@ -91,8 +108,8 @@ func (r *Reader) VisitStream(ctx context.Context, stream io.ReadCloser, visit fu
 	}
 }
 
-// handleLine translates one line and visits its events.
-func (r *Reader) handleLine(ctx context.Context, line []byte, visit func(*StreamEvent) error) error {
+// handleLine translates one line and sends its events.
+func (r *Reader) handleLine(ctx context.Context, line []byte, emit func(*StreamEvent) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -102,16 +119,29 @@ func (r *Reader) handleLine(ctx context.Context, line []byte, visit func(*Stream
 
 	events, err := r.translator.Translate(line)
 	if err != nil {
+		if r.finalResult {
+			r.logger.Warn("failed to parse command stream line", "line_bytes", len(line))
+			return nil
+		}
 		r.logger.Warn("failed to parse agent stream line", "error", err, "line_bytes", len(line))
 		return nil
 	}
 
 	for _, ev := range events {
-		if err := visit(ev); err != nil {
+		if err := emit(ev); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func sendEvent(ctx context.Context, eventCh chan<- *StreamEvent, ev *StreamEvent) error {
+	select {
+	case eventCh <- ev:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // readLine returns the next line without its ending. A line whose content is
@@ -160,4 +190,24 @@ func (r *Reader) ReadPodLogs(
 	}
 
 	return r.ReadStream(ctx, stream, eventCh)
+}
+
+// ReadCompletedResult rereads a completed container's logs without following them.
+// A nil result with no error means the logs were read but contained no valid result.
+func (r *Reader) ReadCompletedResult(
+	ctx context.Context, client kubernetes.Interface, namespace, podName, containerName string,
+) (*ResultEvent, error) {
+	opts := &corev1.PodLogOptions{Container: containerName}
+	stream, err := client.CoreV1().Pods(namespace).GetLogs(podName, opts).Stream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var result *ResultEvent
+	err = r.VisitStream(ctx, stream, func(event *StreamEvent) error {
+		if parsed, ok := event.Parsed.(*ResultEvent); ok {
+			result = parsed
+		}
+		return nil
+	})
+	return result, err
 }

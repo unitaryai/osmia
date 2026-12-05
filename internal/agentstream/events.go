@@ -118,7 +118,7 @@ type rawEnvelope struct {
 // typed Parsed field populated. Unknown event types are returned with a
 // nil Parsed field and no error, so callers can safely ignore them.
 func ParseEvent(line []byte) (*StreamEvent, error) {
-	return parseEvent(line, parseAgentResult)
+	return parseEvent(line, nil)
 }
 
 func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*StreamEvent, error) {
@@ -163,11 +163,64 @@ func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*S
 		ev.Parsed = &ce
 
 	case EventResult:
-		result, err := parseResult(line)
-		if err != nil {
-			return nil, err
+		if parseResult != nil {
+			result, err := parseResult(line)
+			if err != nil {
+				return nil, err
+			}
+			ev.Parsed = result
+			break
 		}
-		ev.Parsed = result
+		var re ResultEvent
+		if err := json.Unmarshal(line, &re); err != nil {
+			return nil, fmt.Errorf("invalid result event: %w", err)
+		}
+		// Normalise Claude Code stream-json format into our internal format.
+		// Claude Code emits is_error + result; our custom format uses success + summary.
+		// The presence of a non-empty RawResult field signals Claude Code origin.
+		if re.RawResult != "" {
+			re.Success = !re.IsError
+			if re.Summary == "" {
+				re.Summary = re.RawResult
+			}
+		}
+		// When --json-schema is used, Claude Code puts the schema-conforming
+		// result in structured_output instead of result. Merge those fields
+		// into the top-level ResultEvent so callers see a consistent view.
+		if re.StructuredOutput != nil {
+			// Capture the full structured_output object before the typed
+			// merge below nulls it, since that merge keeps only the fields
+			// ResultEvent happens to declare.
+			var rawEnvelope struct {
+				StructuredOutput json.RawMessage `json:"structured_output"`
+			}
+			if err := json.Unmarshal(line, &rawEnvelope); err == nil && len(rawEnvelope.StructuredOutput) > 0 {
+				re.RawStructured = rawEnvelope.StructuredOutput
+			}
+
+			so := re.StructuredOutput
+			re.Success = so.Success
+			if so.Summary != "" {
+				re.Summary = so.Summary
+			}
+			if so.MergeRequestURL != "" {
+				re.MergeRequestURL = so.MergeRequestURL
+			}
+			if so.BranchName != "" {
+				re.BranchName = so.BranchName
+			}
+			if so.TestsPassed > 0 {
+				re.TestsPassed = so.TestsPassed
+			}
+			if so.TestsFailed > 0 {
+				re.TestsFailed = so.TestsFailed
+			}
+			if so.TestsAdded > 0 {
+				re.TestsAdded = so.TestsAdded
+			}
+			re.StructuredOutput = nil // avoid circular reference
+		}
+		ev.Parsed = &re
 
 	case EventSystem:
 		var se SystemEvent
@@ -181,57 +234,4 @@ func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*S
 	}
 
 	return ev, nil
-}
-
-func parseAgentResult(line []byte) (*ResultEvent, error) {
-	var re ResultEvent
-	if err := json.Unmarshal(line, &re); err != nil {
-		return nil, fmt.Errorf("invalid result event: %w", err)
-	}
-	// Normalise Claude Code stream-json format into our internal format.
-	// Claude Code emits is_error + result; our custom format uses success + summary.
-	// The presence of a non-empty RawResult field signals Claude Code origin.
-	if re.RawResult != "" {
-		re.Success = !re.IsError
-		if re.Summary == "" {
-			re.Summary = re.RawResult
-		}
-	}
-	// When --json-schema is used, Claude Code puts the schema-conforming
-	// result in structured_output instead of result. Merge those fields
-	// into the top-level ResultEvent so callers see a consistent view.
-	if re.StructuredOutput != nil {
-		// Capture the full structured_output object before the typed
-		// merge below nulls it, since that merge keeps only the fields
-		// ResultEvent happens to declare.
-		var rawEnvelope struct {
-			StructuredOutput json.RawMessage `json:"structured_output"`
-		}
-		if err := json.Unmarshal(line, &rawEnvelope); err == nil && len(rawEnvelope.StructuredOutput) > 0 {
-			re.RawStructured = rawEnvelope.StructuredOutput
-		}
-
-		so := re.StructuredOutput
-		re.Success = so.Success
-		if so.Summary != "" {
-			re.Summary = so.Summary
-		}
-		if so.MergeRequestURL != "" {
-			re.MergeRequestURL = so.MergeRequestURL
-		}
-		if so.BranchName != "" {
-			re.BranchName = so.BranchName
-		}
-		if so.TestsPassed > 0 {
-			re.TestsPassed = so.TestsPassed
-		}
-		if so.TestsFailed > 0 {
-			re.TestsFailed = so.TestsFailed
-		}
-		if so.TestsAdded > 0 {
-			re.TestsAdded = so.TestsAdded
-		}
-		re.StructuredOutput = nil // avoid circular reference
-	}
-	return &re, nil
 }

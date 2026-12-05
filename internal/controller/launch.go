@@ -155,10 +155,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("building execution spec: %w", err)
 	}
 
-	// Task-scoped secrets are resolved after the engine has built its spec,
-	// so that a task cannot shadow an environment variable the engine sets
-	// for itself. Resolution is fail-closed: a policy violation aborts the
-	// launch rather than starting the agent without the secret.
+	// Command credentials come from installation configuration.
 	var secretPlan *taskSecrets
 	if spec.EngineName != command.Name {
 		secretPlan, err = r.resolveTaskSecrets(ctx, spec.Task)
@@ -206,19 +203,18 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("transitioning task run: %w", err)
 	}
 	tr.JobName = job.Name
+	tr.EngineChain = spec.EngineChain
 	format, emitsStream := r.streamFormatFor(spec.EngineName)
 	needsFinalResult := emitsStream && format.FinalResult
 
 	// Persist before admitting the Job to completion checks or capturing its result.
 	if needsFinalResult {
-		tr.EngineChain = spec.EngineChain
 		r.saveTaskRunOrLog(ctx, tr)
 	}
 
 	r.mu.Lock()
 	r.taskRuns[spec.IdempotencyKey] = tr
 	r.engineChains[spec.IdempotencyKey] = spec.EngineChain
-	tr.EngineChain = spec.EngineChain
 	if needsFinalResult {
 		r.startStreamReaderLocked(tr, format)
 	}

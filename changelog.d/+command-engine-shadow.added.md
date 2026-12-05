@@ -1,1 +1,1 @@
-The command engine can run in shadow mode with an operator-configured `shadow_command` argument list and a controller-set `OSMIA_SHADOW` flag.
+The command engine can run in shadow mode: the operator sets `shadow_command`, the controller runs it in place of `command` with `OSMIA_SHADOW=true`, and the run receives exactly the configured `secret_key_refs` unless they name a Secret the controller uses.

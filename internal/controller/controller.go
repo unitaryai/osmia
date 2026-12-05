@@ -1625,20 +1625,11 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 }
 
 func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason string, allowRelaunch bool) {
-	// Drain rather than cancel, so the diagnosis below sees the agent's
-	// final events.
 	if tr.Shadow {
 		r.cancelStreamReader(tr.ID)
 	} else {
+		// Let the diagnosis see the agent's final events.
 		r.drainStreamReader(ctx, tr.ID)
-		if format, ok := r.streamFormatFor(tr.CurrentEngine); ok && format.FinalResult && allowRelaunch {
-			r.mu.RLock()
-			result := tr.Result
-			r.mu.RUnlock()
-			if result != nil && !result.Success {
-				reason = reportedFailureReason(result)
-			}
-		}
 	}
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupHintFile(ctx, tr.ID)
@@ -1991,9 +1982,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	tr.JobName = job.Name
 	clearPreviousAttemptResult(tr)
 
-	// Persist the new state and Job name. Without this the store kept the
-	// Retrying state and the previous Job, so a controller restart could not
-	// find the fallback Job to re-adopt.
+	// Persist the Job name so the controller can re-adopt this attempt after a restart.
 	r.saveTaskRunOrLog(ctx, tr)
 	if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
 		r.startStreamReaderLocked(tr, format)
@@ -2341,18 +2330,10 @@ func (r *Reconciler) agentReportedFailure(tr *taskrun.TaskRun) (string, bool) {
 	role := r.taskRunRole[tr.ID]
 	r.mu.RUnlock()
 
-	format, registered := r.streamFormatFor(tr.CurrentEngine)
-	requiresResult := registered && format.FinalResult
-	if result == nil {
-		if requiresResult {
-			return "command did not emit a valid final result", true
-		}
+	if result == nil || result.Success {
 		return "", false
 	}
-	if result.Success {
-		return "", false
-	}
-	if !requiresResult && (tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr)) {
+	if tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr) {
 		return "", false
 	}
 	return reportedFailureReason(result), true
@@ -2669,12 +2650,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 	)
 }
 
-// streamFormatFor resolves the adapter registered for the
-// named engine's stream format, and whether one exists. This is the single
-// source of truth consulted by both engineEmitsStream and startStreamReader:
-// an engine's stream can be read if and only if its StreamFormat has a
-// registered translator, so the gate and the reader construction can never
-// disagree.
+// streamFormatFor returns the log protocol for a registered or persisted engine.
 func (r *Reconciler) streamFormatFor(engineName string) (*adapters.Format, bool) {
 	eng, ok := r.engines[engineName]
 	if !ok {
@@ -2691,11 +2667,7 @@ func (r *Reconciler) streamFormatFor(engineName string) (*adapters.Format, bool)
 	return adapters.For(emitter.StreamFormat())
 }
 
-// engineEmitsStream reports whether the named engine's agent pods write an
-// event stream to stdout that Osmia knows how to translate, i.e. whether
-// startStreamReader should be launched for a job dispatched to it. Engines
-// that don't implement engine.StreamEmitter (or aren't registered), or whose
-// StreamFormat has no registered adapters.For translator, return false.
+// engineEmitsStream reports whether Osmia can read the engine’s logs as events.
 func (r *Reconciler) engineEmitsStream(engineName string) bool {
 	_, ok := r.streamFormatFor(engineName)
 	return ok
@@ -2718,9 +2690,7 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 }
 
 func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapters.Format) {
-	// The pod is found through its Job, not the TaskRun ID: continuation,
-	// retry and fallback Jobs are built with a suffixed ID, so a lookup by
-	// TaskRun ID would miss their pod, or find an earlier attempt's.
+	// Retry, fallback and continuation Jobs use attempt-specific names.
 	jobName := tr.JobName
 
 	streamCtx, cancel := context.WithCancel(r.backgroundContext())

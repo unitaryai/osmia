@@ -272,32 +272,21 @@ type volumeBinding struct {
 }
 
 // buildVolumes returns pod volumes, agent mounts and bindings for sidecar mounts.
-// The volume source is chosen in priority order: PVCName > ConfigMapName > emptyDir.
-// When ConfigMapKey is also set alongside ConfigMapName, only that key is projected.
-//
-// PVC deduplication: when two mounts share the same PVCName, only one K8s Volume is
-// emitted for that claim. Subsequent mounts reuse the first volume's name so that the
-// kubelet volume manager sees a single PVC and can call NodePublishVolume once. Without
-// this, the kubelet deadlocks when two Volume specs reference identical claims.
 func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount, map[string]volumeBinding) {
 	if len(mounts) == 0 {
 		return nil, nil, nil
 	}
-	// pvcVolumeName maps a PVC claim name to the first Volume name declared for it.
+	// Reuse one volume per claim so kubelet publishes each PVC only once.
 	pvcVolumeName := make(map[string]string)
 	bindings := make(map[string]volumeBinding, len(mounts))
 	volumes := make([]corev1.Volume, 0, len(mounts))
 	volumeMounts := make([]corev1.VolumeMount, 0, len(mounts))
 	for _, m := range mounts {
-		// volumeName is the name used in the VolumeMount; it may differ from m.Name
-		// when this PVC has already been declared as a Volume.
-		volumeName := m.Name
-		readOnly := false
+		binding := volumeBinding{name: m.Name}
 
 		if m.PVCName != "" {
 			if existing, ok := pvcVolumeName[m.PVCName]; ok {
-				// Reuse the already-declared volume rather than emitting a duplicate.
-				volumeName = existing
+				binding.name = existing
 			} else {
 				pvcVolumeName[m.PVCName] = m.Name
 				volumes = append(volumes, corev1.Volume{
@@ -310,7 +299,7 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 				})
 			}
 		} else if m.ConfigMapName != "" {
-			readOnly = true
+			binding.readOnly = true
 			cmSource := &corev1.ConfigMapVolumeSource{
 				LocalObjectReference: corev1.LocalObjectReference{Name: m.ConfigMapName},
 			}
@@ -330,19 +319,16 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 			})
 		}
 
-		bindings[m.Name] = volumeBinding{name: volumeName, readOnly: readOnly}
+		bindings[m.Name] = binding
 		if m.MountPath == "" {
 			continue
 		}
-		vm := corev1.VolumeMount{
-			Name:      volumeName,
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      binding.name,
 			MountPath: m.MountPath,
-			ReadOnly:  m.ReadOnly || readOnly,
-		}
-		if m.SubPath != "" {
-			vm.SubPath = m.SubPath
-		}
-		volumeMounts = append(volumeMounts, vm)
+			ReadOnly:  m.ReadOnly || binding.readOnly,
+			SubPath:   m.SubPath,
+		})
 	}
 	return volumes, volumeMounts, bindings
 }

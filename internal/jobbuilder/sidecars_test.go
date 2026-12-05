@@ -1,6 +1,8 @@
 package jobbuilder
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,78 +10,97 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
+	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 func TestBuildNativeSidecar(t *testing.T) {
-	spec := validSpec()
-	spec.SecretKeyRefs = map[string]engine.SecretKeyRef{"DRIVER_TOKEN": {SecretName: "driver-auth", Key: "token"}}
-	spec.Volumes = append(spec.Volumes,
-		engine.VolumeMount{Name: "socket", MountPath: "/run/session"},
-		engine.VolumeMount{Name: "session-files"},
-		engine.VolumeMount{Name: "settings", MountPath: "/settings", ConfigMapName: "tool-settings"},
-	)
-	group := int64(20002)
-	spec.Sidecars = []engine.Sidecar{{
-		Name:          "session",
-		RunAsUser:     20001,
-		RunAsGroup:    &group,
-		Command:       []string{"/usr/bin/session", "serve"},
-		Env:           map[string]string{"SESSION_MODE": "serve"},
-		SecretKeyRefs: map[string]engine.SecretKeyRef{"SESSION_TOKEN": {SecretName: "session-auth", Key: "token"}},
-		VolumeMounts: []engine.SidecarMount{
-			{Name: "socket", MountPath: "/run/driver"},
-			{Name: "session-files", MountPath: "/session", ReadOnly: true},
-			{Name: "settings", MountPath: "/config"},
-		},
-		ResourceLimits: engine.Resources{Memory: "256Mi"},
-	}}
+	const yaml = `execution:
+  backend: job
+engines:
+  default: command
+  command:
+    image: tool:v1
+    command: [driver]
+    secret_key_refs:
+      DRIVER_TOKEN: {secret_name: driver-auth, key: token}
+    volumes:
+      - {name: socket, mount_path: /run/session}
+      - {name: session-files}
+      - {name: settings, mount_path: /settings, configmap_name: tool-settings}
+    sidecars:
+      - name: session
+        run_as_user: 20001
+        run_as_group: 20002
+        env: {SESSION_MODE: serve}
+        secret_key_refs:
+          SESSION_TOKEN: {secret_name: session-auth, key: token}
+        volume_mounts:
+          - {name: socket, mount_path: /run/driver}
+          - {name: session-files, mount_path: /session, read_only: true}
+          - {name: settings, mount_path: /config}
+        resource_limits: {memory: 256Mi}
+`
+	path := filepath.Join(t.TempDir(), "osmia.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+	cfg, err := config.Load(path)
+	require.NoError(t, err)
+	spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})
+	require.NoError(t, err)
+	spec.SecretEnv = map[string]string{"DRIVER_CONFIG": "driver-config"}
 
 	job, err := NewJobBuilder("osmia").Build("run-1", "command", spec)
 	require.NoError(t, err)
 	pod := job.Spec.Template.Spec
 	require.Len(t, pod.Containers, 1)
 	require.Len(t, pod.InitContainers, 1)
-	require.Len(t, pod.Volumes, 4)
-	assert.NotNil(t, pod.Volumes[1].EmptyDir)
-	require.NotNil(t, pod.Volumes[3].ConfigMap)
-	assert.Equal(t, "tool-settings", pod.Volumes[3].ConfigMap.Name)
-	require.NotNil(t, pod.AutomountServiceAccountToken)
-	assert.False(t, *pod.AutomountServiceAccountToken)
-	assert.Equal(t, defaultRunAsUser, *pod.SecurityContext.FSGroup)
+	emptyDir := corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	assert.ElementsMatch(t, []corev1.Volume{
+		{Name: "socket", VolumeSource: emptyDir},
+		{Name: "session-files", VolumeSource: emptyDir},
+		{Name: "settings", VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "tool-settings"}},
+		}},
+	}, pod.Volumes)
+	assert.Equal(t, ptrBool(false), pod.AutomountServiceAccountToken)
+	require.NotNil(t, pod.SecurityContext)
+	fsGroup := defaultRunAsUser
+	assert.Equal(t, &fsGroup, pod.SecurityContext.FSGroup)
 
 	agent, sidecar := pod.Containers[0], pod.InitContainers[0]
-	assert.Equal(t, "agent", agent.Name)
-	assert.Equal(t, "session", sidecar.Name)
-	assert.Equal(t, spec.Image, sidecar.Image)
-	require.NotNil(t, sidecar.RestartPolicy)
-	assert.Equal(t, corev1.ContainerRestartPolicyAlways, *sidecar.RestartPolicy)
-	assert.Equal(t, spec.Sidecars[0].Command, sidecar.Command)
-	assert.Equal(t, resource.MustParse("256Mi"), sidecar.Resources.Limits[corev1.ResourceMemory])
+	restart := corev1.ContainerRestartPolicyAlways
+	assert.Equal(t, &restart, sidecar.RestartPolicy)
+	user, group := int64(20001), int64(20002)
+	require.NotNil(t, agent.SecurityContext)
 	wantSecurity := agent.SecurityContext.DeepCopy()
-	wantSecurity.RunAsUser = &spec.Sidecars[0].RunAsUser
-	wantSecurity.RunAsGroup = &group
+	wantSecurity.RunAsUser, wantSecurity.RunAsGroup = &user, &group
 	assert.Equal(t, wantSecurity, sidecar.SecurityContext)
-
-	assert.Equal(t, []corev1.VolumeMount{
-		{Name: "workspace", MountPath: "/workspace"},
+	assert.Equal(t, resource.MustParse("256Mi"), sidecar.Resources.Limits[corev1.ResourceMemory])
+	assert.ElementsMatch(t, []corev1.VolumeMount{
 		{Name: "socket", MountPath: "/run/session"},
 		{Name: "settings", MountPath: "/settings", ReadOnly: true},
 	}, agent.VolumeMounts)
-	assert.Equal(t, []corev1.VolumeMount{
+	assert.ElementsMatch(t, []corev1.VolumeMount{
 		{Name: "socket", MountPath: "/run/driver"},
 		{Name: "session-files", MountPath: "/session", ReadOnly: true},
 		{Name: "settings", MountPath: "/config", ReadOnly: true},
 	}, sidecar.VolumeMounts)
 	require.Len(t, agent.EnvFrom, 1)
+	assert.Equal(t, "driver-config", agent.EnvFrom[0].SecretRef.Name)
 	assert.Empty(t, sidecar.EnvFrom)
-	assert.Equal(t, "agent-secrets", agent.EnvFrom[0].SecretRef.Name)
-	require.Len(t, agent.Env, 2)
-	require.Len(t, sidecar.Env, 2)
-	assert.Equal(t, "REPO_URL", agent.Env[0].Name)
-	assert.Equal(t, "SESSION_MODE", sidecar.Env[0].Name)
-	assert.Equal(t, "DRIVER_TOKEN", agent.Env[1].Name)
-	assert.Equal(t, "driver-auth", agent.Env[1].ValueFrom.SecretKeyRef.Name)
-	assert.Equal(t, "SESSION_TOKEN", sidecar.Env[1].Name)
-	assert.Equal(t, "session-auth", sidecar.Env[1].ValueFrom.SecretKeyRef.Name)
+	assert.ElementsMatch(t, []corev1.EnvVar{
+		{Name: "OSMIA_TASK_ID"},
+		{Name: "OSMIA_TICKET_ID"},
+		{Name: "OSMIA_REPO_URL"},
+		{Name: "DRIVER_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "driver-auth"}, Key: "token",
+		}}},
+	}, agent.Env)
+	assert.ElementsMatch(t, []corev1.EnvVar{
+		{Name: "SESSION_MODE", Value: "serve"},
+		{Name: "SESSION_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "session-auth"}, Key: "token",
+		}}},
+	}, sidecar.Env)
 }

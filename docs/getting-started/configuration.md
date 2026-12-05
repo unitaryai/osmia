@@ -238,18 +238,11 @@ See the [command result format](../plugins/engines.md#command).
 
 #### Command engine sidecars
 
-Sidecars require `execution.backend: job`. At startup, the controller checks
-that the Kubernetes API server is on version 1.29 or later. Every worker node
-eligible to run these Jobs must also run Kubernetes 1.29 or later with native
-sidecars enabled (`SidecarContainers` on versions that expose the feature gate).
-Installations without sidecars still support Kubernetes 1.28.
-
-This example runs the driver as `agent` and starts `session` as a native sidecar.
-The containers share one `emptyDir` for the Unix socket. The pod's `fsGroup` is
-10000, so both the driver (UID 10000) and the session (UID 10001) belong to that
-group. The session also uses 10000 as its primary GID. The session creates the
-socket with `umask 0007`, making it group-writable and owned by GID 10000. The
-driver should wait until it can connect before making its first request.
+Sidecars require `execution.backend: job`, a Kubernetes API server on version
+1.29 or later, and eligible worker nodes on version 1.29 or later with native
+sidecars enabled (the `SidecarContainers` feature gate where available). The
+controller checks the API server version at startup. Installations without
+sidecars still support Kubernetes 1.28.
 
 ```yaml
 engines:
@@ -257,12 +250,9 @@ engines:
     image: registry.example.com/tools/driver:v1
     command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
     secret_key_refs:
-      DRIVER_TOKEN:
-        secret_name: driver-auth
-        key: token
+      DRIVER_TOKEN: {secret_name: driver-auth, key: token}
     volumes:
-      - name: session-socket
-        mount_path: /run/session
+      - {name: session-socket, mount_path: /run/session}
     sidecars:
       - name: session
         image: registry.example.com/tools/session:v1
@@ -275,31 +265,23 @@ engines:
         run_as_user: 10001
         run_as_group: 10000
         volume_mounts:
-          - name: session-socket
-            mount_path: /run/session
-        resource_requests:
-          cpu: "100m"
-          memory: "64Mi"
+          - {name: session-socket, mount_path: /run/session}
 ```
 
-Declare each pod volume once under `volumes`. A volume defaults to `emptyDir`.
-Set `configmap_name` for a read-only ConfigMap volume. These are the two
-supported sources, and both mount as directories. The sandbox backend supports
-mounted `emptyDir` volumes. A volume mounts into `agent` when its declaration
-includes `mount_path`. For a sidecar-only volume, omit that field and list the
-mount under the sidecar's `volume_mounts`. Each sidecar mount can set
-`read_only: true`.
+The driver's UID and the pod's `fsGroup` are both 10000. The session creates
+a group-writable socket owned by GID 10000. The driver should wait until it can connect.
 
-Each sidecar needs a unique name and a positive `run_as_user`. It can set its
-own `run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit
-`image` to use the driver image. Sidecars inject individual Secret keys through
-`secret_key_refs`. Environment variables and Secret references apply only to
-the container that declares them. Pods with sidecars disable the default
-Kubernetes service account token mount. Containers in the pod share its network.
+Volumes default to `emptyDir`. Set `configmap_name` for a read-only ConfigMap.
+Omit a volume's `mount_path` to mount it only through sidecar `volume_mounts`.
+Sidecar mounts can set `read_only: true`. The sandbox backend supports only
+mounted `emptyDir` command volumes.
 
-AWS identity through IRSA or EKS Pod Identity applies to the whole pod. Every
-container, including a sidecar, can use the pod's IAM role. Give that role only
-permissions that are safe for the least-trusted container.
+Each sidecar needs a unique name and positive `run_as_user`. It can set
+`run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit `image`
+to use the driver image. Environment variables and `secret_key_refs` apply to
+the declaring container. Pods with sidecars disable the default Kubernetes
+service account token mount. Containers share the pod network and any IAM role
+available through IRSA or EKS Pod Identity.
 
 ### Engine image updates
 

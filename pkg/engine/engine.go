@@ -42,9 +42,7 @@ type Resources struct {
 }
 
 // VolumeMount declares a pod volume and optionally mounts it into the agent.
-// When ConfigMapName is set, the volume uses a ConfigMap source instead of
-// the default emptyDir. SubPath allows mounting a single key as a specific
-// filename without shadowing the mount directory.
+// The source is a PVC, ConfigMap or emptyDir in that order.
 type VolumeMount struct {
 	Name      string `json:"name" yaml:"name"`
 	MountPath string `json:"mount_path" yaml:"mount_path,omitempty"`

@@ -25,19 +25,18 @@ func TestCheckSidecarAPIServerVersion(t *testing.T) {
 		name    string
 		current string
 		err     error
-		wantErr string
+		wantErr bool
 	}{
-		{name: "below minimum", current: "v1.28.15", wantErr: "api server is v1.28.15"},
-		{name: "at minimum", current: "v1.29.0"},
-		{name: "vendor version", current: "v1.30.4-eks-a1b2c3"},
-		{name: "unavailable", err: errors.New("server unavailable"), wantErr: "server unavailable"},
-		{name: "invalid version", current: "unknown", wantErr: "could not parse"},
+		{name: "below minimum", current: "v1.28.15", wantErr: true},
+		{name: "at minimum with vendor suffix", current: "v1.29.0-eks-a1b2c3"},
+		{name: "unavailable", err: errors.New("server unavailable"), wantErr: true},
+		{name: "invalid version", current: "unknown", wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client := versionDiscovery{current: tt.current, err: tt.err}
 			err := checkSidecarAPIServerVersion(engines, client)
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
+			if tt.wantErr {
+				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)

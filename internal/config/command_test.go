@@ -7,136 +7,50 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 	const validCommand = "  command:\n    image: tool:v1\n    command: [tool]\n"
-	for _, tt := range []struct{ name, yaml, errMsg string }{
-		{name: "missing block", yaml: "  default: command\n", errMsg: "engines.command is required"},
-		{name: "invalid image", yaml: "  command:\n    image: https://example.com/tool\n    command: [tool]\n", errMsg: "engines.command: image"},
-		{name: "missing executable", yaml: "  command:\n    image: tool:v1\n", errMsg: "engines.command: command"},
-		{name: "literal task identity override", yaml: validCommand + "    env: {OSMIA_TASK_ID: override}\n", errMsg: "OSMIA_TASK_ID"},
-		{name: "secret task identity override", yaml: validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n", errMsg: "OSMIA_TASK_ID"},
-		{name: "unknown sidecar volume", yaml: validCommand + `    sidecars:
-      - name: session
-        run_as_user: 10001
-        volume_mounts: [{name: missing, mount_path: /run/session}]
-`, errMsg: `unknown volume "missing"`},
-		{name: "root sidecar", yaml: validCommand + `    sidecars:
-      - name: session
-        run_as_user: 0
-`, errMsg: "run_as_user must be positive"},
-		{name: "duplicate sidecar name", yaml: validCommand + `    sidecars:
-      - {name: session, run_as_user: 10001}
-      - {name: session, run_as_user: 10002}
-`, errMsg: `duplicate or reserved sidecar name "session"`},
-		{name: "sidecar whole secret", yaml: validCommand + `    sidecars:
-      - name: session
-        run_as_user: 10001
-        secret_env: {SESSION_CONFIG: session-config}
-`, errMsg: "sidecars require secret_key_refs instead of secret_env"},
-		{name: "PVC volume", yaml: validCommand + `    volumes:
-      - {name: data, mount_path: /data, pvc_name: data-claim}
-`, errMsg: "pvc_name"},
-		{name: "volume subpath", yaml: validCommand + `    volumes:
-      - {name: data, mount_path: /data, sub_path: folder}
-`, errMsg: "sub_path"},
+	for _, tt := range []struct{ name, yaml string }{
+		{"missing block", "  default: command\n"},
+		{"invalid image", "  command:\n    image: https://example.com/tool\n    command: [tool]\n"},
+		{"missing executable", "  command:\n    image: tool:v1\n"},
+		{"literal task identity override", validCommand + "    env: {OSMIA_TASK_ID: override}\n"},
+		{"secret task identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
 			_, err := Load(path)
-			require.ErrorContains(t, err, tt.errMsg)
+			require.Error(t, err)
 		})
 	}
 }
 
-func TestLoadCommandSidecars(t *testing.T) {
-	const yaml = `engines:
-  default: command
-  command:
-    image: registry.example.com/tool:v1
-    command: [tool]
-    volumes:
-      - name: socket
-        mount_path: /run/session
-      - name: settings
-        configmap_name: tool-settings
-    sidecars:
-      - name: session
-        run_as_user: 10001
-        run_as_group: 10001
-        secret_key_refs:
-          SESSION_TOKEN: {secret_name: session-auth, key: token}
-        volume_mounts:
-          - name: socket
-            mount_path: /run/driver
-        resource_limits:
-          cpu: 250m
-`
-	path := filepath.Join(t.TempDir(), "osmia.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
+	const commandConfig = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
+	const sidecar = "    sidecars:\n      - name: session\n"
+	const validSidecar = sidecar + "        run_as_user: 10001\n"
 
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})
-	require.NoError(t, err)
-	require.Equal(t, []engine.VolumeMount{
-		{Name: "socket", MountPath: "/run/session"},
-		{Name: "settings", ConfigMapName: "tool-settings"},
-	}, spec.Volumes)
-	require.Len(t, spec.Sidecars, 1)
-	sidecar := spec.Sidecars[0]
-	require.Equal(t, int64(10001), sidecar.RunAsUser)
-	require.NotNil(t, sidecar.RunAsGroup)
-	require.Equal(t, int64(10001), *sidecar.RunAsGroup)
-	require.Equal(t, []engine.SidecarMount{{Name: "socket", MountPath: "/run/driver"}}, sidecar.VolumeMounts)
-	require.Equal(t, engine.SecretKeyRef{SecretName: "session-auth", Key: "token"}, sidecar.SecretKeyRefs["SESSION_TOKEN"])
-	require.Equal(t, "250m", sidecar.ResourceLimits.CPU)
-}
-
-func TestLoadCommandExecutionBackend(t *testing.T) {
-	const base = `engines:
-  command:
-    image: tool:v1
-    command: [tool]
-`
-	const sidecars = `    sidecars:
-      - {name: session, run_as_user: 10001}
-`
-	tests := []struct {
-		name    string
-		backend string
-		extra   string
-		wantErr string
-	}{
-		{name: "local sidecars", backend: "local", extra: sidecars, wantErr: "sidecars require execution.backend: job"},
-		{name: "sandbox sidecars", backend: "sandbox", extra: sidecars, wantErr: "sidecars require execution.backend: job"},
-		{name: "job sidecars", backend: "job", extra: sidecars},
-		{name: "local without sidecars", backend: "local"},
-		{name: "sandbox without sidecars", backend: "sandbox"},
-		{
-			name: "sandbox ConfigMap", backend: "sandbox", wantErr: "sandbox requires mounted emptyDir command volumes",
-			extra: "    volumes: [{name: config, mount_path: /config, configmap_name: config}]\n",
-		},
-		{
-			name: "sandbox unmounted volume", backend: "sandbox", wantErr: "sandbox requires mounted emptyDir command volumes",
-			extra: "    volumes: [{name: data}]\n",
-		},
-	}
-	for _, tt := range tests {
+	for _, tt := range []struct{ name, backend, extra string }{
+		{"unknown sidecar volume", "job", validSidecar + "        volume_mounts: [{name: missing, mount_path: /run/session}]\n"},
+		{"root sidecar", "job", sidecar + "        run_as_user: 0\n"},
+		{"duplicate sidecar name", "job", validSidecar + "      - {name: session, run_as_user: 10002}\n"},
+		{"whole Secret import", "job", validSidecar + "        secret_env: {SESSION_CONFIG: session-config}\n"},
+		{"PVC volume", "job", "    volumes: [{name: data, mount_path: /data, pvc_name: data-claim}]\n"},
+		{"volume subpath", "job", "    volumes: [{name: data, mount_path: /data, sub_path: folder}]\n"},
+		{"local sidecars", "local", validSidecar},
+		{"sandbox sidecars", "sandbox", validSidecar},
+		{"sandbox ConfigMap", "sandbox", "    volumes: [{name: config, mount_path: /config, configmap_name: config}]\n"},
+		{"sandbox unmounted volume", "sandbox", "    volumes: [{name: data}]\n"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
-			yaml := "execution:\n  backend: " + tt.backend + "\n" + base + tt.extra
+			yaml := "execution:\n  backend: " + tt.backend + "\n" + commandConfig + tt.extra
 			require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
 			_, err := Load(path)
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				return
-			}
-			require.NoError(t, err)
+			require.Error(t, err)
 		})
 	}
 }

@@ -182,8 +182,7 @@ func (c *Config) Validate() error {
 		}
 	} else if c.Engines.Default == command.Name ||
 		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
-		c.IncidentTriage.Engine == command.Name ||
-		(c.CompetitiveExecution.Enabled && c.CompetitiveExecution.JudgeEngine == command.Name) {
+		c.IncidentTriage.Engine == command.Name {
 		return fmt.Errorf("engines.command is required when the command engine is selected")
 	}
 
@@ -310,6 +309,12 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
+	}
+	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
+		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
+	}
+	if judge := c.CompetitiveExecution.JudgeEngine; judge != "" && len(PromptEngineChain([]string{judge}, c.Engines.enablesPromptEngine)) == 0 {
+		return fmt.Errorf("competitive_execution.judge_engine must name an eligible configured engine")
 	}
 
 	if g := c.Webhook.Generic; g != nil {

@@ -685,15 +685,15 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	if r.ticketing != nil {
 		provider = r.ticketing.Name()
 	}
-	return r.processTicket(ctx, provider, ticket)
+	return r.processTicket(ctx, provider, ticket, false)
 }
 
 // ProcessWebhookTicket feeds a ticket from its authenticated provider into intake.
 func (r *Reconciler) ProcessWebhookTicket(ctx context.Context, provider string, ticket ticketing.Ticket) error {
-	return r.processTicket(ctx, provider, ticket)
+	return r.processTicket(ctx, provider, ticket, true)
 }
 
-func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket ticketing.Ticket) error {
+func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket ticketing.Ticket, webhook bool) error {
 	shadow := r.config.Shadow
 	backend := r.ticketingForPolicy(shadow)
 	// Generate idempotency key.
@@ -707,13 +707,20 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 			return fmt.Errorf("shadow mode requires a persistent task run store with atomic creation")
 		}
 		var err error
-		idempotencyKey, err = shadowRunID(provider, ticket)
+		idempotencyKey, err = r.shadowRunID(ctx, provider, ticket)
 		if err != nil {
 			return err
 		}
 		exists, err := store.Exists(ctx, idempotencyKey)
 		if err != nil || exists {
 			return err
+		}
+		if webhook && provider == "shortcut" {
+			source := r.ticketing.(shortcutShadowSource)
+			ticket, err = source.GetTicket(ctx, ticket.ID)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

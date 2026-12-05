@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +29,7 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 	for _, tc := range []struct {
 		name, extraLog, termination, wantSummary string
 	}{
-		{"structured", `{"type":"result","structured_output":` + structured + "}", `{"success":true,"summary":"wrong termination result"}`, "structured result"},
+		{"structured", `{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":120,"output_tokens":45},"structured_output":` + structured + "}", `{"success":true,"summary":"wrong termination result"}`, "structured result"},
 		{"fallback", `{"type":"result","structured_output":{"summary":"missing success"}}`, fallback, "termination result"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,13 +40,23 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 					return
 				}
 				_, _ = fmt.Fprintln(w, `{"type":"result","is_error":false,"result":"CLI exited cleanly"}`)
+				_, _ = fmt.Fprintln(w, strings.Repeat("x", (1<<20)+1))
+				if tc.name == "fallback" {
+					_, _ = fmt.Fprintln(w, `{"type":"cost","input_tokens":120,"output_tokens":45,"cost_usd":0.05}`)
+				}
 				_, _ = fmt.Fprintln(w, tc.extraLog)
 			}))
 			defer server.Close()
 			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
 			defer func() { require.NoError(t, store.Close()) }()
 			k8s := fake.NewSimpleClientset()
-			logClient := kubernetes.NewForConfigOrDie(&rest.Config{Host: server.URL})
+			var boundedRead atomic.Bool
+			logClient := kubernetes.NewForConfigOrDie(&rest.Config{
+				Host: server.URL,
+				WrapTransport: func(transport http.RoundTripper) http.RoundTripper {
+					return shadowDeadlineTransport{transport, &boundedRead}
+				},
+			})
 			reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s,
 				WithEngine(&mockEngine{name: "claude-code"}), WithK8sClient(shadowLogClient{k8s, logClient}))
 			defer reconciler.stopEarly()
@@ -66,6 +78,10 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 			assert.Equal(t, taskrun.StateFailed, run.State)
 			require.NotNil(t, run.Result)
 			assert.Equal(t, tc.wantSummary, run.Result.Summary)
+			assert.InDelta(t, 0.05, run.Result.CostEstimateUSD, 0.0001)
+			require.NotNil(t, run.Result.TokenUsage)
+			assert.Equal(t, 120, run.Result.TokenUsage.InputTokens)
+			assert.Equal(t, 45, run.Result.TokenUsage.OutputTokens)
 			if tc.name == "structured" {
 				assert.JSONEq(t, structured, string(run.Result.RawStructured))
 				assert.Empty(t, run.Result.RawResult)
@@ -74,6 +90,7 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 				assert.Empty(t, run.Result.RawStructured)
 			}
 			assert.EqualValues(t, 2, resultReads.Load())
+			assert.True(t, boundedRead.Load(), "terminal log request must have a read deadline")
 		})
 	}
 }
@@ -103,4 +120,17 @@ type shadowPodClient struct {
 
 func (c shadowPodClient) GetLogs(name string, opts *v1.PodLogOptions) *rest.Request {
 	return c.logs.GetLogs(name, opts)
+}
+
+type shadowDeadlineTransport struct {
+	http.RoundTripper
+	bounded *atomic.Bool
+}
+
+func (t shadowDeadlineTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Query().Get("follow") != "true" {
+		deadline, ok := request.Context().Deadline()
+		t.bounded.Store(ok && time.Until(deadline) <= shadowLogReadTimeout)
+	}
+	return t.RoundTripper.RoundTrip(request)
 }

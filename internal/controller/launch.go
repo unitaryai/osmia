@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -198,6 +199,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		job.Spec.Template.Spec.AutomountServiceAccountToken = &automount
 		tr.JobName = job.Name
 		tr.EngineChain = spec.EngineChain
+		tr.UpdatedAt = time.Now()
 		if err := r.taskRunStore.Save(ctx, tr); err != nil {
 			r.discardTaskSecret(ctx, tr.ID, secretPlan)
 			return nil, fmt.Errorf("recording shadow job before creation: %w", err)
@@ -209,6 +211,10 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		if err != nil {
 			if tr.Shadow && !apierrors.IsInvalid(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
 				// The API server may have created the Job before the request failed.
+				tr.UpdatedAt = time.Now()
+				cleanupCtx, cancel := detachedCleanupContext(ctx)
+				r.saveTaskRunOrLog(cleanupCtx, tr)
+				cancel()
 				return nil, fmt.Errorf("%w: %w", errShadowJobCreatePending, err)
 			}
 			r.discardTaskSecret(ctx, tr.ID, secretPlan)
@@ -229,6 +235,11 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("transitioning task run: %w", err)
 	}
 	tr.JobName = job.Name
+	if tr.Shadow {
+		if err := r.taskRunStore.Save(ctx, tr); err != nil {
+			return nil, fmt.Errorf("%w: recording dispatched shadow job: %w", errShadowJobCreatePending, err)
+		}
+	}
 
 	r.mu.Lock()
 	r.taskRuns[spec.IdempotencyKey] = tr
@@ -236,7 +247,9 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr.EngineChain = spec.EngineChain
 	r.mu.Unlock()
 
-	r.saveTaskRunOrLog(ctx, tr)
+	if !tr.Shadow {
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()

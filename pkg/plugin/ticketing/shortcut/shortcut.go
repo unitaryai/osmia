@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/httpsafe"
@@ -88,6 +89,8 @@ type WorkflowMapping struct {
 // ShortcutBackend implements ticketing.Backend by talking to the Shortcut
 // REST API.
 type ShortcutBackend struct {
+	workspaceMu         sync.Mutex
+	workspaceID         string
 	token               string
 	baseURL             string
 	httpClient          *http.Client
@@ -546,6 +549,52 @@ func storyTicket(story scStory) ticketing.Ticket {
 		ExternalURL: story.AppURL,
 		RepoURL:     repoURLFromLinks(story.ExternalLinks),
 	}
+}
+
+// WorkspaceID returns the workspace of the authenticated Shortcut token.
+func (b *ShortcutBackend) WorkspaceID(ctx context.Context) (string, error) {
+	b.workspaceMu.Lock()
+	defer b.workspaceMu.Unlock()
+	if b.workspaceID != "" {
+		return b.workspaceID, nil
+	}
+	body, err := b.doGet(ctx, b.baseURL+"/member")
+	if err != nil {
+		return "", fmt.Errorf("reading shortcut workspace: %w", err)
+	}
+	var member struct {
+		Workspace struct {
+			ID string `json:"id"`
+		} `json:"workspace2"`
+	}
+	if err := json.Unmarshal(body, &member); err != nil {
+		return "", fmt.Errorf("decoding shortcut member: %w", err)
+	}
+	if member.Workspace.ID == "" {
+		return "", fmt.Errorf("authenticated shortcut member has no workspace id")
+	}
+	b.workspaceID = member.Workspace.ID
+	return b.workspaceID, nil
+}
+
+// GetTicket loads a Shortcut story from the authenticated workspace.
+func (b *ShortcutBackend) GetTicket(ctx context.Context, id string) (ticketing.Ticket, error) {
+	storyID, err := strconv.Atoi(id)
+	if err != nil || storyID <= 0 {
+		return ticketing.Ticket{}, fmt.Errorf("invalid shortcut story id")
+	}
+	body, err := b.doGet(ctx, b.baseURL+"/stories/"+strconv.Itoa(storyID))
+	if err != nil {
+		return ticketing.Ticket{}, fmt.Errorf("reading shortcut story: %w", err)
+	}
+	var story scStory
+	if err := json.Unmarshal(body, &story); err != nil {
+		return ticketing.Ticket{}, fmt.Errorf("decoding shortcut story: %w", err)
+	}
+	if story.ID != storyID {
+		return ticketing.Ticket{}, fmt.Errorf("shortcut returned a different story id")
+	}
+	return storyTicket(story), nil
 }
 
 // hasExcludedLabel returns true if any of the story's labels appear in the

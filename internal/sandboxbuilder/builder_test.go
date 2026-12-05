@@ -359,3 +359,21 @@ func TestBuild_PodAnnotations(t *testing.T) {
 	assert.Equal(t, "true", ann["karpenter.sh/do-not-disrupt"])
 	assert.Equal(t, "true", ann[annotationSandboxClaim], "the sandbox claim marker must not be switchable by config")
 }
+
+func TestBuildRendersModelSecretKeyReference(t *testing.T) {
+	job, err := New("test-ns", config.SandboxConfig{}).Build("test-run", "codex", &engine.ExecutionSpec{
+		Image: "agent:test", Command: []string{"agent"},
+		SecretKeyRefs: map[string]engine.SecretKeyRef{
+			"OPENAI_API_KEY": {SecretName: "model-credentials", Key: "api-key"},
+		},
+	})
+	require.NoError(t, err)
+	container := job.Spec.Template.Spec.Containers[0]
+	require.Len(t, container.Env, 1)
+	assert.Equal(t, "OPENAI_API_KEY", container.Env[0].Name)
+	require.NotNil(t, container.Env[0].ValueFrom)
+	require.NotNil(t, container.Env[0].ValueFrom.SecretKeyRef)
+	assert.Equal(t, "model-credentials", container.Env[0].ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, "api-key", container.Env[0].ValueFrom.SecretKeyRef.Key)
+	assert.Empty(t, container.EnvFrom)
+}

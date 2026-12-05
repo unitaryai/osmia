@@ -76,8 +76,10 @@ type ResultEvent struct {
 	TestsAdded      int    `json:"tests_added,omitempty"`
 
 	// Claude Code stream-json fields — normalised into Success/Summary by ParseEvent.
-	IsError   bool   `json:"is_error"`
-	RawResult string `json:"result"`
+	IsError      bool       `json:"is_error"`
+	RawResult    string     `json:"result"`
+	TotalCostUSD *float64   `json:"total_cost_usd"`
+	Usage        *CostEvent `json:"usage"`
 
 	// StructuredOutput holds the schema-conforming result when --json-schema
 	// is used. Claude Code puts structured data here instead of in result.

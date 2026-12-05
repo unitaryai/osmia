@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +20,8 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+const shadowJobLookupWindow = time.Minute
 
 var errShadowJobCreatePending = errors.New("shadow job creation needs reconciliation")
 
@@ -74,8 +77,23 @@ type shadowStore interface {
 	Create(context.Context, *taskrun.TaskRun) (bool, error)
 }
 
-func shadowRunID(provider string, ticket ticketing.Ticket) (string, error) {
-	scope, kind, err := shadowTicketScope(provider, ticket)
+type shortcutShadowSource interface {
+	WorkspaceID(context.Context) (string, error)
+	GetTicket(context.Context, string) (ticketing.Ticket, error)
+}
+
+func (r *Reconciler) shadowRunID(ctx context.Context, provider string, ticket ticketing.Ticket) (string, error) {
+	var scope, kind string
+	var err error
+	if provider == "shortcut" {
+		source, ok := r.ticketing.(shortcutShadowSource)
+		if !ok {
+			return "", fmt.Errorf("shortcut shadow intake requires the configured shortcut backend")
+		}
+		scope, err = source.WorkspaceID(ctx)
+	} else {
+		scope, kind, err = shadowTicketScope(provider, ticket)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -105,7 +123,7 @@ func shadowTicketScope(provider string, ticket ticketing.Ticket) (scope, kind st
 		if project != nil && project.Host != "" && strings.Trim(project.Path, "/") != "" {
 			return canonicalProject(project.Host, project.Path), kind, nil
 		}
-	case "shortcut", "linear":
+	case "linear":
 		if link != nil && link.Host != "" {
 			workspace, _, _ := strings.Cut(strings.Trim(link.Path, "/"), "/")
 			if workspace != "" {
@@ -153,6 +171,7 @@ func (r *Reconciler) recordShadowLaunchFailure(ctx context.Context, tr *taskrun.
 	cleanupCtx, cancel := detachedCleanupContext(ctx)
 	defer cancel()
 	if err := r.failShadowLaunch(cleanupCtx, tr, launchErr.Error()); err != nil {
+		r.shadowRecoveryPending.Store(true)
 		r.logger.ErrorContext(ctx, "could not record shadow launch failure", "task_run_id", tr.ID, "error", err)
 	}
 }
@@ -183,6 +202,9 @@ func (r *Reconciler) restoreShadowJob(ctx context.Context, tr *taskrun.TaskRun) 
 	}
 	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		if tr.State == taskrun.StateReserved && time.Since(tr.UpdatedAt) < shadowJobLookupWindow {
+			return false, false, fmt.Errorf("waiting to recover the shadow job")
+		}
 		return false, true, r.failShadowLaunch(ctx, tr, "shadow launch interrupted: job could not be recovered")
 	}
 	if err != nil {

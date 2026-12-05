@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -282,6 +283,9 @@ func TestShadowJobMissingAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.NoError(t, k8s.BatchV1().Jobs("test-ns").Delete(t.Context(), runs[0].JobName, metav1.DeleteOptions{}))
+	runs[0].State = taskrun.StateReserved
+	runs[0].UpdatedAt = time.Now().Add(-time.Hour)
+	require.NoError(t, store.Save(t.Context(), runs[0]))
 
 	restarted := newShadowTestReconciler(backend, store, k8s)
 	require.True(t, restarted.tick(t.Context(), false))
@@ -360,26 +364,39 @@ func TestShadowTicketIdentityMatchesNativeIntakeAndSeparatesProviders(t *testing
 	defer func() { require.NoError(t, store.Close()) }()
 	k8s := fake.NewSimpleClientset()
 	polled := ticketing.Ticket{ID: "42", Title: "Check logs", TicketType: "story", RepoURL: "https://github.com/org/repo", ExternalURL: "https://app.shortcut.com/team/story/42/old-title"}
-	backend := &namedShadowTicketing{mockTicketing: newMockTicketing([]ticketing.Ticket{polled})}
+	backend := &namedShadowTicketing{mockTicketing: newMockTicketing([]ticketing.Ticket{polled}), workspace: "team-id", story: polled}
 	reconciler := newShadowTestReconciler(backend, store, k8s)
 	require.True(t, reconciler.tick(t.Context(), false))
 
-	webhook := polled
-	webhook.ExternalURL = "https://app.shortcut.com/team/story/42/new-title"
-	submit := func(provider string, ticket ticketing.Ticket) error {
-		return reconciler.ProcessWebhookTicket(t.Context(), provider, ticket)
-	}
-	require.NoError(t, submit("shortcut", webhook))
-	webhook.ExternalURL = "https://app.shortcut.com/other-team/story/42/other-workspace"
-	require.NoError(t, submit("shortcut", webhook))
-	require.NoError(t, submit("generic", polled))
+	webhook := ticketing.Ticket{ID: polled.ID}
+	require.NoError(t, reconciler.ProcessWebhookTicket(t.Context(), "shortcut", webhook))
+	require.Zero(t, backend.fetches, "a duplicate webhook does not need to fetch the story")
+	other := &namedShadowTicketing{mockTicketing: newMockTicketing(nil), workspace: "other-team-id", story: polled}
+	otherReconciler := newShadowTestReconciler(other, store, k8s)
+	require.NoError(t, otherReconciler.ProcessWebhookTicket(t.Context(), "shortcut", webhook))
+	require.Equal(t, 1, other.fetches)
+	require.NoError(t, reconciler.ProcessWebhookTicket(t.Context(), "generic", polled))
 
 	runs, err := store.List(t.Context())
 	require.NoError(t, err)
 	assert.Len(t, runs, 3)
 }
 
-type namedShadowTicketing struct{ *mockTicketing }
+type namedShadowTicketing struct {
+	*mockTicketing
+	workspace string
+	story     ticketing.Ticket
+	fetches   int
+}
+
+func (b *namedShadowTicketing) WorkspaceID(context.Context) (string, error) {
+	return b.workspace, nil
+}
+
+func (b *namedShadowTicketing) GetTicket(context.Context, string) (ticketing.Ticket, error) {
+	b.fetches++
+	return b.story, nil
+}
 
 func (*namedShadowTicketing) Name() string { return "shortcut" }
 
@@ -387,16 +404,23 @@ func TestShadowRecoversJobWhenCreateResponseIsLost(t *testing.T) {
 	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
 	defer func() { require.NoError(t, store.Close()) }()
 	k8s := fake.NewSimpleClientset()
+	var delayed ktesting.CreateAction
 	k8s.PrependReactor("create", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
-		job := action.(ktesting.CreateAction).GetObject()
-		require.NoError(t, k8s.Tracker().Create(action.GetResource(), job, action.GetNamespace()))
+		delayed = action.(ktesting.CreateAction)
 		return true, nil, apierrors.NewTimeoutError("response lost", 0)
 	})
 	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
 
 	require.Error(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"}))
+	require.False(t, r.tick(t.Context(), true))
+	pending, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, taskrun.StateReserved, pending[0].State)
+	require.NotNil(t, delayed)
+	require.NoError(t, k8s.Tracker().Create(delayed.GetResource(), delayed.GetObject(), delayed.GetNamespace()))
 	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":true,"summary":"created despite timeout"}`)
-	require.True(t, r.tick(t.Context(), true))
+	require.True(t, r.tick(t.Context(), false))
 	runs, err := store.List(t.Context())
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
@@ -409,6 +433,14 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	const firstStory = "https://app.shortcut.com/team/story/1/first"
 	cursors := make(chan string, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/member":
+			_, _ = fmt.Fprint(w, `{"workspace2":{"id":"team-id"}}`)
+			return
+		case "/api/v3/stories/1":
+			_, _ = fmt.Fprint(w, `{"id":1,"name":"First task","description":"https://github.com/org/repo"}`)
+			return
+		}
 		cursor := r.URL.Query().Get("cursor")
 		cursors <- cursor
 		switch cursor {
@@ -427,9 +459,7 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	k8s := fake.NewSimpleClientset()
 	r := newShadowTestReconciler(backend, store, k8s)
 	r.config.GuardRails.MaxConcurrentJobs = 1
-	require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{
-		ID: "1", Title: "First task", TicketType: "story", ExternalURL: firstStory, RepoURL: "https://github.com/org/repo",
-	}))
+	require.NoError(t, r.ProcessWebhookTicket(t.Context(), "shortcut", ticketing.Ticket{ID: "1"}))
 	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":true,"summary":"done"}`)
 	require.True(t, r.tick(t.Context(), true))
 	require.True(t, r.tick(t.Context(), true))
@@ -444,4 +474,80 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, taskrun.StateRunning, runs[0].State)
+}
+
+type failShadowRunningSave struct {
+	*taskrun.SQLiteStore
+	failed bool
+}
+
+func (s *failShadowRunningSave) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.State == taskrun.StateRunning && !s.failed {
+		s.failed = true
+		return errors.New("temporary task store error")
+	}
+	return s.SQLiteStore.Save(ctx, tr)
+}
+
+func TestShadowRecoversAfterReservationUpdateFails(t *testing.T) {
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	failing := &failShadowRunningSave{SQLiteStore: store}
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithTaskRunStore(failing))
+
+	_ = r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"})
+	require.True(t, failing.failed)
+	require.True(t, r.tick(t.Context(), true))
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, taskrun.StateRunning, runs[0].State)
+}
+
+func TestShadowWaitsForTerminatingPodAndKeepsJobFailure(t *testing.T) {
+	ctx := t.Context()
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+	require.NoError(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"}))
+	jobs := k8s.BatchV1().Jobs("test-ns")
+	list, err := jobs.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	job := &list.Items[0]
+	job.UID = "job-uid"
+	const reason = "job exceeded its active deadline"
+	job.Status.Conditions = []batchv1.JobCondition{{
+		Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+		LastTransitionTime: metav1.Now(), Message: reason,
+	}}
+	job, err = jobs.Update(ctx, job, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	terminating := metav1.Now()
+	_, err = k8s.CoreV1().Pods("test-ns").Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "terminating", DeletionTimestamp: &terminating, Labels: map[string]string{batchv1.JobNameLabel: job.Name},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	require.True(t, r.tick(ctx, true))
+	runs, err := store.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, taskrun.StateRunning, runs[0].State)
+
+	job.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.True(t, r.tick(ctx, true))
+	run, err := store.Get(ctx, runs[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateFailed, run.State)
+	require.NotNil(t, run.Result)
+	assert.Equal(t, reason, run.Result.Summary)
 }

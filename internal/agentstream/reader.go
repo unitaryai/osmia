@@ -24,9 +24,6 @@ type Reader struct {
 // a line over the cap is skipped with a warning.
 const defaultMaxLineBytes = 1 << 20
 
-// maxLoggedLineBytes bounds how much of an unparseable line is logged.
-const maxLoggedLineBytes = 512
-
 // ReaderOption configures optional Reader behaviour.
 type ReaderOption func(*Reader)
 
@@ -59,7 +56,19 @@ func NewReader(logger *slog.Logger, opts ...ReaderOption) *Reader {
 // Malformed lines are logged and skipped. The stream is closed when
 // reading completes or the context is cancelled.
 func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh chan<- *StreamEvent) error {
-	defer stream.Close()
+	return r.VisitStream(ctx, stream, func(event *StreamEvent) error {
+		select {
+		case eventCh <- event:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+}
+
+// VisitStream reads bounded NDJSON events and visits them in stream order.
+func (r *Reader) VisitStream(ctx context.Context, stream io.ReadCloser, visit func(*StreamEvent) error) error {
+	defer func() { _ = stream.Close() }()
 
 	// bufio.Reader lets readLine skip a line over the limit and carry on.
 	br := bufio.NewReader(stream)
@@ -70,7 +79,7 @@ func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh c
 				"limit_bytes", r.maxLineBytes,
 			)
 		}
-		if err := r.handleLine(ctx, line, eventCh); err != nil {
+		if err := r.handleLine(ctx, line, visit); err != nil {
 			return err
 		}
 		if readErr == io.EOF {
@@ -82,8 +91,8 @@ func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh c
 	}
 }
 
-// handleLine translates one line and sends its events.
-func (r *Reader) handleLine(ctx context.Context, line []byte, eventCh chan<- *StreamEvent) error {
+// handleLine translates one line and visits its events.
+func (r *Reader) handleLine(ctx context.Context, line []byte, visit func(*StreamEvent) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -93,23 +102,13 @@ func (r *Reader) handleLine(ctx context.Context, line []byte, eventCh chan<- *St
 
 	events, err := r.translator.Translate(line)
 	if err != nil {
-		logged := line
-		if len(logged) > maxLoggedLineBytes {
-			logged = logged[:maxLoggedLineBytes]
-		}
-		r.logger.Warn("failed to parse agent stream line",
-			"error", err,
-			"line", string(logged),
-			"line_bytes", len(line),
-		)
+		r.logger.Warn("failed to parse agent stream line", "error", err, "line_bytes", len(line))
 		return nil
 	}
 
 	for _, ev := range events {
-		select {
-		case eventCh <- ev:
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := visit(ev); err != nil {
+			return err
 		}
 	}
 	return nil

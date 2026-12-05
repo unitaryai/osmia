@@ -52,9 +52,9 @@ taskrun_store:
 
 Shadow mode reads real tickets through polling and webhooks. The controller records the policy on each new ticket run and logs its attempted ticketing writes as no-ops. Recovered runs keep the policy they started with. Shadow runs skip approval holds, code review, PR/MR monitoring, and competitive execution. Shadow mode and incident triage intake cannot be enabled together.
 
-Shadow agents receive their model credentials. The controller withholds its SCM and Slack credentials and refuses dispatch if the engine requests credentials outside those allowed for the model. Shadow agents need access to the repository independently of the controller's SCM credentials.
+The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Shadow agents need repository access independent of the controller’s SCM credentials.
 
-The controller reserves each provider-scoped ticket in the SQLite TaskRun store before dispatching a Job. Native Shortcut events and search results need the story link to identify the workspace. Keep the database on a persistent volume. A restart adopts a surviving Job or records an interrupted launch if the Job is gone. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
+The controller reserves each provider-scoped ticket in the SQLite TaskRun store before dispatching a Job. Shortcut polling and native webhooks use the configured token’s workspace to identify stories. A native webhook can supply just the story ID. Keep the database on a persistent volume. A restart adopts a surviving Job or records an interrupted launch if the Job is gone. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
 
 The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Other engines report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run. Configured notifications identify shadow runs.
 

@@ -6,9 +6,10 @@ import (
 	"strings"
 
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
-func (r *Reconciler) restrictShadowCredentials(task engine.Task, spec *engine.ExecutionSpec) error {
+func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName string, spec *engine.ExecutionSpec) error {
 	if repo, err := url.Parse(task.RepoURL); err != nil || repo.User != nil {
 		return fmt.Errorf("shadow mode requires a repository URL without embedded credentials")
 	}
@@ -43,8 +44,15 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, spec *engine.Ex
 			return fmt.Errorf("engine requires SCM or Slack configuration, which is unavailable in shadow mode")
 		}
 	}
+	var commandRefs map[string]engine.SecretKeyRef
+	if cfg := r.config.Engines.Command; engineName == command.Name && cfg != nil && len(cfg.ShadowCommand) != 0 {
+		commandRefs = cfg.SecretKeyRefs
+	}
 	for name, ref := range spec.SecretKeyRefs {
-		if _, blocked := controllerSecrets[ref.SecretName]; blocked || !shadowModelCredential(name) {
+		configuredRef, configured := commandRefs[name]
+		isOperatorRef := configured && configuredRef == ref
+		_, blocked := controllerSecrets[ref.SecretName]
+		if blocked || (!shadowModelCredential(name) && !isOperatorRef) {
 			return fmt.Errorf("engine requests a credential outside the model credentials allowed in shadow mode")
 		}
 	}

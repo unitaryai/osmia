@@ -182,7 +182,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	}
 
 	if tr.Shadow {
-		if err := r.restrictShadowCredentials(spec.Task, execSpec); err != nil {
+		if err := r.restrictShadowCredentials(spec.Task, spec.EngineName, execSpec); err != nil {
 			return nil, err
 		}
 	}

@@ -21,8 +21,10 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/review"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
@@ -355,6 +357,69 @@ func TestShadowDispatchWithholdsControllerCredentials(t *testing.T) {
 				require.ErrorContains(t, err, "shadow mode")
 				assert.Empty(t, jobs.Items)
 			}
+		})
+	}
+}
+
+func TestShadowDispatchUsesOnlyPermittedCommandSecretRefs(t *testing.T) {
+	const envName = "REPO_CREDENTIAL"
+	for _, tt := range []struct {
+		name, engineName, secretName, configuredKey string
+		wantJob                                     bool
+	}{
+		{name: "matching operator ref", engineName: command.Name, secretName: "tool-auth", configuredKey: "token", wantJob: true},
+		{name: "ticketing secret", engineName: command.Name, secretName: "ticketing-auth", configuredKey: "token"},
+		{name: "non-command ref", engineName: "codex", secretName: "tool-auth", configuredKey: "token"},
+		{name: "different key", engineName: command.Name, secretName: "tool-auth", configuredKey: "other-key"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+			defer func() { require.NoError(t, store.Close()) }()
+			k8s := fake.NewSimpleClientset()
+			ref := engine.SecretKeyRef{SecretName: tt.secretName, Key: "token"}
+			cfg := command.Config{
+				Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
+				SecretKeyRefs: map[string]engine.SecretKeyRef{envName: {SecretName: tt.secretName, Key: tt.configuredKey}},
+			}
+			var eng engine.ExecutionEngine
+			if tt.engineName == command.Name {
+				engineCfg := cfg
+				engineCfg.SecretKeyRefs = map[string]engine.SecretKeyRef{envName: ref}
+				eng = command.New(engineCfg)
+			} else {
+				eng = &shadowCredentialEngine{mockEngine: mockEngine{name: tt.engineName}, requiredSecret: tt.secretName}
+			}
+			r := newShadowTestReconciler(newMockTicketing(nil), store, k8s,
+				WithEngine(eng), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")))
+			defer r.stopEarly()
+			r.config.Engines.Default = tt.engineName
+			r.config.Engines.Command = &cfg
+			r.config.Ticketing.Config = map[string]any{"token_secret": "ticketing-auth"}
+
+			err := r.ProcessTicket(ctx, ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://gitlab.com/team/repo"})
+			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			require.NoError(t, listErr)
+			if !tt.wantJob {
+				require.ErrorContains(t, err, "outside the model credentials allowed in shadow mode")
+				require.Empty(t, jobs.Items)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, jobs.Items, 1)
+			agent := jobs.Items[0].Spec.Template.Spec.Containers[0]
+			require.Empty(t, agent.EnvFrom)
+			for _, env := range agent.Env {
+				if env.Name == envName {
+					require.NotNil(t, env.ValueFrom)
+					require.NotNil(t, env.ValueFrom.SecretKeyRef)
+					assert.Equal(t, ref.SecretName, env.ValueFrom.SecretKeyRef.Name)
+					assert.Equal(t, ref.Key, env.ValueFrom.SecretKeyRef.Key)
+					return
+				}
+			}
+			t.Fatal("job is missing the configured secret key reference")
 		})
 	}
 }

@@ -60,6 +60,8 @@ The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's 
 
 To opt the command engine into shadow mode, set `engines.command.shadow_command` to the argument list for a command that performs no external writes. The controller requires this list for shadow command jobs, sets `OSMIA_SHADOW=true`, and reads the final NDJSON result from the Job's logs. Live jobs use `command` and leave `OSMIA_SHADOW` unset.
 
+In shadow mode, the command engine receives the operator's configured `secret_key_refs`. These references must point to read-only credentials in a Secret the controller does not use.
+
 ### GitHub Issues
 
 ```yaml

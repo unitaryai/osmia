@@ -5,7 +5,7 @@
 
 ## Overview
 
-Execution engines wrap tools such as Claude Code, OpenAI Codex or an installation-configured command. They produce engine-agnostic `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs. Because the spec is separate from the Job, you can test engines without a cluster, run several tools from one controller, and add non-Kubernetes runtimes later.
+Execution engines wrap tools such as Claude Code, OpenAI Codex or an installation-configured command. They produce `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs.
 
 ## Interface summary
 
@@ -914,7 +914,7 @@ Cline does not support a hooks system. Guard rails are appended directly to the 
 
 ### Command
 
-The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. The engine is available for tasks. Review follow-ups and tournament judging require a prompt-driven engine.
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Review follow-ups and tournament judging require a prompt-driven engine.
 
 The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. Use stdout for diagnostics too, so the tool writes them in order. Print the result line, then exit without writing anything else to stdout or stderr. Kubernetes combines both streams in the pod logs Osmia reads. A line after the result makes the run fail without an automatic relaunch. [Kubernetes logging](https://kubernetes.io/docs/concepts/cluster-administration/logging/).
 

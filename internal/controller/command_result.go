@@ -67,8 +67,12 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 		r.failJob(ctx, tr, "command did not emit a valid final result", false)
 		return
 	}
+	if !outcome.result.Success {
+		r.handleJobFailed(ctx, tr, reportedFailureReason(outcome.result))
+		return
+	}
 	if condition.Type == batchv1.JobFailed {
-		r.failJob(ctx, tr, jobFailureReason, !outcome.result.Success)
+		r.failJob(ctx, tr, jobFailureReason, false)
 		return
 	}
 	r.handleJobComplete(ctx, tr)

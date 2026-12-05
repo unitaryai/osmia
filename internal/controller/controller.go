@@ -3710,10 +3710,12 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	cfg := r.config.CompetitiveExecution
 	candidateCount := cfg.DefaultCandidates
 	judges := []string{cfg.JudgeEngine}
+	judgeAvailable := r.hasEngine
 	if cfg.JudgeEngine == "" {
 		judges = slices.Sorted(maps.Keys(r.engines))
+		judgeAvailable = r.engineEmitsStream
 	}
-	judgeChain := config.PromptEngineChain(judges, r.hasEngine)
+	judgeChain := config.PromptEngineChain(judges, judgeAvailable)
 	if len(judgeChain) == 0 {
 		return fmt.Errorf("no eligible judge engine for tournament")
 	}
@@ -4175,6 +4177,29 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 // records the winner with the coordinator, and completes the ticket using
 // the winning candidate's result.
 func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRun, tournamentID string) {
+	t := r.tournamentCoordinator.GetTournament(tournamentID)
+	if t == nil {
+		r.failJob(ctx, tr, "tournament not found when processing judge result", false)
+		return
+	}
+	if tr.Result == nil || !tr.Result.Success {
+		r.failJob(ctx, tr, "judge did not return a successful result", false)
+		return
+	}
+
+	// The result summary may contain prose around the JSON object.
+	summaryJSON := tr.Result.Summary
+	if start, end := strings.Index(summaryJSON, "{"), strings.LastIndex(summaryJSON, "}"); start >= 0 && end > start {
+		summaryJSON = summaryJSON[start : end+1]
+	}
+	candidates := t.CompletedResults()
+	var decision tournament.JudgeDecision
+	if err := json.Unmarshal([]byte(summaryJSON), &decision); err != nil || decision.WinnerIndex == nil ||
+		*decision.WinnerIndex < 0 || *decision.WinnerIndex >= len(candidates) {
+		r.failJob(ctx, tr, "judge did not return a valid winner index", false)
+		return
+	}
+
 	r.mu.Lock()
 	if err := tr.Transition(taskrun.StateSucceeded); err != nil {
 		r.mu.Unlock()
@@ -4196,56 +4221,7 @@ func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRu
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
 
-	t := r.tournamentCoordinator.GetTournament(tournamentID)
-	if t == nil {
-		r.logger.ErrorContext(ctx, "tournament not found when processing judge result",
-			"tournament_id", tournamentID,
-			"task_run_id", tr.ID,
-		)
-		return
-	}
-
-	// Parse the JudgeDecision from the result summary. The judge may embed
-	// prose around the JSON block, so we extract the first {...} substring.
-	summaryJSON := ""
-	if tr.Result != nil {
-		summaryJSON = tr.Result.Summary
-	}
-	if start := strings.Index(summaryJSON, "{"); start >= 0 {
-		if end := strings.LastIndex(summaryJSON, "}"); end > start {
-			summaryJSON = summaryJSON[start : end+1]
-		}
-	}
-
-	var decision tournament.JudgeDecision
-	if err := json.Unmarshal([]byte(summaryJSON), &decision); err != nil {
-		r.logger.WarnContext(ctx, "failed to parse judge decision, defaulting to candidate 0",
-			"tournament_id", tournamentID,
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		decision.WinnerIndex = 0
-	}
-
-	candidates := t.CompletedResults()
-	if len(candidates) == 0 {
-		r.logger.ErrorContext(ctx, "no candidates available for winner selection",
-			"tournament_id", tournamentID,
-		)
-		_ = r.tournamentCoordinator.CancelTournament(ctx, tournamentID)
-		return
-	}
-
-	if decision.WinnerIndex < 0 || decision.WinnerIndex >= len(candidates) {
-		r.logger.WarnContext(ctx, "judge winner index out of range, defaulting to 0",
-			"tournament_id", tournamentID,
-			"winner_index", decision.WinnerIndex,
-			"candidates", len(candidates),
-		)
-		decision.WinnerIndex = 0
-	}
-
-	winnerResult := candidates[decision.WinnerIndex]
+	winnerResult := candidates[*decision.WinnerIndex]
 	if err := r.tournamentCoordinator.SelectWinner(ctx, tournamentID, winnerResult.TaskRunID); err != nil {
 		r.logger.ErrorContext(ctx, "failed to record tournament winner",
 			"tournament_id", tournamentID,

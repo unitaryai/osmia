@@ -2504,11 +2504,7 @@ func (r *Reconciler) streamFormatFor(engineName string) (*adapters.Format, bool)
 		}
 		return nil, false
 	}
-	emitter, ok := eng.(engine.StreamEmitter)
-	if !ok {
-		return nil, false
-	}
-	return adapters.For(emitter.StreamFormat())
+	return adapters.ForEngine(eng)
 }
 
 // engineEmitsStream reports whether Osmia can read the engine’s logs as events.

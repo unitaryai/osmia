@@ -9,7 +9,13 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/aider"
+	"github.com/unitaryai/osmia/pkg/engine/claudecode"
+	"github.com/unitaryai/osmia/pkg/engine/cline"
+	"github.com/unitaryai/osmia/pkg/engine/codex"
 	"github.com/unitaryai/osmia/pkg/engine/command"
+	"github.com/unitaryai/osmia/pkg/engine/opencode"
 )
 
 // Config is the top-level configuration for the Osmia controller,
@@ -337,20 +343,23 @@ func PromptEngineChain(names []string, available func(string) bool) []string {
 }
 
 func (e EnginesConfig) enablesPromptEngine(name string) bool {
-	switch name {
-	case claudeCodeEngine:
-		return true
-	case "aider":
-		return e.Aider != nil
-	case "cline":
-		return e.Cline != nil
-	case "codex":
-		return e.Codex != nil
-	case "opencode":
-		return e.OpenCode != nil
-	default:
-		return false
+	return e.configuredPromptEngine(name) != nil
+}
+
+func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {
+	switch {
+	case name == claudeCodeEngine:
+		return claudecode.New()
+	case name == "aider" && e.Aider != nil:
+		return aider.New()
+	case name == "cline" && e.Cline != nil:
+		return cline.New()
+	case name == "codex" && e.Codex != nil:
+		return codex.New()
+	case name == "opencode" && e.OpenCode != nil:
+		return opencode.New()
 	}
+	return nil
 }
 
 // ImageFor returns the configured container image for the named engine, or an

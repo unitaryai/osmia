@@ -45,6 +45,10 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return true
 	}
 
+	// Webhooks can dispatch concurrently with startup recovery.
+	r.shadowDispatchMu.Lock()
+	defer r.shadowDispatchMu.Unlock()
+
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
 		r.logger.WarnContext(ctx, "could not read task runs to restore running jobs; will try again",
@@ -77,6 +81,21 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 				"tournament_id", tr.TournamentID,
 			)
 			counts.tournament++
+			continue
+		}
+
+		if tr.Shadow {
+			restored, gone, err := r.restoreShadowJob(ctx, tr)
+			switch {
+			case err != nil:
+				r.logger.WarnContext(ctx, "could not recover shadow job; will try again",
+					"task_run_id", tr.ID, "error", err)
+				counts.failed++
+			case gone:
+				counts.jobGone++
+			case restored:
+				counts.restored++
+			}
 			continue
 		}
 
@@ -134,8 +153,9 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	}
 
-	if _, cached := r.ticketCache[tr.TicketID]; !cached {
-		r.ticketCache[tr.TicketID] = ticketing.Ticket{
+	cacheKey := ticketCacheKey(tr)
+	if _, cached := r.ticketCache[cacheKey]; !cached {
+		r.ticketCache[cacheKey] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
@@ -162,7 +182,8 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 
 	out := make([]*taskrun.TaskRun, 0, len(latest))
 	for _, tr := range latest {
-		if tr.State == taskrun.StateRunning && tr.JobName != "" {
+		if (tr.State == taskrun.StateRunning && (tr.JobName != "" || tr.Shadow)) ||
+			(tr.Shadow && tr.State == taskrun.StateReserved) {
 			out = append(out, tr)
 		}
 	}

@@ -411,127 +411,141 @@ func (b *ShortcutBackend) resolveMemberID(ctx context.Context) error {
 // searchResponse is the wrapper returned by the Shortcut search API.
 type searchResponse struct {
 	Data []scStory `json:"data"`
+	Next string    `json:"next"`
 }
 
-// pollQuery executes a single Shortcut search query and returns the raw stories
-// from the response. It is a helper used by PollReadyTickets.
-func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]scStory, error) {
-	query := fmt.Sprintf(`state:"%s"`, stateName)
-	if b.ownerMentionName != "" {
-		query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
-	}
-
-	body, err := b.doGet(ctx, b.baseURL+"/search/stories?query="+url.QueryEscape(query))
-	if err != nil {
-		return nil, err
-	}
-
-	var result searchResponse
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("decoding stories response: %w", err)
-	}
-	return result.Data, nil
-}
-
-// PollReadyTickets searches for stories matching every configured workflow
-// mapping's trigger state, merges the results, deduplicates by story ID, and
-// applies exclusion label filtering. If some—but not all—queries fail, the
-// failures are logged as warnings and the partial results are returned. An
-// error is returned only when every query fails.
+// PollReadyTickets returns the first page of each configured trigger state.
 func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
-	if len(b.workflowMappings) == 0 && b.workflowStateName == "" && b.workflowStateID == 0 {
-		return nil, fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
+	var tickets []ticketing.Ticket
+	err := b.pollTickets(ctx, false, func(ticket ticketing.Ticket) bool {
+		tickets = append(tickets, ticket)
+		return true
+	})
+	return tickets, err
+}
+
+// VisitReadyTickets walks pages until the visitor returns false or results run out.
+func (b *ShortcutBackend) VisitReadyTickets(ctx context.Context, visit func(ticketing.Ticket) bool) error {
+	return b.pollTickets(ctx, true, visit)
+}
+
+func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visit func(ticketing.Ticket) bool) error {
+	states := b.triggerStates()
+	if len(states) == 0 {
+		return fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
 	}
 
-	// Build exclusion set for client-side filtering.
 	excludeSet := make(map[string]struct{}, len(b.excludeLabels))
-	for _, l := range b.excludeLabels {
-		excludeSet[l] = struct{}{}
+	for _, label := range b.excludeLabels {
+		excludeSet[label] = struct{}{}
 	}
-
-	// Collect the state names to query. workflowMappings is always populated
-	// after Init (either directly or synthesised from the legacy fields), but we
-	// also handle the case where Init has not been called and a numeric ID was
-	// provided directly via the constructor.
-	type querySpec struct {
-		stateName string
-	}
-	var queries []querySpec
-	if len(b.workflowMappings) > 0 {
-		for _, m := range b.workflowMappings {
-			// Prefer the human-readable name; fall back to the numeric ID.
-			name := m.TriggerState
-			if name == "" {
-				name = strconv.FormatInt(m.triggerStateID, 10)
-			}
-			queries = append(queries, querySpec{stateName: name})
-		}
-	} else {
-		// Pre-Init fallback: use the raw legacy fields.
-		name := b.workflowStateName
-		if name == "" {
-			name = strconv.FormatInt(b.workflowStateID, 10)
-		}
-		queries = append(queries, querySpec{stateName: name})
-	}
-
-	// Execute one query per trigger state. Tolerate individual failures but
-	// return an error if every query fails.
 	seen := make(map[int]struct{})
-	var allStories []scStory
 	var lastErr error
-	failCount := 0
-
-	for _, q := range queries {
-		stories, err := b.pollQuery(ctx, q.stateName)
-		if err != nil {
-			b.logger.Warn("failed to poll trigger state",
-				slog.String("state", q.stateName),
-				slog.String("error", err.Error()),
-			)
-			lastErr = err
-			failCount++
-			continue
+	readPage := false
+	for _, state := range states {
+		query := fmt.Sprintf(`state:"%s"`, state)
+		if b.ownerMentionName != "" {
+			query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
 		}
-		for _, story := range stories {
-			if _, dup := seen[story.ID]; dup {
-				continue
+		start := b.baseURL + "/search/stories?query=" + url.QueryEscape(query)
+		stop, gotPage, err := b.visitStoryPages(ctx, start, followNext, func(story scStory) bool {
+			if _, duplicate := seen[story.ID]; duplicate {
+				return true
 			}
 			seen[story.ID] = struct{}{}
-			allStories = append(allStories, story)
-		}
-	}
-
-	if failCount == len(queries) {
-		return nil, fmt.Errorf("polling ready tickets: %w", lastErr)
-	}
-
-	var tickets []ticketing.Ticket
-	for _, story := range allStories {
-		if hasExcludedLabel(story.Labels, excludeSet) {
-			continue
-		}
-
-		labels := make([]string, 0, len(story.Labels))
-		for _, l := range story.Labels {
-			labels = append(labels, l.Name)
-		}
-
-		repoURL := repoURLFromLinks(story.ExternalLinks)
-
-		tickets = append(tickets, ticketing.Ticket{
-			ID:          strconv.Itoa(story.ID),
-			Title:       story.Name,
-			Description: story.Description,
-			TicketType:  "story",
-			Labels:      labels,
-			ExternalURL: story.AppURL,
-			RepoURL:     repoURL,
+			if hasExcludedLabel(story.Labels, excludeSet) {
+				return true
+			}
+			return visit(storyTicket(story))
 		})
+		if stop {
+			return nil
+		}
+		readPage = readPage || gotPage
+		if err != nil {
+			b.logger.WarnContext(ctx, "failed to poll trigger state", "state", state, "error", err)
+			lastErr = err
+		}
 	}
+	if !readPage {
+		return fmt.Errorf("polling ready tickets: %w", lastErr)
+	}
+	return nil
+}
 
-	b.logger.Info("polled ready tickets", "count", len(tickets))
-	return tickets, nil
+func (b *ShortcutBackend) triggerStates() []string {
+	if len(b.workflowMappings) == 0 {
+		switch {
+		case b.workflowStateName != "":
+			return []string{b.workflowStateName}
+		case b.workflowStateID != 0:
+			return []string{strconv.FormatInt(b.workflowStateID, 10)}
+		default:
+			return nil
+		}
+	}
+	states := make([]string, 0, len(b.workflowMappings))
+	for _, mapping := range b.workflowMappings {
+		name := mapping.TriggerState
+		if name == "" {
+			name = strconv.FormatInt(mapping.triggerStateID, 10)
+		}
+		states = append(states, name)
+	}
+	return states
+}
+
+func (b *ShortcutBackend) visitStoryPages(ctx context.Context, start string, followNext bool, visit func(scStory) bool) (stop, gotPage bool, err error) {
+	current, err := url.Parse(start)
+	if err != nil {
+		return false, false, err
+	}
+	seen := make(map[string]struct{})
+	for {
+		pageURL := current.String()
+		if _, repeated := seen[pageURL]; repeated {
+			return false, gotPage, fmt.Errorf("shortcut search repeated a page")
+		}
+		seen[pageURL] = struct{}{}
+		body, err := b.doGet(ctx, pageURL)
+		if err != nil {
+			return false, gotPage, err
+		}
+		var page searchResponse
+		if err := json.Unmarshal(body, &page); err != nil {
+			return false, gotPage, fmt.Errorf("decoding stories response: %w", err)
+		}
+		gotPage = true
+		for _, story := range page.Data {
+			if !visit(story) {
+				return true, true, nil
+			}
+		}
+		if !followNext || page.Next == "" {
+			return false, true, nil
+		}
+		next, err := current.Parse(page.Next)
+		if err != nil || next.Scheme != current.Scheme || next.Host != current.Host || next.EscapedPath() != current.EscapedPath() || next.User != nil || next.Fragment != "" {
+			return false, true, fmt.Errorf("invalid shortcut search pagination link")
+		}
+		current = next
+	}
+}
+
+func storyTicket(story scStory) ticketing.Ticket {
+	labels := make([]string, 0, len(story.Labels))
+	for _, label := range story.Labels {
+		labels = append(labels, label.Name)
+	}
+	return ticketing.Ticket{
+		ID:          strconv.Itoa(story.ID),
+		Title:       story.Name,
+		Description: story.Description,
+		TicketType:  "story",
+		Labels:      labels,
+		ExternalURL: story.AppURL,
+		RepoURL:     repoURLFromLinks(story.ExternalLinks),
+	}
 }
 
 // hasExcludedLabel returns true if any of the story's labels appear in the

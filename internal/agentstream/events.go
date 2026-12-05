@@ -5,7 +5,6 @@
 package agentstream
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -95,9 +94,6 @@ type ResultEvent struct {
 	// line the agent emitted, and re-emitting the payload twice would double
 	// the size of every result event for consumers that do not want it.
 	RawStructured json.RawMessage `json:"-"`
-
-	// RawJSON carries the original result when there is no structured output envelope.
-	RawJSON json.RawMessage `json:"-"`
 }
 
 // SystemEvent carries system-level metadata emitted at session initialisation.
@@ -211,8 +207,6 @@ func ParseEvent(line []byte) (*StreamEvent, error) {
 				re.TestsAdded = so.TestsAdded
 			}
 			re.StructuredOutput = nil // avoid circular reference
-		} else {
-			re.RawJSON = bytes.Clone(line)
 		}
 		ev.Parsed = &re
 

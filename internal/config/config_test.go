@@ -1314,3 +1314,13 @@ func TestEnginesConfig_AuthFor(t *testing.T) {
 		})
 	}
 }
+
+func TestShadowRejectsIncidentIntake(t *testing.T) {
+	cfg := &Config{
+		Shadow:       true,
+		TaskRunStore: TaskRunStoreConfig{Backend: "sqlite"},
+		Engines:      EnginesConfig{Default: "claude-code"},
+		Webhook:      WebhookConfig{Enabled: true, IncidentIO: &IncidentIOWebhookConfig{AuthMode: "svix", Secret: "test"}},
+	}
+	require.ErrorContains(t, cfg.Validate(), "shadow mode cannot be used with incident triage intake")
+}

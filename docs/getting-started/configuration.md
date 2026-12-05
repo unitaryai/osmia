@@ -50,11 +50,13 @@ taskrun_store:
     path: /data/taskruns.db
 ```
 
-Shadow mode reads real tickets through polling and webhooks. The controller logs attempted ticketing writes and leaves the tickets untouched. Agents are instructed to keep their changes in the workspace. Shadow runs skip approval holds, code review, PR/MR monitoring, and competitive execution.
+Shadow mode reads real tickets through polling and webhooks. The controller records the policy on each new ticket run and logs its attempted ticketing writes as no-ops. Recovered runs keep the policy they started with. Shadow runs skip approval holds, code review, PR/MR monitoring, and competitive execution. Shadow mode and incident triage intake cannot be enabled together.
 
-The controller reserves each ticket in the SQLite TaskRun store before dispatching a Job. Each ticket gets at most one attempt, including across restarts and interrupted launches. Keep the database on a persistent volume. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
+Shadow agents receive their model credentials. The controller withholds its SCM and Slack credentials and refuses dispatch if the engine requests credentials outside those allowed for the model. Shadow agents need access to the repository independently of the controller's SCM credentials.
 
-The TaskRun records the outcome and any JSON result the agent provides. A result can succeed without a branch or PR/MR URL. Configured notifications identify shadow runs.
+The controller reserves each provider-scoped ticket in the SQLite TaskRun store before dispatching a Job. Native Shortcut events and search results need the story link to identify the workspace. Keep the database on a persistent volume. A restart adopts a surviving Job or records an interrupted launch if the Job is gone. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store`, and enable `persistence.enabled`.
+
+The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Other engines report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run. Configured notifications identify shadow runs.
 
 ### GitHub Issues
 

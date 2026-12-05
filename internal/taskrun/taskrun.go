@@ -15,6 +15,8 @@ type State string
 const (
 	// StateQueued indicates the task is waiting to be executed.
 	StateQueued State = "Queued"
+	// StateReserved indicates that shadow intake has reserved the task before launch.
+	StateReserved State = "Reserved"
 	// StateRunning indicates the task is actively being executed.
 	StateRunning State = "Running"
 	// StateNeedsHuman indicates the task requires human intervention.
@@ -31,7 +33,8 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman},
+	StateQueued:     {StateRunning, StateNeedsHuman, StateReserved},
+	StateReserved:   {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
 	StateNeedsHuman: {StateRunning, StateFailed},
 	StateFailed:     {StateRetrying},

@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -10,14 +13,18 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/review"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
 
 func TestShadowTicketOutcome(t *testing.T) {
@@ -43,23 +50,8 @@ func TestShadowTicketOutcome(t *testing.T) {
 			r := newShadowTestReconciler(backend, store, k8s, WithNotifier(notifier), WithReviewBackend(reviewer))
 
 			require.NoError(t, r.reconcileOnce(ctx))
-			jobs := k8s.BatchV1().Jobs("test-ns")
-			created, err := jobs.List(ctx, metav1.ListOptions{})
-			require.NoError(t, err)
-			require.Len(t, created.Items, 1)
-			job := &created.Items[0]
 			raw := fmt.Sprintf(`{"success":%t,"summary":"checked logging","tests_passed":4,"answer":{"files":2}}`, tt.success)
-			_, err = k8s.CoreV1().Pods("test-ns").Create(ctx, &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "shadow-pod", Labels: map[string]string{batchv1.JobNameLabel: job.Name}},
-				Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
-					Name:  "agent",
-					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: raw}},
-				}}},
-			}, metav1.CreateOptions{})
-			require.NoError(t, err)
-			job.Status.Conditions = []batchv1.JobCondition{{Type: tt.condition, Status: corev1.ConditionTrue}}
-			_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
-			require.NoError(t, err)
+			setShadowJobOutcome(t, k8s, tt.condition, raw)
 
 			require.NoError(t, r.reconcileOnce(ctx))
 			require.NoError(t, r.reconcileOnce(ctx))
@@ -81,7 +73,7 @@ func TestShadowTicketOutcome(t *testing.T) {
 			assert.Empty(t, backend.markedFailed)
 			assert.Empty(t, backend.comments)
 			assert.Equal(t, []string{"[Shadow run] Review logging", "[Shadow run] Review logging"}, notifier.titles)
-			created, err = jobs.List(ctx, metav1.ListOptions{})
+			created, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
 			assert.Len(t, created.Items, 1)
 		})
@@ -97,16 +89,38 @@ func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
 	k8s := fake.NewSimpleClientset()
 	r := newShadowTestReconciler(backend, store, k8s)
 
+	var reservationAtCreate *taskrun.TaskRun
+	k8s.PrependReactor("create", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
+		job := action.(ktesting.CreateAction).GetObject().(*batchv1.Job)
+		runs, err := store.ListByTicketID(ctx, ticket.ID)
+		require.NoError(t, err)
+		require.Len(t, runs, 1)
+		reservationAtCreate = runs[0]
+		assert.Equal(t, taskrun.StateReserved, reservationAtCreate.State)
+		assert.Equal(t, job.Name, reservationAtCreate.JobName)
+		return false, nil, nil
+	})
 	require.NoError(t, r.reconcileOnce(ctx))
 	require.NoError(t, r.reconcileOnce(ctx))
 	require.NoError(t, r.ProcessTicket(ctx, ticket))
+	require.NotNil(t, reservationAtCreate)
+	// Restore the state that would survive a crash immediately after Job creation.
+	require.NoError(t, store.Save(ctx, reservationAtCreate))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":true,"summary":"recovered result"}`)
 	require.NoError(t, store.Close())
 
 	// The Job and SQLite file outlive the reconciler and its in-memory maps.
 	reopened := openShadowTestStore(t, path)
 	defer func() { require.NoError(t, reopened.Close()) }()
 	restarted := newShadowTestReconciler(backend, reopened, k8s)
-	require.NoError(t, restarted.reconcileOnce(ctx))
+	require.True(t, restarted.tick(ctx, false))
+	runs, err := reopened.ListByTicketID(ctx, ticket.ID)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, taskrun.StateSucceeded, runs[0].State)
+	require.NotNil(t, runs[0].Result)
+	assert.Equal(t, "recovered result", runs[0].Result.Summary)
+	assert.Empty(t, backend.markedComplete)
 	require.NoError(t, restarted.ProcessTicket(ctx, ticket))
 
 	var creates int
@@ -161,4 +175,273 @@ func (n *shadowTestNotifier) NotifyStart(_ context.Context, ticket ticketing.Tic
 func (n *shadowTestNotifier) NotifyComplete(_ context.Context, ticket ticketing.Ticket, _ engine.TaskResult, _ string) error {
 	n.titles = append(n.titles, ticket.Title)
 	return nil
+}
+
+func setShadowJobOutcome(t *testing.T, k8s *fake.Clientset, condition batchv1.JobConditionType, result string) {
+	t.Helper()
+	ctx := t.Context()
+	jobs := k8s.BatchV1().Jobs("test-ns")
+	list, err := jobs.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	job := &list.Items[0]
+	job.UID = "agent-job"
+	job, err = jobs.Update(ctx, job, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	addShadowPod(t, k8s, job, "real-agent", true, result, condition)
+	job.Status.Conditions = []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue}}
+	_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+func addShadowPod(t *testing.T, k8s *fake.Clientset, job *batchv1.Job, name string, owned bool, result string, condition batchv1.JobConditionType) {
+	t.Helper()
+	ref := metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))
+	if !owned {
+		ref.UID = "different-job"
+	}
+	phase, exit := corev1.PodSucceeded, int32(0)
+	if condition == batchv1.JobFailed {
+		phase, exit = corev1.PodFailed, 1
+	}
+	_, err := k8s.CoreV1().Pods("test-ns").Create(t.Context(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{batchv1.JobNameLabel: job.Name}, OwnerReferences: []metav1.OwnerReference{*ref}},
+		Status: corev1.PodStatus{Phase: phase, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: result, ExitCode: exit}},
+		}}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
+func TestShadowResultRetriesAndSelectsOwnedTerminalPod(t *testing.T) {
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+	ticket := ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"}
+	require.NoError(t, reconciler.ProcessTicket(t.Context(), ticket))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":false,"summary":"agent failed"}`)
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	addShadowPod(t, k8s, &jobs.Items[0], "aaa-unowned", false, `{"success":true,"summary":"wrong owner"}`, batchv1.JobComplete)
+	addShadowPod(t, k8s, &jobs.Items[0], "aab-failed", true, `{"success":false,"summary":"wrong attempt"}`, batchv1.JobFailed)
+
+	calls := 0
+	k8s.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls == 1 {
+			return true, nil, errors.New("temporary pod API failure")
+		}
+		return false, nil, nil
+	})
+	require.True(t, reconciler.tick(t.Context(), true))
+	runs, err := store.ListByTicketID(t.Context(), ticket.ID)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, taskrun.StateRunning, runs[0].State)
+	require.True(t, reconciler.tick(t.Context(), true))
+	run, err := store.Get(t.Context(), runs[0].ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateFailed, run.State)
+	require.NotNil(t, run.Result)
+	assert.Equal(t, "agent failed", run.Result.Summary)
+}
+
+func TestShadowRejectsInvalidResults(t *testing.T) {
+	for _, payload := range []string{"", `{"summary":"missing success"}`, "{"} {
+		t.Run(fmt.Sprintf("payload length %d", len(payload)), func(t *testing.T) {
+			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+			defer func() { require.NoError(t, store.Close()) }()
+			k8s := fake.NewSimpleClientset()
+			reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+			require.NoError(t, reconciler.ProcessTicket(t.Context(), ticketing.Ticket{
+				ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+			}))
+			setShadowJobOutcome(t, k8s, batchv1.JobComplete, payload)
+			require.True(t, reconciler.tick(t.Context(), true))
+			runs, err := store.List(t.Context())
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			require.Equal(t, taskrun.StateFailed, runs[0].State)
+			require.NotNil(t, runs[0].Result)
+			assert.Contains(t, runs[0].Result.Summary, "shadow result")
+		})
+	}
+}
+
+func TestShadowJobMissingAfterRestart(t *testing.T) {
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	backend := newMockTicketing(nil)
+	reconciler := newShadowTestReconciler(backend, store, k8s)
+	require.NoError(t, reconciler.ProcessTicket(t.Context(), ticketing.Ticket{
+		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+	}))
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.NoError(t, k8s.BatchV1().Jobs("test-ns").Delete(t.Context(), runs[0].JobName, metav1.DeleteOptions{}))
+
+	restarted := newShadowTestReconciler(backend, store, k8s)
+	require.True(t, restarted.tick(t.Context(), false))
+	run, err := store.Get(t.Context(), runs[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateFailed, run.State)
+	require.NotNil(t, run.Result)
+	assert.Contains(t, run.Result.Summary, "interrupted")
+}
+
+func TestShadowStartupPreservesLiveRunWrites(t *testing.T) {
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	backend := newMockTicketing(nil)
+	live := newShadowTestReconciler(backend, store, k8s)
+	live.config.Shadow = false
+	live.config.GuardRails.ApprovalGates = nil
+	require.NoError(t, live.ProcessTicket(t.Context(), ticketing.Ticket{
+		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+	}))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, "")
+	restarted := newShadowTestReconciler(backend, store, k8s)
+	restarted.config.GuardRails.ApprovalGates = nil
+	require.True(t, restarted.tick(t.Context(), false))
+	assert.Equal(t, []string{"42"}, backend.markedComplete)
+}
+
+type shadowCredentialEngine struct {
+	mockEngine
+	config         engine.EngineConfig
+	requiredSecret string
+}
+
+func (e *shadowCredentialEngine) BuildExecutionSpec(task engine.Task, cfg engine.EngineConfig) (*engine.ExecutionSpec, error) {
+	e.config = cfg
+	spec, err := e.mockEngine.BuildExecutionSpec(task, cfg)
+	if e.requiredSecret != "" {
+		spec.SecretKeyRefs = map[string]engine.SecretKeyRef{"REPO_CREDENTIAL": {SecretName: e.requiredSecret, Key: "token"}}
+	}
+	return spec, err
+}
+
+func TestShadowDispatchWithholdsControllerCredentials(t *testing.T) {
+	for _, requiredSecret := range []string{"", "scm-token"} {
+		t.Run(fmt.Sprintf("engine requires credentials %t", requiredSecret != ""), func(t *testing.T) {
+			store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+			defer func() { require.NoError(t, store.Close()) }()
+			k8s := fake.NewSimpleClientset()
+			eng := &shadowCredentialEngine{mockEngine: mockEngine{name: "codex"}, requiredSecret: requiredSecret}
+			reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithEngine(eng), WithNotifier(&shadowTestNotifier{}))
+			reconciler.config.SCM = config.SCMConfig{Backend: "github", Config: map[string]any{"token_secret": "scm-token"}}
+			reconciler.config.Notifications.Channels = []config.ChannelConfig{{Backend: "slack", Config: map[string]any{
+				"token_secret": "slack-token", "channel_id": "channel",
+			}}}
+			err := reconciler.ProcessTicket(t.Context(), ticketing.Ticket{
+				ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+			})
+			assert.Empty(t, eng.config.SecretKeyRefs)
+			assert.Empty(t, eng.config.Env)
+			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, listErr)
+			if requiredSecret == "" {
+				require.NoError(t, err)
+				assert.Len(t, jobs.Items, 1)
+			} else {
+				require.ErrorContains(t, err, "shadow mode")
+				assert.Empty(t, jobs.Items)
+			}
+		})
+	}
+}
+
+func TestShadowTicketIdentityMatchesNativeIntakeAndSeparatesProviders(t *testing.T) {
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	polled := ticketing.Ticket{ID: "42", Title: "Check logs", TicketType: "story", RepoURL: "https://github.com/org/repo", ExternalURL: "https://app.shortcut.com/team/story/42/old-title"}
+	backend := &namedShadowTicketing{mockTicketing: newMockTicketing([]ticketing.Ticket{polled})}
+	reconciler := newShadowTestReconciler(backend, store, k8s)
+	require.True(t, reconciler.tick(t.Context(), false))
+
+	webhook := polled
+	webhook.ExternalURL = "https://app.shortcut.com/team/story/42/new-title"
+	submit := func(provider string, ticket ticketing.Ticket) error {
+		return reconciler.ProcessWebhookTicket(t.Context(), provider, ticket)
+	}
+	require.NoError(t, submit("shortcut", webhook))
+	webhook.ExternalURL = "https://app.shortcut.com/other-team/story/42/other-workspace"
+	require.NoError(t, submit("shortcut", webhook))
+	require.NoError(t, submit("generic", polled))
+
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, runs, 3)
+}
+
+type namedShadowTicketing struct{ *mockTicketing }
+
+func (*namedShadowTicketing) Name() string { return "shortcut" }
+
+func TestShadowRecoversJobWhenCreateResponseIsLost(t *testing.T) {
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	k8s.PrependReactor("create", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
+		job := action.(ktesting.CreateAction).GetObject()
+		require.NoError(t, k8s.Tracker().Create(action.GetResource(), job, action.GetNamespace()))
+		return true, nil, apierrors.NewTimeoutError("response lost", 0)
+	})
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s)
+
+	require.Error(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo"}))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":true,"summary":"created despite timeout"}`)
+	require.True(t, r.tick(t.Context(), true))
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, taskrun.StateSucceeded, runs[0].State)
+	require.NotNil(t, runs[0].Result)
+	assert.Equal(t, "created despite timeout", runs[0].Result.Summary)
+}
+
+func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
+	const firstStory = "https://app.shortcut.com/team/story/1/first"
+	cursors := make(chan string, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cursor := r.URL.Query().Get("cursor")
+		cursors <- cursor
+		switch cursor {
+		case "":
+			_, _ = fmt.Fprintf(w, `{"data":[{"id":1,"app_url":%q}],"next":"/api/v3/search/stories?cursor=second"}`, firstStory)
+		case "second":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":2,"name":"next task","app_url":"https://app.shortcut.com/team/story/2/next","description":"https://github.com/org/repo"}],"next":"/api/v3/search/stories?cursor=third"}`)
+		default:
+			t.Error("polled beyond the filled launch slot")
+		}
+	}))
+	defer server.Close()
+	backend := shortcut.NewShortcutBackend("test", 500, testLogger(), shortcut.WithBaseURL(server.URL+"/api/v3"))
+	store := openShadowTestStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	defer func() { require.NoError(t, store.Close()) }()
+	k8s := fake.NewSimpleClientset()
+	r := newShadowTestReconciler(backend, store, k8s)
+	r.config.GuardRails.MaxConcurrentJobs = 1
+	require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{
+		ID: "1", Title: "First task", TicketType: "story", ExternalURL: firstStory, RepoURL: "https://github.com/org/repo",
+	}))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":true,"summary":"done"}`)
+	require.True(t, r.tick(t.Context(), true))
+	require.True(t, r.tick(t.Context(), true))
+
+	close(cursors)
+	var requests []string
+	for cursor := range cursors {
+		requests = append(requests, cursor)
+	}
+	assert.Equal(t, []string{"", "second"}, requests)
+	runs, err := store.ListByTicketID(t.Context(), "2")
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, taskrun.StateRunning, runs[0].State)
 }

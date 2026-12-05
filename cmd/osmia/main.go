@@ -455,7 +455,7 @@ func main() {
 	}
 
 	// --- Approval backend (non-critical) ---
-	if !cfg.Shadow && cfg.Approval.Backend != "" {
+	if cfg.Approval.Backend != "" {
 		approvalBackend, approvalErr := initApprovalBackend(cfg, k8sClient, *namespace, logger)
 		if approvalErr != nil {
 			logger.Warn("failed to initialise approval backend, continuing without",
@@ -507,7 +507,7 @@ func main() {
 	}
 
 	// --- Review backend (non-critical) ---
-	if !cfg.Shadow && cfg.Review.Backend != "" {
+	if cfg.Review.Backend != "" {
 		reviewBackend, reviewErr := initReviewBackend(cfg, k8sClient, *namespace, logger)
 		if reviewErr != nil {
 			logger.Warn("failed to initialise review backend, continuing without",
@@ -743,7 +743,7 @@ func main() {
 	}
 
 	// --- Competitive execution (tournament coordinator) ---
-	if !cfg.Shadow && cfg.CompetitiveExecution.Enabled {
+	if cfg.CompetitiveExecution.Enabled {
 		tc := tournament.NewCoordinator(logger.With("component", "tournament"))
 		opts = append(opts, controller.WithTournamentCoordinator(tc))
 		logger.Info("tournament coordinator enabled",
@@ -753,7 +753,7 @@ func main() {
 	}
 
 	// --- Review response (PR/MR comment monitoring) ---
-	if !cfg.Shadow && cfg.ReviewResponse.Enabled {
+	if cfg.ReviewResponse.Enabled {
 		classifier := reviewpoller.NewRuleBasedClassifier(cfg.ReviewResponse.IgnoreSummaryAuthors)
 		poller := reviewpoller.New(cfg.ReviewResponse, classifier, logger.With("component", "review-poller"))
 		if len(cfg.SCM.Backends) > 0 {
@@ -1263,7 +1263,7 @@ func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, 
 	)
 	var firstErr error
 	for i := range tickets {
-		if err := a.reconciler.ProcessTicket(ctx, tickets[i]); err != nil {
+		if err := a.reconciler.ProcessWebhookTicket(ctx, source, tickets[i]); err != nil {
 			a.logger.Error("failed to process webhook ticket",
 				"source", source,
 				"ticket_id", tickets[i].ID,

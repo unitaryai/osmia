@@ -7,6 +7,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
@@ -155,6 +156,12 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("building execution spec: %w", err)
 	}
 
+	if tr.Shadow {
+		if err := r.restrictShadowCredentials(spec.Task, execSpec); err != nil {
+			return nil, err
+		}
+	}
+
 	// Task-scoped secrets are resolved after the engine has built its spec,
 	// so that a task cannot shadow an environment variable the engine sets
 	// for itself. Resolution is fail-closed: a policy violation aborts the
@@ -183,6 +190,12 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	}
 
 	if tr.Shadow {
+		if job.Labels == nil {
+			job.Labels = make(map[string]string)
+		}
+		job.Labels[jobbuilder.LabelTaskRunID] = tr.ID
+		automount := false
+		job.Spec.Template.Spec.AutomountServiceAccountToken = &automount
 		tr.JobName = job.Name
 		tr.EngineChain = spec.EngineChain
 		if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -194,8 +207,9 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	if r.k8sClient != nil {
 		created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
 		if err != nil {
-			if tr.Shadow && !apierrors.IsAlreadyExists(err) {
-				r.deleteUnrecordedJob(ctx, tr, job.Name)
+			if tr.Shadow && !apierrors.IsInvalid(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
+				// The API server may have created the Job before the request failed.
+				return nil, fmt.Errorf("%w: %w", errShadowJobCreatePending, err)
 			}
 			r.discardTaskSecret(ctx, tr.ID, secretPlan)
 			return nil, fmt.Errorf("creating k8s job: %w", err)
@@ -211,12 +225,10 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		}
 	}
 
-	if !tr.Shadow {
-		if err := tr.Transition(taskrun.StateRunning); err != nil {
-			return nil, fmt.Errorf("transitioning task run: %w", err)
-		}
-		tr.JobName = job.Name
+	if err := tr.Transition(taskrun.StateRunning); err != nil {
+		return nil, fmt.Errorf("transitioning task run: %w", err)
 	}
+	tr.JobName = job.Name
 
 	r.mu.Lock()
 	r.taskRuns[spec.IdempotencyKey] = tr
@@ -224,9 +236,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr.EngineChain = spec.EngineChain
 	r.mu.Unlock()
 
-	if !tr.Shadow {
-		r.saveTaskRunOrLog(ctx, tr)
-	}
+	r.saveTaskRunOrLog(ctx, tr)
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()

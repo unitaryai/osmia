@@ -184,3 +184,32 @@ func TestLoadCommandExecutionBackend(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatePromptEngineRoles(t *testing.T) {
+	for _, tt := range []struct {
+		name, defaultEngine, fallback, judge, wantError string
+		review                                          bool
+	}{
+		{name: "review without eligible engine", defaultEngine: "command", fallback: "codex", review: true, wantError: "review_response"},
+		{name: "review with eligible fallback", defaultEngine: "command", fallback: "claude-code", review: true},
+		{name: "command judge", judge: "command", wantError: "competitive_execution.judge_engine"},
+		{name: "unconfigured judge", judge: "codex", wantError: "competitive_execution.judge_engine"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Engines:              EnginesConfig{Default: tt.defaultEngine, Command: &command.Config{Image: "tool:v1", Command: []string{"tool"}}},
+				ReviewResponse:       ReviewResponseConfig{Enabled: tt.review},
+				CompetitiveExecution: CompetitiveExecutionConfig{Enabled: tt.judge != "", JudgeEngine: tt.judge},
+			}
+			if tt.fallback != "" {
+				cfg.Engines.FallbackEngines = []string{tt.fallback}
+			}
+			err := cfg.Validate()
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,32 +22,49 @@ import (
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
+	"github.com/unitaryai/osmia/internal/watchdog"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
-const commandSuccessLog = `{"type":"result","success":true,"summary":"checked","branch_name":"tool/check","merge_request_url":"https://gitlab.com/team/repo/-/merge_requests/42"}`
+const (
+	commandSuccessLog = `{"type":"result","success":true,"summary":"checked","branch_name":"tool/check","merge_request_url":"https://gitlab.com/team/repo/-/merge_requests/42"}`
+	ownedCommandPod   = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Succeeded","containerStatuses":[{"name":"agent","state":{"terminated":{"startedAt":"2026-12-05T10:00:00Z"}}}]}}`
+)
 
 func TestCommandJobCompletion(t *testing.T) {
 	const missingResult = "command did not emit a valid final result"
+	const unknownPod = "command outcome unknown: no unique terminal pod"
 	tests := []struct {
-		name       string
-		log        string
-		wantReason string
-		legacy     bool
-		jobFailed  bool
-		otherName  bool
-		noReader   bool
+		name        string
+		log         string
+		wantReason  string
+		legacy      bool
+		jobFailed   bool
+		otherName   bool
+		noReader    bool
+		pods        string
+		wantRetry   bool
+		canFallback bool
 	}{
 		{name: "missing result", log: "{\"type\":\"system\"}\n", wantReason: missingResult},
 		{name: "invalid result", log: `{"type":"result","success":true,"summary":null}`, wantReason: missingResult},
-		{name: "stderr after stdout result", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantReason: missingResult},
+		{name: "stderr after stdout result fails without fallback", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantReason: missingResult, canFallback: true},
 		{name: "command format under another engine name still requires the final line", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantReason: missingResult, otherName: true},
 		{name: "reported failure", log: `{"type":"result","success":false,"summary":"check failed"}`, wantReason: "agent reported failure: check failed"},
 		{name: "reported failure with non-zero exit", log: `{"type":"result","success":false,"summary":"check failed"}`, wantReason: "agent reported failure: check failed", jobFailed: true},
 		{name: "stderr before stdout result", log: "diagnostic on stderr\n" + commandSuccessLog + "\n"},
 		{name: "completed before the reader started", log: commandSuccessLog + "\n", noReader: true},
+		{name: "replacement pod supersedes cached evicted pod result", log: commandSuccessLog, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
+		{name: "same job name with different owner cannot supply result", log: commandSuccessLog, noReader: true, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantReason: unknownPod},
+		{name: "two successful owned pods are ambiguous", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantReason: unknownPod, canFallback: true},
+		{name: "image pull failure retains job reason", jobFailed: true, noReader: true, pods: neverStartedCommandPod, wantReason: "job exited"},
+		{name: "crash-loop waiting status leaves the outcome unknown", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantReason: unknownPod, canFallback: true},
+		{name: "pre-start deadline allows fallback", jobFailed: true, noReader: true, pods: neverStartedCommandPod, wantRetry: true},
+		{name: "deadline before any pod exists allows fallback", jobFailed: true, noReader: true, pods: " ", wantRetry: true},
+		{name: "started command with unknown result fails without fallback", jobFailed: true, noReader: true, canFallback: true, wantReason: missingResult},
+		{name: "successful command in failed Job is never relaunched", jobFailed: true, log: commandSuccessLog, canFallback: true, wantReason: "job exited"},
 		{name: "legacy engine without result", legacy: true},
 	}
 
@@ -60,20 +79,37 @@ func TestCommandJobCompletion(t *testing.T) {
 			if tt.otherName {
 				eng = renamedCommandEngine{commandEngine()}
 			}
+			var created int
 			client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
 				contentType, body := "application/json", ""
 				switch req.URL.Path {
 				case "/api/v1/namespaces/test-ns/pods":
-					body = `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"tool-pod"},"status":{"containerStatuses":[{"name":"agent","state":{"terminated":{}}}]}}]}`
+					pods := tt.pods
+					if pods == "" {
+						pods = ownedCommandPod
+						if tt.jobFailed {
+							pods = strings.Replace(pods, "Succeeded", "Failed", 1)
+						}
+					}
+					body = `{"kind":"PodList","apiVersion":"v1","items":[` + pods + `]}`
 				case "/api/v1/namespaces/test-ns/pods/tool-pod/log":
 					contentType, body = "text/plain", tt.log
+					if strings.Contains(tt.pods, "replacement-pod") {
+						body = `{"type":"result","success":true,"summary":"earlier pod"}`
+					}
+				case "/api/v1/namespaces/test-ns/pods/replacement-pod/log":
+					contentType, body = "text/plain", commandSuccessLog
 				case "/apis/batch/v1/namespaces/test-ns/jobs/tool-job":
 					condition := "Complete"
 					if tt.jobFailed {
 						condition = "Failed"
 					}
-					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
+					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
 				default:
+					if (tt.wantRetry || tt.canFallback) && req.Method == http.MethodPost {
+						created++
+						return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{"Content-Type": {"application/json"}}, Body: req.Body}, nil
+					}
 					return nil, fmt.Errorf("unexpected Kubernetes request: %s %s", req.Method, req.URL.Path)
 				}
 				return &http.Response{
@@ -83,11 +119,16 @@ func TestCommandJobCompletion(t *testing.T) {
 				}, nil
 			})
 			k8s := kubernetes.NewForConfigOrDie(&rest.Config{Host: "https://kubernetes.example", Transport: client.Transport})
-			r := NewReconciler(testConfig(), testLogger(), WithEngine(eng), WithTicketing(tb), WithK8sClient(k8s), WithNamespace("test-ns"))
+			r := NewReconciler(testConfig(), testLogger(), WithEngine(eng), WithTicketing(tb), WithK8sClient(k8s), WithNamespace("test-ns"),
+				WithEngine(&mockEngine{name: "codex"}), WithJobBuilder(&mockJobBuilder{}))
 			defer r.stopEarly()
 			tr := taskrun.New("tr-1", "key-1", "TICKET-1", eng.Name())
 			tr.CurrentEngine, tr.JobName, tr.MaxRetries = eng.Name(), "tool-job", 0
 			require.NoError(t, tr.Transition(taskrun.StateRunning))
+			tr.EngineAttempts = []string{eng.Name()}
+			if tt.wantRetry || tt.canFallback {
+				r.engineChains[tr.IdempotencyKey] = []string{"command", "codex"}
+			}
 
 			require.True(t, r.engineEmitsStream(eng.Name()))
 			if !tt.noReader {
@@ -95,7 +136,15 @@ func TestCommandJobCompletion(t *testing.T) {
 			}
 			r.checkJobStatus(ctx, tr)
 
+			if tt.wantRetry {
+				assert.Equal(t, 1, created)
+				assert.Equal(t, taskrun.StateRunning, tr.State)
+				assert.Equal(t, "codex", tr.CurrentEngine)
+				assert.Empty(t, tb.failReasons)
+				return
+			}
 			if tt.wantReason != "" {
+				assert.Zero(t, created)
 				assert.Equal(t, taskrun.StateFailed, tr.State)
 				assert.Equal(t, []string{tt.wantReason}, tb.failReasons)
 				assert.Empty(t, tb.markedComplete)
@@ -111,6 +160,58 @@ func TestCommandJobCompletion(t *testing.T) {
 			}
 		})
 	}
+}
+
+const neverStartedCommandPod = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Failed","containerStatuses":[{"name":"agent","state":{"waiting":{"reason":"ImagePullBackOff"}}}]}}`
+
+func TestCommandCompletionClaimsAttemptBeforeReadingLogs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reading, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var jobs atomic.Int32
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodPost:
+			jobs.Add(1)
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{"Content-Type": {"application/json"}}, Body: req.Body}, nil
+		case strings.HasSuffix(req.URL.Path, "/jobs/tool-job"):
+			return commandAPIResponse(http.StatusOK, "application/json", `{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":"Complete","status":"True"}]}}`), nil
+		case strings.HasSuffix(req.URL.Path, "/pods"):
+			return commandAPIResponse(http.StatusOK, "application/json", `{"kind":"PodList","apiVersion":"v1","items":[`+ownedCommandPod+`]}`), nil
+		case strings.HasSuffix(req.URL.Path, "/tool-pod/log"):
+			close(reading)
+			<-release
+			return commandAPIResponse(http.StatusOK, "text/plain", commandSuccessLog), nil
+		default:
+			return nil, fmt.Errorf("unexpected Kubernetes request: %s", req.URL.Path)
+		}
+	})
+	k8s := kubernetes.NewForConfigOrDie(&rest.Config{Host: "https://kubernetes.example", Transport: client.Transport})
+	wdConfig := watchdog.Config{MinConsecutiveTicks: 1}
+	wdConfig.Rules.MaxCostPerJob = 1
+	r := NewReconciler(testConfig(), testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}),
+		WithK8sClient(k8s), WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}),
+		WithTicketing(newMockTicketing(nil)), WithWatchdog(watchdog.New(wdConfig, testLogger())))
+	defer r.stopEarly()
+	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "command")
+	tr.CurrentEngine, tr.JobName, tr.CostUSD = "command", "tool-job", 2
+	tr.EngineAttempts, r.engineChains[tr.IdempotencyKey] = []string{"command"}, []string{"command", "codex"}
+	require.NoError(t, tr.Transition(taskrun.StateRunning))
+	go func() {
+		defer close(done)
+		r.checkJobStatus(ctx, tr)
+	}()
+	select {
+	case <-reading:
+	case <-ctx.Done():
+		t.Fatal("completion never reached the pod logs")
+	}
+	r.runWatchdogCheck(ctx, tr)
+	close(release)
+	<-done
+	assert.Zero(t, jobs.Load(), "the watchdog must not replace the claimed Job")
+	assert.Equal(t, "tool-job", tr.JobName)
+	assert.Equal(t, taskrun.StateSucceeded, tr.State)
 }
 
 type renamedCommandEngine struct{ *command.Engine }
@@ -154,9 +255,9 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 					if tt.fallback && !strings.HasSuffix(req.URL.Path, "-fb2") {
 						condition = "Failed"
 					}
-					return commandAPIResponse(http.StatusOK, "application/json", fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)), nil
+					return commandAPIResponse(http.StatusOK, "application/json", fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":%q,"uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, path.Base(req.URL.Path), condition)), nil
 				case strings.HasSuffix(req.URL.Path, "/pods"):
-					return commandAPIResponse(http.StatusOK, "application/json", `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"tool-pod"},"status":{"containerStatuses":[{"name":"agent","state":{"terminated":{}}}]}}]}`), nil
+					return commandAPIResponse(http.StatusOK, "application/json", `{"kind":"PodList","apiVersion":"v1","items":[`+ownedCommandPod+`]}`), nil
 				case strings.HasSuffix(req.URL.Path, "/tool-pod/log"):
 					if req.URL.Query().Get("follow") == "true" {
 						follows.Add(1)
@@ -211,18 +312,23 @@ func commandAPIResponse(status int, contentType, body string) *http.Response {
 	}
 }
 
-func TestReviewFollowUpRefusesCommand(t *testing.T) {
+func TestReviewFollowUpUsesEligibleFallback(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.Engines.Default = "command"
+	cfg.Engines.FallbackEngines = []string{"codex", "command"}
 	k8s := fake.NewSimpleClientset()
-	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithJobBuilder(&mockJobBuilder{}),
+	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}), WithJobBuilder(&mockJobBuilder{}),
 		WithK8sClient(k8s), WithNamespace("test-ns"))
 	defer r.stopEarly()
 
 	r.processFollowUpTask(ctx, reviewpoller.FollowUpRequest{TicketID: "TICKET-1", RepoURL: "https://gitlab.com/team/repo"})
 
-	assert.Empty(t, k8s.Actions())
+	runs, err := r.taskRunStore.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, []string{"codex"}, runs[0].EngineChain)
+	assert.Equal(t, "codex", runs[0].CurrentEngine)
 }
 
 func TestTournamentJudgeRefusesCommand(t *testing.T) {
@@ -230,28 +336,14 @@ func TestTournamentJudgeRefusesCommand(t *testing.T) {
 	cfg := testConfig()
 	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2, JudgeEngine: "command"}
 	cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"aider"}
-	coordinator := tournament.NewCoordinator(testLogger())
 	k8s := fake.NewSimpleClientset()
 	store := taskrun.NewMemoryStore()
 	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "aider"}),
 		WithEngine(&mockEngine{name: "codex"}), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"),
-		WithTicketing(newMockTicketing(nil)), WithTaskRunStore(store), WithTournamentCoordinator(coordinator))
+		WithTicketing(newMockTicketing(nil)), WithTaskRunStore(store), WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
 	defer r.stopEarly()
 
 	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Compare fixes", RepoURL: "https://gitlab.com/team/repo"}
-	require.NoError(t, r.launchTournament(ctx, ticket))
-	runs, err := store.List(ctx)
-	require.NoError(t, err)
-	require.Len(t, runs, 2)
-	tournamentID := runs[0].TournamentID
-	for _, run := range runs {
-		_, err := coordinator.OnCandidateComplete(ctx, tournamentID, &tournament.CandidateResult{TaskRunID: run.ID, Engine: run.CurrentEngine, Success: true})
-		require.NoError(t, err)
-	}
-	k8s.ClearActions()
-
-	r.launchJudge(ctx, tournamentID)
-
-	assert.Equal(t, tournament.StateCancelled, coordinator.GetTournament(tournamentID).State)
+	require.ErrorContains(t, r.launchTournament(ctx, ticket), "eligible judge engine")
 	assert.Empty(t, k8s.Actions())
 }

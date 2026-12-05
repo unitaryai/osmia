@@ -316,6 +316,43 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
+// DefaultChain returns the configured engines in their attempt order.
+func (e EnginesConfig) DefaultChain() []string {
+	first := e.Default
+	if first == "" {
+		first = claudeCodeEngine
+	}
+	return append([]string{first}, e.FallbackEngines...)
+}
+
+// PromptEngineChain selects available engines that accept role-specific prompts.
+func PromptEngineChain(names []string, available func(string) bool) []string {
+	var eligible []string
+	for _, name := range names {
+		if name != command.Name && available(name) {
+			eligible = append(eligible, name)
+		}
+	}
+	return eligible
+}
+
+func (e EnginesConfig) enablesPromptEngine(name string) bool {
+	switch name {
+	case claudeCodeEngine:
+		return true
+	case "aider":
+		return e.Aider != nil
+	case "cline":
+		return e.Cline != nil
+	case "codex":
+		return e.Codex != nil
+	case "opencode":
+		return e.OpenCode != nil
+	default:
+		return false
+	}
+}
+
 // ImageFor returns the configured container image for the named engine, or an
 // empty string if no override is set (the engine will use its built-in default).
 func (e *EnginesConfig) ImageFor(engineName string) string {

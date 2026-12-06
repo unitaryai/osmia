@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -903,4 +904,42 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 	// The state transition must use "In Dev B" (ID 302), not "In Dev A" (ID 301).
 	assert.Equal(t, int64(302), statePayload["workflow_state_id"],
 		"expected transition to 'In Dev B' (state 302) based on mapping 2")
+}
+
+func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
+	const story = `{
+		"id":42, "moved_at":"2026-01-01T10:00:00Z",
+		"custom_fields":[{"field_id":"other","value":"ignore"},{"field_id":"use-case","value":"Renewals"}]
+	}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body string
+		switch r.URL.Path {
+		case "/workflows":
+			body = "[]"
+		case "/custom-fields":
+			body = `[{"id":"use-case","name":"Use Case"}]`
+		case "/search/stories":
+			body = `{"data":[` + story + `]}`
+		case "/stories/42":
+			body = story
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	backend := NewShortcutBackend("test-token", 500, testLogger(),
+		WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCustomField("Use Case"))
+	require.NoError(t, backend.Init(t.Context()))
+	tickets, err := backend.PollReadyTickets(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tickets, 1)
+	assert.Equal(t, map[string]string{"Use Case": "Renewals"}, tickets[0].CustomFields)
+	assert.Equal(t, time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), tickets[0].ReadyAt)
+
+	fetched, err := backend.FetchTicket(t.Context(), "42")
+	require.NoError(t, err)
+	assert.Equal(t, tickets[0], fetched)
 }

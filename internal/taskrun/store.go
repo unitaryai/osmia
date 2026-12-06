@@ -12,6 +12,9 @@ import (
 // The default implementation is MemoryStore; future backends (SQLite,
 // Postgres) can implement this interface for durable storage.
 type TaskRunStore interface {
+	// Claim inserts a run if its story and key are free and capacity remains.
+	Claim(ctx context.Context, tr *TaskRun, maxActive int) (bool, error)
+
 	// Save persists a TaskRun, creating or updating it by ID.
 	Save(ctx context.Context, tr *TaskRun) error
 
@@ -29,14 +32,45 @@ type TaskRunStore interface {
 // MemoryStore is a thread-safe in-memory implementation of TaskRunStore.
 type MemoryStore struct {
 	mu    sync.RWMutex
-	store map[string]*TaskRun
+	store map[string]TaskRun
 }
 
 // NewMemoryStore creates a new MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		store: make(map[string]*TaskRun),
+		store: make(map[string]TaskRun),
 	}
+}
+
+// Claim checks active runs and inserts the claim under the same lock.
+func (m *MemoryStore) Claim(_ context.Context, tr *TaskRun, maxActive int) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	active := 0
+	for _, existing := range m.store {
+		if existing.IsTerminal() || (existing.State == StateQueued && !existing.Claimed) {
+			continue
+		}
+		if storyID(&existing) == storyID(tr) ||
+			(tr.ConcurrencyKey != "" && existing.ConcurrencyKey == tr.ConcurrencyKey) {
+			return false, nil
+		}
+		active++
+	}
+	if _, exists := m.store[tr.ID]; exists || active >= maxActive {
+		return false, nil
+	}
+	tr.Claimed = true
+	m.store[tr.ID] = *tr
+	return true, nil
+}
+
+func storyID(tr *TaskRun) string {
+	if tr.ParentTicketID != "" {
+		return tr.ParentTicketID
+	}
+	return tr.TicketID
 }
 
 // Save persists a TaskRun by its ID, overwriting any previous record.
@@ -46,7 +80,7 @@ func (m *MemoryStore) Save(_ context.Context, tr *TaskRun) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.store[tr.ID] = tr
+	m.store[tr.ID] = *tr
 	return nil
 }
 
@@ -58,7 +92,7 @@ func (m *MemoryStore) Get(_ context.Context, id string) (*TaskRun, error) {
 	if !ok {
 		return nil, fmt.Errorf("task run %q not found", id)
 	}
-	return tr, nil
+	return &tr, nil
 }
 
 // List returns all stored TaskRuns in no guaranteed order.
@@ -67,7 +101,7 @@ func (m *MemoryStore) List(_ context.Context) ([]*TaskRun, error) {
 	defer m.mu.RUnlock()
 	result := make([]*TaskRun, 0, len(m.store))
 	for _, tr := range m.store {
-		result = append(result, tr)
+		result = append(result, &tr)
 	}
 	return result, nil
 }
@@ -79,7 +113,7 @@ func (m *MemoryStore) ListByTicketID(_ context.Context, ticketID string) ([]*Tas
 	var result []*TaskRun
 	for _, tr := range m.store {
 		if tr.TicketID == ticketID {
-			result = append(result, tr)
+			result = append(result, &tr)
 		}
 	}
 	return result, nil

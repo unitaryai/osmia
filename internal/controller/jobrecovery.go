@@ -9,6 +9,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -32,9 +33,7 @@ type jobRecoveryCounts struct {
 // tracking and its log is read again from the start, so the final result
 // event, which carries the merge request URL, is captured as usual.
 //
-// A run whose Job no longer exists is left as it is. The store can hold
-// Running rows from long-past crashes, and failing them here would post a
-// failure on tickets that were dealt with long ago.
+// Recovery closes claims whose Jobs are gone without updating their stories.
 //
 // It reports whether recovery is complete. It is not when the store or a Job
 // lookup failed, which is usually a passing API error; Run then calls it
@@ -45,6 +44,9 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return true
 	}
 
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
 		r.logger.WarnContext(ctx, "could not read task runs to restore running jobs; will try again",
@@ -53,6 +55,10 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return false
 	}
 
+	if err := r.recoverTicketClaims(ctx, runs); err != nil {
+		r.logger.WarnContext(ctx, "could not recover ticket claims; will try again", "error", err)
+		return false
+	}
 	counts := r.adoptRunningJobs(ctx, runs)
 
 	r.logger.InfoContext(ctx, "restored running jobs from persisted task runs",
@@ -62,6 +68,80 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		"lookup_failed", counts.failed,
 	)
 	return counts.failed == 0
+}
+
+// recoverTicketClaims reconciles durable admissions with Kubernetes after an
+// interrupted launch. Admission is held while recovering so a restored claim
+// cannot be replaced between the store read and the Job lookup.
+func (r *Reconciler) recoverTicketClaims(ctx context.Context, runs []*taskrun.TaskRun) error {
+	for _, tr := range runs {
+		if tr.IsTerminal() || (!tr.Claimed && tr.State != taskrun.StateRunning) {
+			continue
+		}
+		if _, launching := r.launching[tr.ID]; launching {
+			r.recoverClaims.Store(true)
+			continue
+		}
+		r.mu.RLock()
+		tracked := r.taskRuns[tr.IdempotencyKey]
+		r.mu.RUnlock()
+		if tracked != nil && tracked.ID == tr.ID {
+			continue
+		}
+
+		if err := r.recoverTicketClaim(ctx, tr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) recoverTicketClaim(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.State == taskrun.StateRetrying || tr.State == taskrun.StateFailed {
+		expireTicketClaim(tr)
+		return r.taskRunStore.Save(ctx, tr)
+	}
+	if tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType != "missing_repo_url" &&
+		(tr.ApprovalGateType != "pre_start" || tr.JobName == "") {
+		if r.adoptTaskRun(tr) && tr.ApprovalGateType != "pre_start" {
+			metrics.ActiveJobs.Inc()
+		}
+		return nil
+	}
+
+	exists := false
+	if tr.JobName != "" {
+		var err error
+		exists, err = r.jobExists(ctx, tr.JobName)
+		if err != nil {
+			return err
+		}
+	}
+	if !exists {
+		expireTicketClaim(tr)
+		return r.taskRunStore.Save(ctx, tr)
+	}
+	if tr.State != taskrun.StateRunning {
+		if err := tr.Transition(taskrun.StateRunning); err != nil {
+			return err
+		}
+	}
+	if tr.ConcurrencyKey == "" && r.config.Concurrency.KeyFrom != nil &&
+		(tr.UseCase == "" || tr.UseCase == usecase.NameTicketing) {
+		fetcher, ok := r.ticketing.(ticketing.TicketFetcher)
+		if ok {
+			ticketID := tr.TicketID
+			if tr.ParentTicketID != "" {
+				ticketID = tr.ParentTicketID
+			}
+			ticket, err := fetcher.FetchTicket(ctx, ticketID)
+			if err != nil {
+				return err
+			}
+			tr.ConcurrencyKey, _ = r.concurrencyKey(ctx, ticket)
+		}
+	}
+	return r.taskRunStore.Save(ctx, tr)
 }
 
 // adoptRunningJobs re-adopts each restorable run whose Job still exists and

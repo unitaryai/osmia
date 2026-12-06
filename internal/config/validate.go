@@ -2,12 +2,13 @@ package config
 
 import (
 	"fmt"
-	apivalidation "k8s.io/apimachinery/pkg/api/validation"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // validateNonNegativeFloat returns an error if v < 0.
@@ -167,6 +168,13 @@ func trimClaudeCodeModelSettings(cc *ClaudeCodeEngineConfig) {
 // Validate checks all configuration fields for correctness.
 // It is called automatically by Load after unmarshalling.
 func (c *Config) Validate() error {
+	if source := c.Concurrency.KeyFrom; source != nil {
+		source.CustomField = strings.TrimSpace(source.CustomField)
+		if source.CustomField == "" || c.Ticketing.Backend != "shortcut" {
+			return fmt.Errorf("concurrency.key_from requires a custom_field name and the shortcut ticketing backend")
+		}
+	}
+
 	// Reject malformed agent pod annotations at startup. Otherwise the first
 	// sign would be every agent Job failing to create.
 	if errs := apivalidation.ValidateAnnotations(c.Execution.PodAnnotations, field.NewPath("execution", "pod_annotations")); len(errs) > 0 {

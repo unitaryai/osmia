@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -903,6 +904,10 @@ func main() {
 		whOpts = append(whOpts, webhook.WithApprovalHandler(approvalHandler))
 
 		whHandler := &webhookAdapter{reconciler: reconciler, logger: logger}
+		if scBackend != nil && cfg.Concurrency.KeyFrom != nil {
+			whHandler.shortcutTickets = scBackend
+			whHandler.shortcutKeyField = cfg.Concurrency.KeyFrom.CustomField
+		}
 		var err error
 		webhookSrv, err = webhook.NewServer(logger, whHandler, whOpts...)
 		if err != nil {
@@ -1155,6 +1160,10 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 
 	var opts []scticket.Option
 
+	if source := cfg.Concurrency.KeyFrom; source != nil {
+		opts = append(opts, scticket.WithCustomField(source.CustomField))
+	}
+
 	if stateName, ok, err := configStringOptional(m, "workflow_state_name"); err != nil {
 		return nil, err
 	} else if ok {
@@ -1248,8 +1257,10 @@ func initLocalBackend(cfg *config.Config, logger *slog.Logger) (*localticket.Bac
 // webhook.EventHandler interface, bridging webhook events into the
 // controller's ticket processing pipeline.
 type webhookAdapter struct {
-	reconciler *controller.Reconciler
-	logger     *slog.Logger
+	reconciler       *controller.Reconciler
+	logger           *slog.Logger
+	shortcutTickets  ticketing.Backend
+	shortcutKeyField string
 }
 
 // HandleWebhookEvent feeds parsed webhook tickets into the controller.
@@ -1260,6 +1271,14 @@ func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, 
 		"source", source,
 		"ticket_count", len(tickets),
 	)
+	if source == "shortcut" && a.shortcutTickets != nil {
+		var err error
+		tickets, err = a.readyShortcutTickets(ctx, tickets)
+		if err != nil {
+			return err
+		}
+	}
+
 	var firstErr error
 	for i := range tickets {
 		if err := a.reconciler.ProcessTicket(ctx, tickets[i]); err != nil {
@@ -1274,6 +1293,39 @@ func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, 
 		}
 	}
 	return firstErr
+}
+
+// readyShortcutTickets admits a webhook story only when it is first for its
+// key among the stories currently ready in Shortcut.
+func (a *webhookAdapter) readyShortcutTickets(ctx context.Context, events []ticketing.Ticket) ([]ticketing.Ticket, error) {
+	ready, err := a.shortcutTickets.PollReadyTickets(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	firstByKey := make(map[string]ticketing.Ticket)
+	byID := make(map[string]ticketing.Ticket, len(ready))
+	for _, ticket := range ready {
+		byID[ticket.ID] = ticket
+		key := strings.TrimSpace(ticket.CustomFields[a.shortcutKeyField])
+		first, found := firstByKey[key]
+		if !found || ticket.ReadyAt.Before(first.ReadyAt) {
+			firstByKey[key] = ticket
+		}
+	}
+
+	var tickets []ticketing.Ticket
+	for _, event := range events {
+		ticket, found := byID[event.ID]
+		if !found {
+			continue
+		}
+		key := strings.TrimSpace(ticket.CustomFields[a.shortcutKeyField])
+		if key == "" || firstByKey[key].ID == ticket.ID {
+			tickets = append(tickets, ticket)
+		}
+	}
+	return tickets, nil
 }
 
 // approvalAdapter wraps the controller's Reconciler to satisfy the

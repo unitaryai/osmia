@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +75,10 @@ type Reconciler struct {
 	engineSelector EngineSelector
 	taskRunStore   taskrun.TaskRunStore
 	namespace      string
+
+	admissionMu   sync.Mutex
+	launching     map[string]struct{}
+	recoverClaims atomic.Bool
 
 	mu       sync.RWMutex
 	taskRuns map[string]*taskrun.TaskRun // keyed by idempotency key
@@ -557,7 +562,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 // tracked, so the concurrency limit would undercount them: the Jobs that are
 // tracked keep moving, but no new work is taken on.
 func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
-	if !jobsRecovered {
+	if r.recoverClaims.Swap(false) || !jobsRecovered {
 		jobsRecovered = r.restoreRunningJobs(ctx)
 	}
 	if !jobsRecovered {
@@ -586,10 +591,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 	// Check concurrent job limit.
 	activeCount := r.activeJobCount()
-	maxConcurrent := r.config.GuardRails.MaxConcurrentJobs
-	if maxConcurrent <= 0 {
-		maxConcurrent = 5
-	}
+	maxConcurrent := r.maxConcurrentJobs()
 
 	if activeCount >= maxConcurrent {
 		r.logger.InfoContext(ctx, "at concurrent job limit, skipping poll",
@@ -611,9 +613,13 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 	// Drain any follow-up requests from the review poller and submit jobs.
 	if r.reviewPoller != nil {
+		var waiting []reviewpoller.FollowUpRequest
 		for _, req := range r.reviewPoller.DrainFollowUps() {
-			r.processFollowUpTask(ctx, req)
+			if r.processFollowUpTask(ctx, req) {
+				waiting = append(waiting, req)
+			}
 		}
+		r.reviewPoller.RequeueFollowUps(waiting)
 	}
 
 	if len(tickets) == 0 {
@@ -622,8 +628,14 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 	r.logger.InfoContext(ctx, "polled ready tickets", "count", len(tickets))
 
+	if r.config.Concurrency.KeyFrom != nil {
+		slices.SortStableFunc(tickets, func(a, b ticketing.Ticket) int {
+			return a.ReadyAt.Compare(b.ReadyAt)
+		})
+	}
+
 	for _, ticket := range tickets {
-		if activeCount >= maxConcurrent {
+		if r.activeJobCount() >= maxConcurrent {
 			break
 		}
 
@@ -634,7 +646,6 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 			)
 			continue
 		}
-		activeCount++
 	}
 
 	return nil
@@ -644,57 +655,44 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 // a TaskRun with idempotency, and launches a K8s Job. It is exported so
 // that the webhook server adapter can feed tickets into the reconciler.
 func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket) error {
-	// Generate idempotency key.
+	key, eligible := r.concurrencyKey(ctx, ticket)
+	if !eligible {
+		return nil
+	}
 	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
-
-	// Check for existing TaskRun (idempotency).
-	r.mu.RLock()
-	if existing, ok := r.taskRuns[idempotencyKey]; ok {
-		r.mu.RUnlock()
-		if !existing.IsTerminal() {
-			r.logger.InfoContext(ctx, "task run already exists, skipping",
-				"ticket_id", ticket.ID,
-				"state", existing.State,
-			)
-			return nil
-		}
-	} else {
-		r.mu.RUnlock()
+	if ticket.RepoURL == "" {
+		r.resolveRepoURL(ctx, &ticket)
+	}
+	engineChain := r.engineSelector.SelectEngines(ticket)
+	if len(engineChain) == 0 {
+		return fmt.Errorf("no registered engines available for ticket %q", ticket.ID)
+	}
+	tr := r.newTicketRun(ticket, idempotencyKey, engineChain, key)
+	claimed, err := r.claimTicketRun(ctx, tr)
+	if err != nil || !claimed {
+		return err
 	}
 
-	// Cache the ticket so completion handlers can access its metadata.
-	r.mu.Lock()
-	r.ticketCache[ticket.ID] = ticket
-	r.mu.Unlock()
-
-	// Resolve missing repository URL: try to extract from the description,
-	// then fall back to async Slack polling. Without a RepoURL the agent
-	// cannot push work, so reject rather than burning tokens.
-	if ticket.RepoURL == "" {
-		if r.resolveRepoURL(ctx, &ticket) {
-			// Extraction succeeded — update the cache and continue.
-			r.mu.Lock()
-			r.ticketCache[ticket.ID] = ticket
-			r.mu.Unlock()
-		} else if r.repoURLPoller != nil {
-			// Start async Slack polling; ProcessTicket returns immediately.
-			// Need engine chain for resumption after the URL arrives.
-			engineChain := r.engineSelector.SelectEngines(ticket)
-			if len(engineChain) == 0 {
-				return fmt.Errorf("no registered engines available for ticket %q", ticket.ID)
-			}
-			return r.startRepoURLPoll(ctx, ticket, idempotencyKey, engineChain)
-		} else {
-			reason := "no repository URL found in ticket description and no interactive channel configured to ask"
-			r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
-			if markErr := r.ticketing.MarkFailed(ctx, ticket.ID, reason); markErr != nil {
-				r.logger.ErrorContext(ctx, "failed to mark ticket as failed",
-					"ticket_id", ticket.ID,
-					"error", markErr,
-				)
-			}
-			return fmt.Errorf("%s: %s", ticket.ID, reason)
+	defer r.finishAdmission(tr)
+	releaseClaim := true
+	defer func() {
+		if releaseClaim && tr.JobName == "" {
+			r.failTicketClaim(ctx, tr)
 		}
+	}()
+
+	if ticket.RepoURL == "" {
+		if r.repoURLPoller != nil {
+			err := r.startRepoURLPoll(ctx, ticket, tr)
+			releaseClaim = err != nil
+			return err
+		}
+		reason := "no repository URL found in ticket description and no interactive channel configured to ask"
+		r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
+		if markErr := r.ticketing.MarkFailed(ctx, ticket.ID, reason); markErr != nil {
+			r.logger.ErrorContext(ctx, "failed to mark ticket as failed", "ticket_id", ticket.ID, "error", markErr)
+		}
+		return fmt.Errorf("%s: %s", ticket.ID, reason)
 	}
 
 	// Validate guard rails.
@@ -704,12 +702,6 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 			"reason", err,
 		)
 		return r.ticketing.MarkFailed(ctx, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
-	}
-
-	// Select engines using the configured selector (returns ordered fallback chain).
-	engineChain := r.engineSelector.SelectEngines(ticket)
-	if len(engineChain) == 0 {
-		return fmt.Errorf("no registered engines available for ticket %q", ticket.ID)
 	}
 
 	engineName := engineChain[0]
@@ -738,47 +730,34 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		}
 	}
 
-	// When the tournament coordinator is active and enough engines are
-	// registered, launch multiple candidate jobs in parallel instead of a
-	// single job. launchTournament handles ticket caching, metrics, and
-	// notification itself, so we return directly after calling it.
-	if r.tournamentCoordinator != nil &&
+	r.mu.Lock()
+	r.ticketCache[ticket.ID] = ticket
+	r.mu.Unlock()
+
+	if key == "" && r.tournamentCoordinator != nil &&
 		r.config.CompetitiveExecution.Enabled &&
 		r.config.CompetitiveExecution.DefaultCandidates >= 2 &&
 		len(r.engines) >= 2 {
-		return r.launchTournament(ctx, ticket)
+		err := r.launchTournament(ctx, ticket, tr)
+		releaseClaim = err != nil
+		return err
 	}
 
-	// Create and persist the TaskRun.
-	tr := r.newLaunchTaskRun(ctx,
-		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
-		idempotencyKey,
-		ticket.ID,
-		engineName,
-		usecase.NameTicketing,
-	)
-
-	// Check pre-start approval gate: if configured, hold the TaskRun in
-	// NeedsHuman state instead of launching a job immediately.
 	if r.hasApprovalGate("pre_start") {
 		if err := tr.Transition(taskrun.StateNeedsHuman); err != nil {
 			return fmt.Errorf("transitioning task run to needs human: %w", err)
 		}
 		tr.HumanQuestion = "approve task start?"
 		tr.ApprovalGateType = "pre_start"
+		if err := r.taskRunStore.Save(ctx, tr); err != nil {
+			return fmt.Errorf("saving pre-start approval: %w", err)
+		}
 
 		r.mu.Lock()
 		r.taskRuns[idempotencyKey] = tr
 		r.engineChains[idempotencyKey] = engineChain
-		tr.EngineChain = engineChain
 		r.mu.Unlock()
-
-		if err := r.taskRunStore.Save(ctx, tr); err != nil {
-			r.logger.ErrorContext(ctx, "failed to save task run to store after approval gate",
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-		}
+		releaseClaim = false
 
 		metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateNeedsHuman)).Inc()
 
@@ -840,7 +819,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	tr.NotificationThreadRef = threadRef
 	injectThreadRef(&engineCfg, threadRef)
 
-	_, err := r.launchTaskRun(ctx, launchSpec{
+	_, err = r.launchTaskRun(ctx, launchSpec{
 		TaskRun:        tr,
 		IdempotencyKey: idempotencyKey,
 		EngineName:     engineName,
@@ -860,6 +839,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		LogMessage: "job created",
 		LogFields:  []any{"ticket_id", ticket.ID},
 	})
+	releaseClaim = err != nil
 	return err
 }
 
@@ -909,7 +889,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0)
 	for _, tr := range r.taskRuns {
-		if tr.State == taskrun.StateRunning {
+		if tr.State == taskrun.StateRunning && tr.JobName != "" {
 			running = append(running, tr)
 		}
 	}
@@ -928,6 +908,10 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 	}
 
 	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
+	if tr.Claimed && apierrors.IsNotFound(err) {
+		r.handleJobFailed(ctx, tr, "job no longer exists")
+		return
+	}
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to get job status",
 			"job", tr.JobName,
@@ -1078,6 +1062,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 			if !gateResult.Passed {
 				r.mu.Lock()
 				_ = tr.Transition(taskrun.StateFailed)
+				tr.RetryCount = tr.MaxRetries
 				r.mu.Unlock()
 				if err := r.taskRunStore.Save(ctx, tr); err != nil {
 					r.logger.ErrorContext(ctx, "failed to save task run after review gate failure",
@@ -1284,11 +1269,12 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 
 // processFollowUpTask creates and launches a K8s Job for a review follow-up
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
-// MarkInProgress) and sets the review-specific TaskRun fields.
-func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) {
+// MarkInProgress) and sets the review-specific TaskRun fields. It returns
+// whether the request should be tried again on a later poll.
+func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
 	// Derive a synthetic ticket for engine selection and job building.
 	ticket := ticketing.Ticket{
-		ID:          fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli()),
+		ID:          fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixNano()),
 		Title:       req.OriginalTitle + " [review follow-up]",
 		Description: req.EnrichedDescription,
 		RepoURL:     req.RepoURL,
@@ -1300,7 +1286,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		r.logger.WarnContext(ctx, "no engine available for review follow-up",
 			"ticket_id", req.TicketID,
 		)
-		return
+		return false
 	}
 	engineName := engineChain[0]
 	eng, ok := r.engines[engineName]
@@ -1308,12 +1294,12 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		r.logger.WarnContext(ctx, "engine not registered for review follow-up",
 			"engine", engineName,
 		)
-		return
+		return false
 	}
 
 	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
 	tr := taskrun.New(
-		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
+		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixNano()),
 		idempotencyKey,
 		ticket.ID,
 		engineName,
@@ -1326,12 +1312,37 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	tr.ReviewThreadID = strings.Join(req.ThreadIDs, ",")
 	tr.ReviewPRURL = req.PRURL
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save review follow-up task run",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
+	if r.config.Concurrency.KeyFrom != nil {
+		fetcher, ok := r.ticketing.(ticketing.TicketFetcher)
+		if !ok {
+			r.logger.ErrorContext(ctx, "ticketing backend cannot fetch the parent story", "ticket_id", req.TicketID)
+			return false
+		}
+		parent, err := fetcher.FetchTicket(ctx, req.TicketID)
+		if err != nil {
+			r.logger.ErrorContext(ctx, "failed to fetch parent story", "ticket_id", req.TicketID, "error", err)
+			return true
+		}
+		key, eligible := r.concurrencyKey(ctx, parent)
+		if !eligible {
+			return false
+		}
+		tr.ConcurrencyKey = key
 	}
+
+	claimed, err := r.claimTicketRun(ctx, tr)
+	if err != nil {
+		r.logger.ErrorContext(ctx, "failed to claim review follow-up", "ticket_id", req.TicketID, "error", err)
+	}
+	if !claimed {
+		return true
+	}
+	defer r.finishAdmission(tr)
+	defer func() {
+		if tr.State == taskrun.StateQueued && tr.JobName == "" {
+			r.failTicketClaim(ctx, tr)
+		}
+	}()
 
 	task := engine.Task{
 		ID:              ticket.ID,
@@ -1363,7 +1374,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 			"task_run_id", tr.ID,
 			"error", err,
 		)
-		return
+		return false
 	}
 
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
@@ -1372,12 +1383,12 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 			"ticket_id", req.TicketID,
 			"error", err,
 		)
-		return
+		return false
 	}
 
 	if r.jobBuilder == nil {
 		r.logger.WarnContext(ctx, "no job builder configured, skipping review follow-up")
-		return
+		return false
 	}
 
 	job, err := r.jobBuilder.Build(tr.ID, engineName, spec)
@@ -1386,17 +1397,13 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 			"task_run_id", tr.ID,
 			"error", err,
 		)
-		return
+		return false
 	}
 
-	if r.k8sClient != nil {
-		if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
-			r.logger.ErrorContext(ctx, "failed to create K8s job for review follow-up",
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-			return
-		}
+	if _, err := r.createInitialJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to create K8s job for review follow-up",
+			"task_run_id", tr.ID, "error", err)
+		return false
 	}
 
 	if err := tr.Transition(taskrun.StateRunning); err != nil {
@@ -1404,22 +1411,17 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 			"task_run_id", tr.ID,
 			"error", err,
 		)
-		return
+		return false
 	}
 	tr.JobName = job.Name
+
+	tr.EngineChain = engineChain
+	r.saveTaskRunOrLog(ctx, tr)
 
 	r.mu.Lock()
 	r.taskRuns[idempotencyKey] = tr
 	r.engineChains[idempotencyKey] = engineChain
-	tr.EngineChain = engineChain
 	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save review follow-up task run after launch",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
@@ -1435,6 +1437,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		"engine", engineName,
 		"job", job.Name,
 	)
+	return false
 }
 
 // scmFor returns the appropriate SCM backend for the given URL.
@@ -1872,6 +1875,7 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 			r.mu.Unlock()
 			return fmt.Errorf("transitioning task run to failed: %w", err)
 		}
+		target.RetryCount = target.MaxRetries
 		r.mu.Unlock()
 
 		if err := r.taskRunStore.Save(ctx, target); err != nil {
@@ -1921,7 +1925,7 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 
 // resolvePreStartApproval launches the job for a task run that was held at the
 // pre-start approval gate.
-func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.TaskRun) error {
+func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.TaskRun) (launchErr error) {
 	r.mu.RLock()
 	engineChain := r.engineChains[tr.IdempotencyKey]
 	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
@@ -1944,6 +1948,14 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 		return fmt.Errorf("transitioning task run to running: %w", err)
 	}
 	r.mu.Unlock()
+
+	defer func() {
+		if launchErr != nil && tr.Claimed && tr.JobName == "" {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.failTicketClaim(ctx, tr)
+		}
+	}()
 
 	// Query episodic memory for prior knowledge relevant to this task.
 	var memoryContext string
@@ -2007,13 +2019,11 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 		return fmt.Errorf("building k8s job: %w", err)
 	}
 
-	if r.k8sClient != nil {
-		_, err = r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("creating k8s job: %w", err)
-		}
+	if _, err := r.createInitialJob(ctx, tr, job); err != nil {
+		return err
 	}
 
+	r.mu.Lock()
 	tr.JobName = job.Name
 
 	// Persist state (includes NotificationThreadRef set above).
@@ -2023,6 +2033,8 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 			"error", err,
 		)
 	}
+
+	r.mu.Unlock()
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
@@ -3646,13 +3658,13 @@ func (r *Reconciler) cleanupPodName(taskRunID string) {
 // launchTournament starts a competitive execution tournament by creating
 // multiple candidate jobs in parallel. Each candidate runs the same ticket
 // on a different engine; a judge engine later selects the best result.
-func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Ticket) error {
+func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Ticket, first *taskrun.TaskRun) error {
 	cfg := r.config.CompetitiveExecution
 	candidateCount := cfg.DefaultCandidates
 
 	// Build the ordered list of candidate engines from the selector, padding
 	// with unselected engines when the chain is shorter than candidateCount.
-	engineChain := r.engineSelector.SelectEngines(ticket)
+	engineChain := slices.Clone(first.EngineChain)
 	if len(engineChain) < candidateCount {
 		seen := make(map[string]bool, len(engineChain))
 		for _, e := range engineChain {
@@ -3668,11 +3680,6 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 		candidateCount = len(engineChain)
 	}
 	candidateEngines := engineChain[:candidateCount]
-
-	// Cache the ticket so completion handlers can access its metadata.
-	r.mu.Lock()
-	r.ticketCache[ticket.ID] = ticket
-	r.mu.Unlock()
 
 	// Query episodic memory once and share the context across all candidates.
 	var memoryContext string
@@ -3709,25 +3716,13 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 			continue
 		}
 
-		// Use the standard idempotency key for the first candidate so the
-		// per-ticket idempotency check in ProcessTicket works correctly when
-		// the ticket is polled again before the tournament completes.
-		var idempotencyKey string
-		if i == 0 {
-			idempotencyKey = fmt.Sprintf("%s-1", ticket.ID)
+		tr := first
+		if i != 0 {
+			tr = r.newTicketRun(ticket, fmt.Sprintf("%s-t%d", ticket.ID, i), []string{engineName}, "")
 		} else {
-			idempotencyKey = fmt.Sprintf("%s-t%d", ticket.ID, i)
+			tr.EngineChain = []string{engineName}
 		}
-
-		tr := taskrun.New(
-			fmt.Sprintf("tr-%s-%s-%d", ticket.ID, engineName, time.Now().UnixMilli()),
-			idempotencyKey,
-			ticket.ID,
-			engineName,
-		)
-		tr.CurrentEngine = engineName
-		tr.EngineAttempts = []string{engineName}
-		tagTaskRun(tr, usecase.NameTicketing)
+		tr.TournamentID = tournamentID
 		tr.NotificationThreadRef = tournamentThreadRef
 
 		task := engine.Task{
@@ -3781,15 +3776,10 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 			continue
 		}
 
-		if r.k8sClient != nil {
-			if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
-				r.logger.ErrorContext(ctx, "failed to create tournament candidate k8s job",
-					"engine", engineName,
-					"task_run_id", tr.ID,
-					"error", err,
-				)
-				continue
-			}
+		if _, err := r.createInitialJob(ctx, tr, job); err != nil {
+			r.logger.ErrorContext(ctx, "failed to create K8s job for tournament candidate",
+				"task_run_id", tr.ID, "error", err)
+			continue
 		}
 
 		if err := tr.Transition(taskrun.StateRunning); err != nil {
@@ -3800,6 +3790,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 			continue
 		}
 		tr.JobName = job.Name
+		r.saveTaskRunOrLog(ctx, tr)
 
 		candidateTaskRunIDs = append(candidateTaskRunIDs, tr.ID)
 		createdTaskRuns = append(createdTaskRuns, tr)

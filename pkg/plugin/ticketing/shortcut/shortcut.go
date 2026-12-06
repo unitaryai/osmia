@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/httpsafe"
@@ -30,13 +31,20 @@ var _ ticketing.Backend = (*ShortcutBackend)(nil)
 
 // scStory is the subset of the Shortcut Story response we parse.
 type scStory struct {
-	ID              int       `json:"id"`
-	Name            string    `json:"name"`
-	Description     string    `json:"description"`
-	AppURL          string    `json:"app_url"`
-	Labels          []scLabel `json:"labels"`
-	ExternalLinks   []string  `json:"external_links"`
-	WorkflowStateID int64     `json:"workflow_state_id"`
+	ID              int                  `json:"id"`
+	Name            string               `json:"name"`
+	Description     string               `json:"description"`
+	AppURL          string               `json:"app_url"`
+	Labels          []scLabel            `json:"labels"`
+	ExternalLinks   []string             `json:"external_links"`
+	WorkflowStateID int64                `json:"workflow_state_id"`
+	MovedAt         time.Time            `json:"moved_at"`
+	CustomFields    []scCustomFieldValue `json:"custom_fields"`
+}
+
+type scCustomFieldValue struct {
+	FieldID string `json:"field_id"`
+	Value   string `json:"value"`
 }
 
 // scLabel is the subset of a Shortcut label response we parse.
@@ -101,10 +109,17 @@ type ShortcutBackend struct {
 	excludeLabels       []string
 	completedStateName  string       // if set, MarkComplete moves stories here instead of the first done-type state
 	workflows           []scWorkflow // cached at Init; used for per-story state lookups
+	customFieldName     string
+	customFieldID       string
 }
 
 // Option is a functional option for configuring a ShortcutBackend.
 type Option func(*ShortcutBackend)
+
+// WithCustomField exposes a named Shortcut custom field on fetched tickets.
+func WithCustomField(name string) Option {
+	return func(b *ShortcutBackend) { b.customFieldName = name }
+}
 
 // WithBaseURL sets a custom API base URL.
 func WithBaseURL(url string) Option {
@@ -295,7 +310,34 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 		)
 	}
 
+	if b.customFieldName != "" {
+		if err := b.resolveCustomField(ctx); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+func (b *ShortcutBackend) resolveCustomField(ctx context.Context) error {
+	body, err := b.doGet(ctx, b.baseURL+"/custom-fields")
+	if err != nil {
+		return fmt.Errorf("listing Shortcut custom fields: %w", err)
+	}
+	var fields []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return fmt.Errorf("decoding Shortcut custom fields: %w", err)
+	}
+	for _, field := range fields {
+		if field.Name == b.customFieldName && field.ID != "" {
+			b.customFieldID = field.ID
+			return nil
+		}
+	}
+	return fmt.Errorf("Shortcut custom field %q not found", b.customFieldName)
 }
 
 // InProgressStateID returns zero; state resolution is now done per-story at
@@ -411,6 +453,7 @@ func (b *ShortcutBackend) resolveMemberID(ctx context.Context) error {
 // searchResponse is the wrapper returned by the Shortcut search API.
 type searchResponse struct {
 	Data []scStory `json:"data"`
+	Next string    `json:"next"`
 }
 
 // pollQuery executes a single Shortcut search query and returns the raw stories
@@ -421,16 +464,34 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 		query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
 	}
 
-	body, err := b.doGet(ctx, b.baseURL+"/search/stories?query="+url.QueryEscape(query))
-	if err != nil {
-		return nil, err
-	}
+	endpoint := b.baseURL + "/search/stories"
+	pageQuery := "query=" + url.QueryEscape(query)
+	seen := make(map[string]struct{})
+	var stories []scStory
+	for {
+		if _, repeated := seen[pageQuery]; repeated {
+			return nil, fmt.Errorf("Shortcut story search repeated a page")
+		}
+		seen[pageQuery] = struct{}{}
+		body, err := b.doGet(ctx, endpoint+"?"+pageQuery)
+		if err != nil {
+			return nil, err
+		}
+		var result searchResponse
+		if err := json.Unmarshal(body, &result); err != nil {
+			return nil, fmt.Errorf("decoding stories response: %w", err)
+		}
+		stories = append(stories, result.Data...)
+		if b.customFieldID == "" || result.Next == "" {
+			return stories, nil
+		}
 
-	var result searchResponse
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("decoding stories response: %w", err)
+		next, err := url.Parse(result.Next)
+		if err != nil || next.RawQuery == "" {
+			return nil, fmt.Errorf("invalid Shortcut story search cursor")
+		}
+		pageQuery = next.RawQuery
 	}
-	return result.Data, nil
 }
 
 // PollReadyTickets searches for stories matching every configured workflow
@@ -512,26 +573,39 @@ func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Tic
 			continue
 		}
 
-		labels := make([]string, 0, len(story.Labels))
-		for _, l := range story.Labels {
-			labels = append(labels, l.Name)
-		}
-
-		repoURL := repoURLFromLinks(story.ExternalLinks)
-
-		tickets = append(tickets, ticketing.Ticket{
-			ID:          strconv.Itoa(story.ID),
-			Title:       story.Name,
-			Description: story.Description,
-			TicketType:  "story",
-			Labels:      labels,
-			ExternalURL: story.AppURL,
-			RepoURL:     repoURL,
-		})
+		tickets = append(tickets, b.storyTicket(story))
 	}
 
 	b.logger.Info("polled ready tickets", "count", len(tickets))
 	return tickets, nil
+}
+
+// FetchTicket returns the full story behind a Shortcut webhook or follow-up.
+func (b *ShortcutBackend) FetchTicket(ctx context.Context, ticketID string) (ticketing.Ticket, error) {
+	story, err := b.fetchStory(ctx, ticketID)
+	if err != nil {
+		return ticketing.Ticket{}, err
+	}
+	return b.storyTicket(story), nil
+}
+
+func (b *ShortcutBackend) storyTicket(story scStory) ticketing.Ticket {
+	labels := make([]string, 0, len(story.Labels))
+	for _, label := range story.Labels {
+		labels = append(labels, label.Name)
+	}
+	ticket := ticketing.Ticket{
+		ID: strconv.Itoa(story.ID), Title: story.Name, Description: story.Description,
+		TicketType: "story", Labels: labels, ExternalURL: story.AppURL,
+		RepoURL: repoURLFromLinks(story.ExternalLinks), ReadyAt: story.MovedAt,
+	}
+	for _, field := range story.CustomFields {
+		if b.customFieldID != "" && field.FieldID == b.customFieldID {
+			ticket.CustomFields = map[string]string{b.customFieldName: field.Value}
+			break
+		}
+	}
+	return ticket
 }
 
 // hasExcludedLabel returns true if any of the story's labels appear in the
@@ -548,13 +622,9 @@ func hasExcludedLabel(storyLabels []scLabel, excludeSet map[string]struct{}) boo
 // storyWorkflow fetches the story and returns the workflow it currently belongs
 // to by matching its workflow_state_id against the cached workflows.
 func (b *ShortcutBackend) storyWorkflow(ctx context.Context, ticketID string) (*scWorkflow, error) {
-	body, err := b.doGet(ctx, fmt.Sprintf("%s/stories/%s", b.baseURL, ticketID))
+	story, err := b.fetchStory(ctx, ticketID)
 	if err != nil {
-		return nil, fmt.Errorf("fetching story %s: %w", ticketID, err)
-	}
-	var story scStory
-	if err := json.Unmarshal(body, &story); err != nil {
-		return nil, fmt.Errorf("decoding story %s: %w", ticketID, err)
+		return nil, err
 	}
 	for i := range b.workflows {
 		for _, s := range b.workflows[i].States {
@@ -564,6 +634,18 @@ func (b *ShortcutBackend) storyWorkflow(ctx context.Context, ticketID string) (*
 		}
 	}
 	return nil, fmt.Errorf("no cached workflow contains state ID %d (story %s)", story.WorkflowStateID, ticketID)
+}
+
+func (b *ShortcutBackend) fetchStory(ctx context.Context, ticketID string) (scStory, error) {
+	body, err := b.doGet(ctx, b.baseURL+"/stories/"+url.PathEscape(ticketID))
+	if err != nil {
+		return scStory{}, fmt.Errorf("fetching story %s: %w", ticketID, err)
+	}
+	var story scStory
+	if err := json.Unmarshal(body, &story); err != nil {
+		return scStory{}, fmt.Errorf("decoding story %s: %w", ticketID, err)
+	}
+	return story, nil
 }
 
 // findStateInWorkflow returns the ID of the first state in wf whose name

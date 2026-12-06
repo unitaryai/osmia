@@ -18,6 +18,7 @@ type Config struct {
 	Engines              EnginesConfig              `yaml:"engines"`
 	Execution            ExecutionConfig            `yaml:"execution"`
 	GuardRails           GuardRailsConfig           `yaml:"guardrails"`
+	Concurrency          ConcurrencyConfig          `yaml:"concurrency"`
 	PluginHealth         PluginHealthConfig         `yaml:"plugin_health"`
 	QualityGate          QualityGateConfig          `yaml:"quality_gate"`
 	Tenancy              TenancyConfig              `yaml:"tenancy"`
@@ -636,6 +637,16 @@ type AgentTeamsConfig struct {
 	Mode          string `yaml:"mode"` // "in-process" (default) or "tmux"
 	MaxTeammates  int    `yaml:"max_teammates"`
 	TeammateModel string `yaml:"teammate_model"` // e.g. "sonnet", "claude-sonnet-4-6"
+}
+
+// ConcurrencyConfig configures per-key ticket admission.
+type ConcurrencyConfig struct {
+	KeyFrom *ConcurrencyKeySource `yaml:"key_from"`
+}
+
+// ConcurrencyKeySource selects a Shortcut custom field by name.
+type ConcurrencyKeySource struct {
+	CustomField string `yaml:"custom_field"`
 }
 
 // GuardRailsConfig configures controller-level safety boundaries.

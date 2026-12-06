@@ -92,6 +92,45 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	return nil
 }
 
+// Claim inserts the admission record in a single SQLite write statement.
+func (s *SQLiteStore) Claim(ctx context.Context, tr *TaskRun, maxActive int) (bool, error) {
+	claim := *tr
+	claim.Claimed = true
+	content, err := json.Marshal(&claim)
+	if err != nil {
+		return false, fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
+	}
+
+	result, err := s.db.ExecContext(ctx, `
+		WITH active AS (
+			SELECT ticket_id, content_json FROM task_runs
+			WHERE state NOT IN ('Succeeded', 'TimedOut')
+			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
+			  AND (state != 'Queued' OR json_extract(content_json, '$.claimed') = 1)
+		)
+		INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE (SELECT COUNT(*) FROM active) < ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM active
+			WHERE COALESCE(NULLIF(json_extract(content_json, '$.parent_ticket_id'), ''), ticket_id) = ?
+			   OR (? != '' AND json_extract(content_json, '$.concurrency_key') = ?)
+		  )
+		ON CONFLICT(id) DO NOTHING`,
+		tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
+		tr.CreatedAt.UTC().Format(time.RFC3339), tr.UpdatedAt.UTC().Format(time.RFC3339),
+		maxActive, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
+	if err != nil {
+		return false, fmt.Errorf("claiming task run %q: %w", tr.ID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("checking claim for task run %q: %w", tr.ID, err)
+	}
+	tr.Claimed = rows == 1
+	return tr.Claimed, nil
+}
+
 // Save persists a TaskRun by upserting its row, keyed by ID.
 func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
 	if tr == nil {

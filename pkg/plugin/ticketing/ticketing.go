@@ -6,6 +6,7 @@ package ticketing
 
 import (
 	"context"
+	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 )
@@ -16,14 +17,21 @@ const InterfaceVersion = 1
 
 // Ticket represents a unit of work retrieved from a ticketing backend.
 type Ticket struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	Description string         `json:"description,omitempty"`
-	TicketType  string         `json:"ticket_type"`
-	Labels      []string       `json:"labels"`
-	RepoURL     string         `json:"repo_url,omitempty"`
-	ExternalURL string         `json:"external_url"`
-	Raw         map[string]any `json:"raw"` // Original ticket data from the backend
+	ID           string            `json:"id"`
+	Title        string            `json:"title"`
+	Description  string            `json:"description,omitempty"`
+	TicketType   string            `json:"ticket_type"`
+	Labels       []string          `json:"labels"`
+	RepoURL      string            `json:"repo_url,omitempty"`
+	ExternalURL  string            `json:"external_url"`
+	CustomFields map[string]string `json:"custom_fields,omitempty"`
+	ReadyAt      time.Time         `json:"ready_at,omitzero"`
+	Raw          map[string]any    `json:"raw"` // Original ticket data from the backend
+}
+
+// TicketFetcher retrieves a full ticket when an event only contains its ID.
+type TicketFetcher interface {
+	FetchTicket(ctx context.Context, ticketID string) (Ticket, error)
 }
 
 // Backend is the interface that ticketing backends must implement.

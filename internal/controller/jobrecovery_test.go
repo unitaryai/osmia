@@ -315,7 +315,7 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	)
 	ticket := ticketing.Ticket{ID: "TICKET-T", Title: "Pick the best fix", RepoURL: "https://github.com/org/repo"}
 
-	require.NoError(t, r.launchTournament(ctx, ticket))
+	require.NoError(t, r.ProcessTicket(ctx, ticket))
 	runs, err := store.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, runs, 2)

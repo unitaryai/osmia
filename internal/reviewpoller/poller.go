@@ -143,6 +143,16 @@ func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	return out
 }
 
+// RequeueFollowUps keeps deferred requests ahead of newly discovered work.
+func (p *Poller) RequeueFollowUps(requests []FollowUpRequest) {
+	if len(requests) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.followUps = append(requests, p.followUps...)
+}
+
 // Start runs the polling loop in the current goroutine until ctx is cancelled.
 // It should be called as a background goroutine: go poller.Start(ctx).
 func (p *Poller) Start(ctx context.Context) {

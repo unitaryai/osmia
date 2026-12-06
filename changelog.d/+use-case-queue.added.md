@@ -1,0 +1,1 @@
+Osmia claims each story before starting a Job across polling, webhooks and review follow-ups. Set `concurrency.key_from.custom_field` to a Shortcut field name such as `Use Case` to run one story per field value at a time. Stories waiting for that value are picked up on later polls in ready order. Stories with an empty field are skipped.

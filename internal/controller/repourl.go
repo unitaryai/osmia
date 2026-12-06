@@ -5,10 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
-	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -63,36 +61,22 @@ func (r *Reconciler) resolveRepoURL(ctx context.Context, ticket *ticketing.Ticke
 // URL is received the ticket cache is updated and processing resumes via
 // resumeAfterRepoURL. This method returns immediately so ProcessTicket
 // does not block the reconcile loop.
-func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Ticket, idempotencyKey string, engineChain []string) error {
-	engineName := engineChain[0]
-	tr := taskrun.New(
-		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
-		idempotencyKey,
-		ticket.ID,
-		engineName,
-	)
-	tr.CurrentEngine = engineName
-	tr.EngineAttempts = []string{engineName}
-	tagTaskRun(tr, usecase.NameTicketing)
-
+func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Ticket, tr *taskrun.TaskRun) error {
 	if err := tr.Transition(taskrun.StateNeedsHuman); err != nil {
 		return fmt.Errorf("transitioning to NeedsHuman: %w", err)
 	}
 	tr.HumanQuestion = "provide repository URL"
 	tr.ApprovalGateType = "missing_repo_url"
 
-	r.mu.Lock()
-	r.taskRuns[idempotencyKey] = tr
-	r.engineChains[idempotencyKey] = engineChain
-	tr.EngineChain = engineChain
-	r.mu.Unlock()
-
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after repo URL gate",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
+		return fmt.Errorf("saving repository URL request: %w", err)
 	}
+
+	r.mu.Lock()
+	r.ticketCache[ticket.ID] = ticket
+	r.taskRuns[tr.IdempotencyKey] = tr
+	r.engineChains[tr.IdempotencyKey] = tr.EngineChain
+	r.mu.Unlock()
 
 	// Post a notification to get a thread reference, then start polling
 	// in that thread so the question lands in the right place.

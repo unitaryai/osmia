@@ -59,6 +59,8 @@ type TaskRun struct {
 	ID             string   `json:"id"`
 	IdempotencyKey string   `json:"idempotency_key"`
 	TicketID       string   `json:"ticket_id"`
+	ConcurrencyKey string   `json:"concurrency_key,omitempty"`
+	Claimed        bool     `json:"claimed,omitempty"`
 	Engine         string   `json:"engine"`
 	CurrentEngine  string   `json:"current_engine"`
 	EngineAttempts []string `json:"engine_attempts,omitempty"`

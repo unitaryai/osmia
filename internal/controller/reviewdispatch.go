@@ -81,7 +81,7 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 		return false, true, err
 	}
 	if claim.Exhausted != nil {
-		// Older runs may already have spent the budget under the current limit.
+		// The current limit can be lower than the limit used to claim earlier revisions.
 		if !claim.Exhausted.ReviewBudgetExhausted {
 			claim.Exhausted.ReviewBudgetExhausted = true
 			if err := r.taskRunStore.Save(ctx, claim.Exhausted); err != nil {

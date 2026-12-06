@@ -157,11 +157,7 @@ type TaskRun struct {
 	ReviewBudgetMRNotified     bool `json:"review_budget_mr_notified,omitempty"`
 	ReviewBudgetTicketNotified bool `json:"review_budget_ticket_notified,omitempty"`
 
-	// TicketTitle, TicketDescription, TicketLabels and RepoURL record the ticket this run
-	// was launched for. The review poller needs them to follow up on the
-	// PR/MR the run opens, and the only other copy is the controller's
-	// in-memory ticket cache, which a restart empties. Persisting them here
-	// lets review monitoring resume after a restart.
+	// Persist the originating ticket metadata so review follow-ups keep their profile after recovery.
 	TicketTitle       string   `json:"ticket_title,omitempty"`
 	TicketDescription string   `json:"ticket_description,omitempty"`
 	TicketLabels      []string `json:"ticket_labels,omitempty"`

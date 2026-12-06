@@ -182,10 +182,7 @@ func KubernetesCommand(spec *engine.ExecutionSpec) []string {
 	return command
 }
 
-// SecretKeyRefEnvVars converts a map of secret key references into Kubernetes
-// EnvVar entries using valueFrom.secretKeyRef. This allows an env var name to
-// be mapped to a specific key inside a named Secret, without mounting the
-// entire secret via envFrom.
+// SecretKeyRefEnvVars exposes individual Secret keys under the requested names.
 func SecretKeyRefEnvVars(refs map[string]engine.SecretKeyRef) []corev1.EnvVar {
 	if len(refs) == 0 {
 		return nil

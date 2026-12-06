@@ -85,11 +85,8 @@ type ReviewResponseConfig struct {
 	// so that actionable review feedback is not lost. Merged with built-in
 	// defaults (e.g. "osmia", "dependabot"). Case-insensitive.
 	IgnoreSummaryAuthors []string `yaml:"ignore_summary_authors,omitempty"`
-	// FixFailedPipelines makes Osmia start a follow-up job when the CI
-	// pipeline on a pull request it opened fails, passing the failed jobs and
-	// the end of their logs. Pipeline-only jobs leave the revision budget unchanged.
-	// Needs an SCM backend that reports pipeline status (GitHub and
-	// GitLab do). Default: false.
+	// FixFailedPipelines passes failed jobs and log tails to a follow-up.
+	// It requires SCM pipeline support. Pipeline-only jobs leave the revision budget unchanged.
 	FixFailedPipelines bool `yaml:"fix_failed_pipelines"`
 }
 
@@ -330,17 +327,6 @@ func (e EnginesConfig) DefaultChain() []string {
 		first = claudeCodeEngine
 	}
 	return append([]string{first}, e.FallbackEngines...)
-}
-
-// PromptEngineChain selects available engines that accept role-specific prompts.
-func PromptEngineChain(names []string, available func(string) bool) []string {
-	var eligible []string
-	for _, name := range names {
-		if name != command.Name && available(name) {
-			eligible = append(eligible, name)
-		}
-	}
-	return eligible
 }
 
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {
@@ -915,28 +901,9 @@ type TranscriptConfig struct {
 	Prefix  string `yaml:"prefix,omitempty"` // key prefix for s3/gcs
 }
 
-// Load reads and parses a Osmia configuration file from the given path.
-// It returns an error if the file cannot be read, parsed, or fails validation.
-//
-// Environment variable references of the form ${VAR} or $VAR in string
-// values are expanded against the process environment before parsing.
-// This allows operators to inject secrets from Kubernetes Secrets (via the
-// chart's env/envFrom values) without baking them into the ArgoCD-tracked
-// configuration. Unset variables expand to empty strings per os.ExpandEnv
-// semantics. The Kubernetes escape $$(NAME) is preserved.
-//
-// Important: wrap every reference in YAML double quotes. Substitution
-// happens on the raw bytes before YAML parsing, so a substituted value
-// containing YAML-significant characters can otherwise be misinterpreted:
-// a value with " # " is silently truncated at the comment marker, and a
-// value containing a newline can structurally inject extra YAML keys.
-// Double-quoted scalars suppress comment parsing and contain the value
-// safely:
-//
-//	webhook:
-//	  generic:
-//	    secret: "${INCIDENT_IO_WEBHOOK_SECRET}"   # safe
-//	    secret: ${INCIDENT_IO_WEBHOOK_SECRET}     # unsafe — do not use
+// Load reads and validates YAML, expanding $VAR and ${VAR} before parsing.
+// Double-quote references in YAML because expanded values can affect parsing. Unset variables
+// expand to empty strings. The Kubernetes escape $$(NAME) is preserved.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

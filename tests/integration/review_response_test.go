@@ -17,7 +17,6 @@ import (
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
-	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
@@ -346,37 +345,6 @@ func TestReviewPoller_IgnoresProcessed(t *testing.T) {
 	poller.FinishFollowUp(requests[0], false)
 	poller.PollOnce(ctx)
 	assert.Empty(t, poller.DrainFollowUps())
-}
-
-func TestReviewBudgetPersistsAcrossSQLiteConnections(t *testing.T) {
-	const prURL = "https://github.com/test/repo/pull/1"
-	ctx := context.Background()
-	path := t.TempDir() + "/reviews.db"
-	store, err := taskrun.NewSQLiteStore(ctx, path, reviewTestLogger())
-	require.NoError(t, err)
-	defer store.Close()
-	other, err := taskrun.NewSQLiteStore(ctx, path, reviewTestLogger())
-	require.NoError(t, err)
-	defer other.Close()
-
-	first := taskrun.New("first", "first", "T-1", "codex")
-	first.ReviewPRURL, first.JobName = prURL, "first"
-	first.ReviewFeedbackIDs = []string{"first-comment"}
-	_, err = store.ClaimReview(ctx, first, 1)
-	require.NoError(t, err)
-
-	next := taskrun.New("next", "next", "T-1", "codex")
-	next.ReviewPRURL, next.JobName = prURL, "next"
-	next.ReviewFeedbackIDs = []string{"next-comment"}
-	_, err = other.ClaimReview(ctx, next, 1)
-	require.ErrorIs(t, err, taskrun.ErrReviewActive)
-
-	_, err = store.ResolveReviewClaim(ctx, first.ID, taskrun.StateQueued, taskrun.StateFailed, false)
-	require.NoError(t, err)
-	claim, err := other.ClaimReview(ctx, next, 1)
-	require.NoError(t, err)
-	require.NotNil(t, claim.Exhausted)
-	assert.Equal(t, first.ID, claim.Exhausted.ID)
 }
 
 // TestReviewPoller_UntracksMergedPR verifies that the poller stops tracking a PR

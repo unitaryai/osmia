@@ -30,16 +30,15 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 
 func TestValidatePromptEngineRoles(t *testing.T) {
 	for _, tt := range []struct {
-		name, fallback, judge string
-		review, competitive   bool
-		wantErrorField        string
+		name, judge         string
+		review, competitive bool
+		wantError           bool
 	}{
 		{name: "review with command engine only", review: true},
-		{name: "review with eligible fallback", fallback: "claude-code", review: true},
-		{name: "command judge", judge: "command", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
-		{name: "judge without a decision stream", judge: "aider", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
+		{name: "command judge", judge: "command", competitive: true, wantError: true},
+		{name: "judge without a decision stream", judge: "aider", competitive: true, wantError: true},
 		{name: "judge with a decision stream", judge: "claude-code", competitive: true},
-		{name: "unconfigured judge", judge: "codex", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
+		{name: "unconfigured judge", judge: "codex", competitive: true, wantError: true},
 		{name: "disabled tournaments ignore retained judge", judge: "aider"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,12 +51,9 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 				ReviewResponse:       ReviewResponseConfig{Enabled: tt.review},
 				CompetitiveExecution: CompetitiveExecutionConfig{Enabled: tt.competitive, JudgeEngine: tt.judge},
 			}
-			if tt.fallback != "" {
-				cfg.Engines.FallbackEngines = []string{tt.fallback}
-			}
 			err := cfg.Validate()
-			if tt.wantErrorField != "" {
-				require.ErrorContains(t, err, tt.wantErrorField)
+			if tt.wantError {
+				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
 			}

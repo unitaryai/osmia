@@ -647,7 +647,6 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	return b.String(), nil
 }
 
-// quoteGitBranch keeps a Git ref literal in the sample shell commands.
 func quoteGitBranch(branch string) string {
 	return "'" + strings.ReplaceAll(branch, "'", "'\"'\"'") + "'"
 }

@@ -2406,7 +2406,6 @@ func (r *Reconciler) streamFormatFor(engineName string) (*adapters.Format, bool)
 	return adapters.ForEngine(eng)
 }
 
-// engineEmitsStream reports whether Osmia can read the engine’s logs as events.
 func (r *Reconciler) engineEmitsStream(engineName string) bool {
 	_, ok := r.streamFormatFor(engineName)
 	return ok
@@ -2634,7 +2633,6 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 	)
 }
 
-// resolveAgentPod looks up the pod created by the named K8s Job.
 // It polls until the agent container has started (i.e., is Running or
 // Terminated) or the context is cancelled, using exponential backoff
 // starting at 2 s and capped at 30 s. Waiting for the container to start
@@ -2685,7 +2683,6 @@ func (r *Reconciler) resolveAgentPod(ctx context.Context, jobName string) (*core
 	}
 }
 
-// startedAgentPod returns the first pod whose agent is running or finished.
 func startedAgentPod(pods []corev1.Pod) *corev1.Pod {
 	for i := range pods {
 		for _, cs := range pods[i].Status.ContainerStatuses {
@@ -3569,20 +3566,26 @@ func (r *Reconciler) cleanupPodName(taskRunID string) {
 	r.mu.Unlock()
 }
 
+func (r *Reconciler) tournamentJudge(configured string) (string, bool) {
+	if configured != "" {
+		return configured, configured != command.Name && r.hasEngine(configured)
+	}
+	for _, name := range slices.Sorted(maps.Keys(r.engines)) {
+		if name != command.Name && r.engineEmitsStream(name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // launchTournament starts a competitive execution tournament by creating
 // multiple candidate jobs in parallel. Each candidate runs the same ticket
 // on a different engine; a judge engine later selects the best result.
 func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Ticket) error {
 	cfg := r.config.CompetitiveExecution
 	candidateCount := cfg.DefaultCandidates
-	judges := []string{cfg.JudgeEngine}
-	judgeAvailable := r.hasEngine
-	if cfg.JudgeEngine == "" {
-		judges = slices.Sorted(maps.Keys(r.engines))
-		judgeAvailable = r.engineEmitsStream
-	}
-	judgeChain := config.PromptEngineChain(judges, judgeAvailable)
-	if len(judgeChain) == 0 {
+	judge, ok := r.tournamentJudge(cfg.JudgeEngine)
+	if !ok {
 		return fmt.Errorf("no eligible judge engine for tournament")
 	}
 
@@ -3749,7 +3752,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	tournamentCfg := tournament.TournamentConfig{
 		CandidateCount:            len(candidateTaskRunIDs),
 		CandidateEngines:          candidateEngines,
-		JudgeEngine:               judgeChain[0],
+		JudgeEngine:               judge,
 		EarlyTerminationThreshold: cfg.EarlyTerminationThreshold,
 		MaxConcurrentTournaments:  cfg.MaxConcurrentTournaments,
 	}

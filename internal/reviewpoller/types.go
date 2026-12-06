@@ -51,11 +51,7 @@ type TrackedPR struct {
 	ProcessedIDs map[string]bool
 	// RegisteredAt is when this PR was first registered for monitoring.
 	RegisteredAt time.Time
-	// IgnoreBefore, when set, marks every comment created before it as
-	// already handled. It is set only for a PR restored after a controller
-	// restart, because ProcessedIDs lives in memory and is lost with it;
-	// without this every comment on the PR would be classified afresh and
-	// ones already addressed would spawn duplicate follow-up jobs.
+	// IgnoreBefore guards against replaying feedback already handled before recovery.
 	IgnoreBefore time.Time
 	// LastFollowUpAt is when the most recent follow-up was launched.
 	// A pipeline that failed before it is not acted on: the
@@ -97,7 +93,7 @@ type RestoredPR struct {
 // pipeline, is found on a tracked PR. The controller drains these and
 // submits new K8s Jobs.
 type FollowUpRequest struct {
-	// EngineName is set by the controller after verifying the origin and rendered input.
+	// EngineName identifies the verified origin engine.
 	EngineName string
 	// SourceRepoURL is the SCM-reported repository that owns BranchName.
 	SourceRepoURL string
@@ -115,8 +111,6 @@ type FollowUpRequest struct {
 	OriginalDescription string
 	// Labels are the verified origin run’s ticket labels used for profile selection.
 	Labels []string
-	// RepoURL is the repository URL.
-	RepoURL string
 	// Comments is the set of actionable comments that triggered this follow-up.
 	// Multiple comments from a single poll are batched into one request.
 	Comments []ClassifiedComment

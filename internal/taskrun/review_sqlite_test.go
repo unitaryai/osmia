@@ -16,10 +16,10 @@ func TestSQLiteReviewClaimSerialisesCompetingTransactions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "review.db")
 	first, err := NewSQLiteStore(ctx, path, testLogger())
 	require.NoError(t, err)
-	defer first.Close()
+	t.Cleanup(func() { _ = first.Close() })
 	second, err := NewSQLiteStore(ctx, path, testLogger())
 	require.NoError(t, err)
-	defer second.Close()
+	t.Cleanup(func() { _ = second.Close() })
 
 	start := make(chan struct{})
 	outcomes := make(chan error, 2)
@@ -59,14 +59,14 @@ func TestSQLiteReviewNoticeRestartsOnlyUndeliveredDestination(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "review.db")
 	first, err := NewSQLiteStore(ctx, path, testLogger())
 	require.NoError(t, err)
-	defer first.Close()
+	t.Cleanup(func() { _ = first.Close() })
 	second, err := NewSQLiteStore(ctx, path, testLogger())
 	require.NoError(t, err)
-	defer second.Close()
+	t.Cleanup(func() { _ = second.Close() })
 
 	observer, err := NewSQLiteStore(ctx, path, testLogger())
 	require.NoError(t, err)
-	defer observer.Close()
+	t.Cleanup(func() { _ = observer.Close() })
 	posts := map[string]int{}
 	post := func(destination string, postErr error) func(context.Context) error {
 		return func(ctx context.Context) error {
@@ -83,10 +83,7 @@ func TestSQLiteReviewNoticeRestartsOnlyUndeliveredDestination(t *testing.T) {
 	require.ErrorIs(t, first.DeliverReviewNotice(ctx, "mr", "ticket", false, post("ticket", lost)), lost)
 	require.NoError(t, first.Close())
 
-	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "merge_request", false, func(context.Context) error {
-		t.Fatal("delivered MR notice was repeated")
-		return nil
-	}))
+	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "merge_request", false, post("merge_request", nil)))
 	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "ticket", false, post("ticket", nil)))
 	assert.Equal(t, map[string]int{"merge_request": 1, "ticket": 2}, posts)
 }

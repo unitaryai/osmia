@@ -30,14 +30,13 @@ var (
 )
 
 func (r *Reconciler) validateReviewFollowUp(ctx context.Context, req *reviewpoller.FollowUpRequest) (retry bool, err error) {
-	verified := *req
-	verified.EngineName, err = r.bindReviewOrigin(ctx, &verified)
+	engineName, err := r.bindReviewOrigin(ctx, req)
 	if err != nil {
 		return errors.Is(err, errReviewBranchUnavailable) || errors.Is(err, errReviewRepoUnavailable) ||
 			errors.Is(err, errReviewStoreUnavailable), err
 	}
 
-	*req = verified
+	req.EngineName = engineName
 	return false, nil
 }
 
@@ -113,7 +112,6 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	req.OriginalTitle = origin.TicketTitle
 	req.OriginalDescription = origin.TicketDescription
 	req.Labels = slices.Clone(origin.TicketLabels)
-	req.RepoURL = origin.RepoURL
 	return engineName, nil
 }
 
@@ -139,9 +137,6 @@ func reviewEngineForRun(tr *taskrun.TaskRun, matchesResult bool, reportedEngine 
 
 func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.FollowUpRequest) (*taskrun.TaskRun, *batchv1.Job, error) {
 	engineName := req.EngineName
-	if engineName == "" {
-		return nil, nil, fmt.Errorf("review follow-up has no verified engine")
-	}
 	if r.jobBuilder == nil {
 		return nil, nil, fmt.Errorf("no job builder configured")
 	}

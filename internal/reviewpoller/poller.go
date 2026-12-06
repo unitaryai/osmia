@@ -163,12 +163,7 @@ func (p *Poller) FinishFollowUp(req FollowUpRequest, retry bool) {
 		return
 	}
 	if !retry {
-		for _, comment := range req.Comments {
-			pr.ProcessedIDs[comment.ID] = true
-		}
-		if req.FailedPipeline != nil {
-			pr.HandledPipelineID = req.FailedPipeline.ID
-		}
+		markFeedbackProcessed(pr, req)
 	}
 	pr.pending = false
 }
@@ -301,7 +296,6 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		TicketID:            pr.TicketID,
 		OriginalTitle:       pr.OriginalTitle,
 		OriginalDescription: pr.OriginalDescription,
-		RepoURL:             pr.RepoURL,
 		Comments:            actionable,
 		FailedPipeline:      pipeline,
 	}
@@ -338,8 +332,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 	)
 }
 
-// actionableComments handles ignored comments and returns eligible ones.
-// The caller marks eligible comments once it decides how to handle the batch.
+// Keep actionable comments eligible until their dispatch outcome is known.
 func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, prURL string, pr *TrackedPR) ([]ClassifiedComment, error) {
 	comments, err := backend.ListReviewComments(ctx, prURL)
 	if err != nil {
@@ -458,19 +451,17 @@ func (p *Poller) failedPipeline(ctx context.Context, backend scm.Backend, prURL 
 }
 
 func (p *Poller) markDeclinedBatch(pr *TrackedPR, req FollowUpRequest) {
-	p.markActionableProcessed(pr, req.Comments)
-	if req.FailedPipeline != nil {
-		p.mu.Lock()
-		pr.HandledPipelineID = req.FailedPipeline.ID
-		p.mu.Unlock()
-	}
-}
-
-func (p *Poller) markActionableProcessed(pr *TrackedPR, comments []ClassifiedComment) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, comment := range comments {
+	markFeedbackProcessed(pr, req)
+}
+
+func markFeedbackProcessed(pr *TrackedPR, req FollowUpRequest) {
+	for _, comment := range req.Comments {
 		pr.ProcessedIDs[comment.ID] = true
+	}
+	if req.FailedPipeline != nil {
+		pr.HandledPipelineID = req.FailedPipeline.ID
 	}
 }
 
@@ -550,27 +541,20 @@ func (p *Poller) scmFor(repoURL string) (scm.Backend, error) {
 
 // Description renders the original description with the review feedback.
 func (req FollowUpRequest) Description() string {
-	return buildEnrichedDescription(req.OriginalDescription, req.Comments, req.FailedPipeline)
-}
-
-// buildEnrichedDescription constructs the follow-up task description: the
-// original ticket description, then the failed pipeline and the review
-// comments that triggered the follow-up.
-func buildEnrichedDescription(originalDescription string, comments []ClassifiedComment, pipeline *scm.Pipeline) string {
 	var sb strings.Builder
-	sb.WriteString(originalDescription)
+	sb.WriteString(req.OriginalDescription)
 
-	if pipeline != nil {
-		writeFailedPipeline(&sb, pipeline)
+	if req.FailedPipeline != nil {
+		writeFailedPipeline(&sb, req.FailedPipeline)
 	}
-	if len(comments) > 0 {
-		writeReviewComments(&sb, comments)
+	if len(req.Comments) > 0 {
+		writeReviewComments(&sb, req.Comments)
 	}
 
 	switch {
-	case pipeline != nil && len(comments) > 0:
+	case req.FailedPipeline != nil && len(req.Comments) > 0:
 		sb.WriteString("\nPlease fix the failing CI jobs and address all of the above review comments.")
-	case pipeline != nil:
+	case req.FailedPipeline != nil:
 		sb.WriteString("\nPlease fix the failing CI jobs above, then push to the same branch.")
 	default:
 		sb.WriteString("\nPlease address all of the above review comments.")

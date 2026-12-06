@@ -21,7 +21,7 @@ func (s *SQLiteStore) ClaimReview(ctx context.Context, run *TaskRun, limit int) 
 	if err != nil {
 		return ReviewClaim{}, fmt.Errorf("beginning revision claim: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, "SELECT content_json FROM task_runs WHERE json_extract(content_json, '$.review_pr_url') = ?", run.ReviewPRURL)
 	if err != nil {
@@ -60,7 +60,7 @@ func (s *SQLiteStore) ResolveReviewClaim(ctx context.Context, id string, from, s
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var data []byte
 	err = tx.QueryRowContext(ctx, "SELECT content_json FROM task_runs WHERE id = ? AND state = ?", id, from).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -93,7 +93,7 @@ func (s *SQLiteStore) DeliverReviewNotice(ctx context.Context, prURL, destinatio
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := tx.QueryRowContext(ctx, "SELECT delivered FROM review_budget_notices WHERE pr_url = ? AND destination = ?", prURL, destination).Scan(&delivered); err != nil {
 		return err
 	}

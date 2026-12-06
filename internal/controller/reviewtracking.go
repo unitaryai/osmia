@@ -81,8 +81,7 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	)
 }
 
-// reviewTrackingFromTaskRuns resumes recent MRs and restores the feedback
-// already delivered. Older runs only have a creation time as a watermark.
+// A watermark prevents replay when an attempt lacks exact feedback IDs.
 func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []reviewpoller.RestoredPR {
 	origins := make(map[string]*taskrun.TaskRun)
 	legacyWatermarks := make(map[string]time.Time)

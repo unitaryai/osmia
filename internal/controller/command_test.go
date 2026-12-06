@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,10 +38,19 @@ const (
 func TestCommandJobCompletion(t *testing.T) {
 	const missingResult = "final result"
 	const unknownPod = "terminal pod"
+	const mergeRequestURL = "https://gitlab.com/team/repo/-/merge_requests/42"
+	published := &engine.TaskResult{
+		Summary:         "bob fix (abcdef123456)\n\n" + mergeRequestURL,
+		BranchName:      "tool/check",
+		MergeRequestURL: mergeRequestURL,
+	}
+	shadow := &engine.TaskResult{Summary: "bob fix (abcdef123456)\n\nSession-reported outcome\n\nFixed the bug."}
 	tests := []struct {
 		name        string
 		log         string
+		scenario    string
 		wantReason  string
+		wantResult  *engine.TaskResult
 		legacy      bool
 		jobFailed   bool
 		otherName   bool
@@ -48,6 +59,13 @@ func TestCommandJobCompletion(t *testing.T) {
 		wantRetry   bool
 		canFallback bool
 	}{
+		{scenario: "bob_published", wantResult: published},
+		{scenario: "bob_shadow_diff", wantResult: shadow},
+		{scenario: "bob_shadow_stat", wantResult: shadow},
+		{scenario: "bob_admission_refused", wantReason: "agent reported failure: admission_refused"},
+		{scenario: "bob_no_result", wantReason: missingResult},
+		{scenario: "bob_malformed_result", wantReason: missingResult},
+		{scenario: "bob_published_nonzero", jobFailed: true, wantReason: "job exited"},
 		{name: "invalid result", log: `{"type":"result","success":true,"summary":null}`, wantReason: missingResult},
 		{name: "command format under another engine name still requires the final line", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantReason: missingResult, otherName: true, canFallback: true},
 		{name: "reported failure", log: `{"type":"result","success":false,"summary":"check failed"}`, wantReason: "check failed"},
@@ -66,9 +84,24 @@ func TestCommandJobCompletion(t *testing.T) {
 		{name: "legacy engine without result", legacy: true},
 	}
 
+	fakeAgent := filepath.Join(t.TempDir(), "fake-agent")
+	build := exec.Command("go", "build", "-o", fakeAgent, ".")
+	build.Dir = "../../hack/fake-agent"
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		name := tt.name
+		if tt.scenario != "" {
+			name = tt.scenario
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
+			log, jobFailed := tt.log, tt.jobFailed
+			if tt.scenario != "" {
+				log, jobFailed = fakeAgentOutcome(t, fakeAgent, tt.scenario)
+				require.Equal(t, tt.jobFailed, jobFailed)
+			}
 			tb := newMockTicketing(nil)
 			var eng engine.ExecutionEngine = commandEngine()
 			if tt.legacy {
@@ -85,13 +118,13 @@ func TestCommandJobCompletion(t *testing.T) {
 					pods := tt.pods
 					if pods == "" {
 						pods = ownedCommandPod
-						if tt.jobFailed {
+						if jobFailed {
 							pods = strings.Replace(pods, "Succeeded", "Failed", 1)
 						}
 					}
 					body = `{"kind":"PodList","apiVersion":"v1","items":[` + pods + `]}`
 				case "/api/v1/namespaces/test-ns/pods/tool-pod/log":
-					contentType, body = "text/plain", tt.log
+					contentType, body = "text/plain", log
 					if strings.Contains(tt.pods, "replacement-pod") {
 						body = `{"type":"result","success":true,"summary":"earlier pod"}`
 					}
@@ -99,7 +132,7 @@ func TestCommandJobCompletion(t *testing.T) {
 					contentType, body = "text/plain", commandSuccessLog
 				case "/apis/batch/v1/namespaces/test-ns/jobs/tool-job":
 					condition := "Complete"
-					if tt.jobFailed {
+					if jobFailed {
 						condition = "Failed"
 					}
 					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
@@ -124,7 +157,7 @@ func TestCommandJobCompletion(t *testing.T) {
 				r.engineChains[tr.IdempotencyKey] = []string{eng.Name(), "codex"}
 			}
 
-			if !tt.noReader {
+			if !tt.noReader && tt.scenario == "" {
 				r.startStreamReader(ctx, tr)
 			}
 			r.checkJobStatus(ctx, tr)
@@ -148,12 +181,30 @@ func TestCommandJobCompletion(t *testing.T) {
 			assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
 			require.NotNil(t, tr.Result)
 			if !tt.legacy {
-				assert.Equal(t, "checked", tr.Result.Summary)
-				assert.Equal(t, "tool/check", tr.Result.BranchName)
-				assert.Equal(t, "https://gitlab.com/team/repo/-/merge_requests/42", tr.Result.MergeRequestURL)
+				want := tt.wantResult
+				if want == nil {
+					want = &engine.TaskResult{Summary: "checked", BranchName: "tool/check", MergeRequestURL: mergeRequestURL}
+				}
+				assert.Equal(t, want.Summary, tr.Result.Summary)
+				assert.Equal(t, want.BranchName, tr.Result.BranchName)
+				assert.Equal(t, want.MergeRequestURL, tr.Result.MergeRequestURL)
 			}
 		})
 	}
+}
+
+func fakeAgentOutcome(t *testing.T, executable, scenario string) (string, bool) {
+	t.Helper()
+	cmd := exec.Command(executable)
+	cmd.Env = []string{"OSMIA_SCENARIO=" + scenario}
+	output, err := cmd.Output()
+	if err == nil {
+		return string(output), false
+	}
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "failed to run fake-agent")
+	require.Equal(t, 1, exitErr.ExitCode())
+	return string(output), true
 }
 
 const neverStartedCommandPod = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Failed","containerStatuses":[{"name":"agent","state":{"waiting":{"reason":"ImagePullBackOff"}}}]}}`

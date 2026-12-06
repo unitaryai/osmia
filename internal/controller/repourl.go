@@ -176,16 +176,11 @@ func validateRepositoryURLForStorage(raw string) error {
 	scheme, _, _ := strings.Cut(strings.TrimSpace(raw), ":")
 	isHTTP := strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
 	parsed, err := url.Parse(raw)
-	if err != nil {
-		if isHTTP {
-			return fmt.Errorf("repository URL is malformed or contains userinfo")
-		}
+	if err != nil && !isHTTP {
 		return nil
 	}
-	if parsed.User != nil && !strings.EqualFold(parsed.Scheme, "ssh") {
-		return fmt.Errorf("repository URL is malformed or contains userinfo")
-	}
-	if isHTTP && parsed.Host == "" && strings.Contains(raw, "@") {
+	if err != nil || (parsed.User != nil && !strings.EqualFold(parsed.Scheme, "ssh")) ||
+		(isHTTP && parsed.Host == "" && strings.Contains(raw, "@")) {
 		return fmt.Errorf("repository URL is malformed or contains userinfo")
 	}
 	return nil

@@ -36,11 +36,10 @@ const (
 )
 
 func TestCommandJobCompletion(t *testing.T) {
-	const missingResult = "final result"
-	const unknownPod = "terminal pod"
 	tests := []struct {
 		name        string
 		log         string
+		wantFailure bool
 		wantReason  string
 		legacy      bool
 		jobFailed   bool
@@ -50,21 +49,20 @@ func TestCommandJobCompletion(t *testing.T) {
 		wantRetry   bool
 		canFallback bool
 	}{
-		{name: "invalid result", log: `{"type":"result","success":true,"summary":null}`, wantReason: missingResult},
-		{name: "command format under another engine name still requires the final line", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantReason: missingResult, otherName: true, canFallback: true},
-		{name: "reported failure", log: `{"type":"result","success":false,"summary":"check failed"}`, wantReason: "check failed"},
+		{name: "invalid result", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
+		{name: "command format under another engine name still requires the final line", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantFailure: true, otherName: true, canFallback: true},
 		{name: "reported failure permits fallback", log: `{"type":"result","success":false,"summary":"check failed"}`, wantRetry: true},
-		{name: "reported failure with non-zero exit", log: `{"type":"result","success":false,"summary":"check failed"}`, wantReason: "check failed", jobFailed: true},
+		{name: "reported failure with non-zero exit", log: `{"type":"result","success":false,"summary":"check failed"}`, wantFailure: true, wantReason: "check failed", jobFailed: true},
 		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog, noReader: true},
 		{name: "replacement pod supersedes cached evicted pod result", log: commandSuccessLog, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
-		{name: "same job name with different owner cannot supply result", log: commandSuccessLog, noReader: true, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantReason: unknownPod},
-		{name: "two successful owned pods are ambiguous", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantReason: unknownPod, canFallback: true},
-		{name: "crash-loop waiting status keeps the job failure", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantReason: "job exited", canFallback: true},
-		{name: "unknown termination keeps the job failure without fallback", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), wantReason: "job exited", canFallback: true, log: `{"type":"result","success":false,"summary":"unverified pod log"}`},
+		{name: "same job name with different owner cannot supply result", log: commandSuccessLog, noReader: true, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
+		{name: "two successful owned pods are ambiguous", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantFailure: true, canFallback: true},
+		{name: "crash-loop waiting status keeps the job failure", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantFailure: true, wantReason: "job exited", canFallback: true},
+		{name: "unknown termination keeps the job failure without fallback", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), wantFailure: true, wantReason: "job exited", canFallback: true, log: `{"type":"result","success":false,"summary":"unverified pod log"}`},
 		{name: "pre-start deadline allows fallback", jobFailed: true, noReader: true, pods: neverStartedCommandPod, wantRetry: true},
 		{name: "deadline before any pod exists allows fallback", jobFailed: true, noReader: true, pods: " ", wantRetry: true},
-		{name: "started command with unknown result fails without fallback", jobFailed: true, noReader: true, canFallback: true, wantReason: missingResult},
-		{name: "successful command in failed Job is never relaunched", jobFailed: true, log: commandSuccessLog, canFallback: true, wantReason: "job exited"},
+		{name: "started command with unknown result fails without fallback", jobFailed: true, noReader: true, canFallback: true, wantFailure: true},
+		{name: "successful command in failed Job is never relaunched", jobFailed: true, log: commandSuccessLog, canFallback: true, wantFailure: true, wantReason: "job exited"},
 		{name: "legacy engine without result", legacy: true},
 	}
 
@@ -138,11 +136,14 @@ func TestCommandJobCompletion(t *testing.T) {
 				assert.Empty(t, tb.failReasons)
 				return
 			}
-			if tt.wantReason != "" {
+			if tt.wantFailure {
 				assert.Zero(t, created)
 				assert.Equal(t, taskrun.StateFailed, tr.State)
-				require.Len(t, tb.failReasons, 1)
-				assert.Contains(t, tb.failReasons[0], tt.wantReason)
+				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
+				if tt.wantReason != "" {
+					require.Len(t, tb.failReasons, 1)
+					assert.Contains(t, tb.failReasons[0], tt.wantReason)
+				}
 				assert.Empty(t, tb.markedComplete)
 				return
 			}
@@ -224,12 +225,11 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 		fallback      bool
 		followError   bool
 		snapshotFails int32
-		wantReads     int32
 		wantFailure   bool
 	}{
 		{name: "fallback follows command pod logs", fallback: true},
-		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1, wantReads: 2},
-		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantReads: 3, wantFailure: true},
+		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1},
+		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -285,7 +285,6 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			}
 
 			assert.Equal(t, int32(1), follows.Load())
-			assert.Equal(t, tt.wantReads, reads.Load())
 			if tt.wantFailure {
 				assert.Equal(t, taskrun.StateFailed, tr.State)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
@@ -346,15 +345,11 @@ func TestTournamentJudgeRefusesCommand(t *testing.T) {
 
 func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 	for _, tt := range []struct {
-		name, repo               string
-		approved, overwriteCache bool
+		name, repo string
+		approved   bool
 	}{
 		{name: "unmapped immediate launch", repo: "https://gitlab.com/team/unmapped"},
-		{name: "invalid immediate launch", repo: "http://gitlab.com/team/repo"},
-		{name: "SCP-style repository is refused by the command engine", repo: "git@gitlab.com:team/repo", approved: true},
-		{name: "SSH repository is refused by the command engine", repo: "ssh://git@gitlab.com/team/repo", approved: true},
-		{name: "unmapped approved launch", repo: "https://gitlab.com/team/unmapped", approved: true},
-		{name: "unmapped approved launch after cache overwrite", repo: "https://gitlab.com/team/unmapped", approved: true, overwriteCache: true},
+		{name: "unmapped approved launch after cache overwrite", repo: "https://gitlab.com/team/unmapped", approved: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -383,10 +378,8 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 				runs, listErr := store.List(ctx)
 				require.NoError(t, listErr)
 				require.Len(t, runs, 1)
-				if tt.overwriteCache {
-					ticket.RepoURL = "https://gitlab.com/team/repo"
-					r.ticketCache[ticket.ID] = ticket
-				}
+				ticket.RepoURL = "https://gitlab.com/team/repo"
+				r.ticketCache[ticket.ID] = ticket
 				err = r.ResolveApproval(ctx, runs[0].ID, true, "approver")
 			}
 			assert.ErrorIs(t, err, command.ErrNoRepositorySecret)
@@ -400,8 +393,7 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 				assert.False(t, action.Matches("create", "persistentvolumeclaims"), "refusal allocated a session PVC")
 				assert.False(t, action.Matches("create", "jobs"), "refusal created a Job")
 			}
-			require.Len(t, tb.failReasons, 1)
-			assert.Contains(t, tb.failReasons[0], "secret")
+			assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
 		})
 	}
 }

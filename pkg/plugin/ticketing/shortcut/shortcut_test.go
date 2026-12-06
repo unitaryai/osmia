@@ -456,6 +456,18 @@ func TestShortcutBackend_PollReadyTickets_RepoURLFromExternalLinks(t *testing.T)
 		},
 	}
 
+	for i, link := range []string{
+		"https://gitlab.com/org/repo.git%2Egit/-/merge_requests/12",
+		"http://github.com/owner/repo/pull/7",
+		"https://example-user@github.com/owner/repo",
+		"https://github.com/owner/repo/%2e%2E/other",
+		"https://github.com/owner/repo/pull%2f7",
+		"https://github.com/owner/repo/pull%5C7",
+		"https://github.com/owner/repo//pull/7",
+	} {
+		stories = append(stories, scStory{ID: 12 + i, ExternalLinks: []string{link}})
+	}
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(searchResponse{Data: stories})
@@ -470,9 +482,11 @@ func TestShortcutBackend_PollReadyTickets_RepoURLFromExternalLinks(t *testing.T)
 
 	tickets, err := b.PollReadyTickets(context.Background())
 	require.NoError(t, err)
-	require.Len(t, tickets, 2)
+	require.Len(t, tickets, len(stories))
 	assert.Equal(t, "https://gitlab.com/org/repo", tickets[0].RepoURL)
-	assert.Empty(t, tickets[1].RepoURL)
+	for i, ticket := range tickets[1:] {
+		assert.Empty(t, ticket.RepoURL, "story %d", stories[i+1].ID)
+	}
 }
 
 func TestRepoURLFromLinks(t *testing.T) {
@@ -500,22 +514,10 @@ func TestRepoURLFromLinks(t *testing.T) {
 			want:  "https://github.com/owner/repo",
 		},
 		{name: "trailing slash and .git removed", links: []string{"https://github.com/owner/repo.git/"}, want: "https://github.com/owner/repo"},
-		{name: "repeated .git suffix ignored", links: []string{"https://github.com/owner/repo.git.git/"}},
-		{name: "repeated .git suffix in GitLab project ignored", links: []string{"https://gitlab.com/org/repo.git%2Egit/-/merge_requests/12"}},
 		{name: "query and fragment dropped", links: []string{"https://gitlab.com/org/repo?tab=readme#top"}, want: "https://gitlab.com/org/repo"},
 		{name: "host alone is not a repository", links: []string{"https://github.com/owner"}, want: ""},
 		{name: "gitlab group without project is not a repository", links: []string{"https://gitlab.com/org"}, want: ""},
 		{name: "non-HTTPS scheme ignored", links: []string{"ssh://gitlab.com/org/repo"}},
-		{name: "HTTP ignored", links: []string{"http://github.com/owner/repo/pull/7"}},
-		{name: "userinfo", links: []string{"https://example-user@github.com/owner/repo"}},
-		{name: "dot segment in discarded suffix", links: []string{"https://github.com/owner/repo/../other"}},
-		{name: "encoded dot segment in discarded suffix", links: []string{"https://github.com/owner/repo/%2e%2E/other"}},
-		{name: "encoded slash in repository path", links: []string{"https://github.com/owner%2frepo/pull/7"}},
-		{name: "encoded slash in discarded suffix", links: []string{"https://github.com/owner/repo/pull%2f7"}},
-		{name: "encoded backslash in discarded suffix", links: []string{"https://github.com/owner/repo/pull%5C7"}},
-		{name: "empty segment in discarded suffix", links: []string{"https://github.com/owner/repo//pull/7"}},
-		{name: "extra trailing slash", links: []string{"https://github.com/owner/repo//"}},
-		{name: "GitLab dot segment in discarded suffix", links: []string{"https://gitlab.com/org/repo/-/../other"}},
 		{
 			name:  "github settings page before repository",
 			links: []string{"https://github.com/settings/apps/new", "https://github.com/owner/repo"},

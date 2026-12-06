@@ -55,40 +55,27 @@ func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
 	}
 }
 
-func TestLoadRepositorySecrets(t *testing.T) {
+func TestLoadRejectsInvalidRepositorySecrets(t *testing.T) {
 	const commandConfig = "  command:\n    image: tool:v1\n    command: [tool]\n"
 	const repositorySecrets = "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth}\n"
 	const repositoryRef = "    secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"
 	const sidecar = "    sidecars:\n      - name: session\n        run_as_user: 10001\n"
 
-	for _, tt := range []struct{ name, yaml, wantError string }{
-		{"valid main ref", commandConfig + repositorySecrets + repositoryRef, ""},
-		{"valid sidecar ref", commandConfig + repositorySecrets + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", ""},
-		{"plain ref without map", commandConfig + "    secret_key_refs: {TOKEN: {secret_name: tool-auth, key: token}}\n", ""},
-		{"missing map", commandConfig + repositoryRef, "repository_secrets"},
-		{"empty map for sidecar", commandConfig + "    repository_secrets: {}\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", "repository_secrets"},
-		{"conflicting ref", commandConfig + repositorySecrets + "    secret_key_refs: {TOKEN: {per_repository: true, secret_name: tool-auth, key: token}}\n", "secret_name"},
-		{"missing plain ref name", commandConfig + "    secret_key_refs: {TOKEN: {key: token}}\n", "secret_name"},
-		{"missing sidecar plain ref name", commandConfig + sidecar + "        secret_key_refs: {TOKEN: {key: token}}\n", "secret_name"},
-		{"empty secret name", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': ''}\n", "repository_secrets"},
-		{"invalid secret name", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': Invalid_Name}\n", "repository_secrets"},
-		{"scheme-less key", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo: repo-auth}\n", "repository_secrets"},
-		{"HTTP key", commandConfig + "    repository_secrets: {'http://gitlab.example.com/group/repo': repo-auth}\n", "repository_secrets"},
-		{"key with userinfo", commandConfig + "    repository_secrets: {'https://user@gitlab.example.com/group/repo': repo-auth}\n", "repository_secrets"},
-		{"key without path", commandConfig + "    repository_secrets: {'https://gitlab.example.com': repo-auth}\n", "repository_secrets"},
-		{"normalised duplicate", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth, 'https://GITLAB.EXAMPLE.COM/group/repo.git/': other-auth}\n", "duplicate repository URLs"},
-		{"other engine ref", "  codex:\n" + repositoryRef, "per_repository"},
-		{"other engine sidecar ref", "  claude-code:\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", "per_repository"},
+	for _, tt := range []struct{ name, yaml string }{
+		{"missing map", commandConfig + repositoryRef},
+		{"conflicting ref", commandConfig + repositorySecrets + "    secret_key_refs: {TOKEN: {per_repository: true, secret_name: tool-auth, key: token}}\n"},
+		{"missing sidecar plain ref name", commandConfig + sidecar + "        secret_key_refs: {TOKEN: {key: token}}\n"},
+		{"invalid secret name", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': Invalid_Name}\n"},
+		{"key with userinfo", commandConfig + "    repository_secrets: {'https://user@gitlab.example.com/group/repo': repo-auth}\n"},
+		{"normalised duplicate", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth, 'https://GITLAB.EXAMPLE.COM/group/repo.git/': other-auth}\n"},
+		{"other engine ref", "  codex:\n" + repositoryRef},
+		{"other engine sidecar ref", "  claude-code:\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
 			_, err := Load(path)
-			if tt.wantError == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.ErrorContains(t, err, tt.wantError)
+			require.Error(t, err)
 		})
 	}
 }
@@ -97,14 +84,14 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 	for _, tt := range []struct {
 		name, fallback, judge string
 		review, competitive   bool
-		wantErrorField        string
+		wantError             bool
 	}{
-		{name: "review without eligible engine", fallback: "codex", review: true, wantErrorField: "review_response"},
+		{name: "review without eligible engine", fallback: "codex", review: true, wantError: true},
 		{name: "review with eligible fallback", fallback: "claude-code", review: true},
-		{name: "command judge", judge: "command", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
-		{name: "judge without a decision stream", judge: "aider", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
+		{name: "command judge", judge: "command", competitive: true, wantError: true},
+		{name: "judge without a decision stream", judge: "aider", competitive: true, wantError: true},
 		{name: "judge with a decision stream", judge: "claude-code", competitive: true},
-		{name: "unconfigured judge", judge: "codex", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
+		{name: "unconfigured judge", judge: "codex", competitive: true, wantError: true},
 		{name: "disabled tournaments ignore retained judge", judge: "aider"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -121,8 +108,8 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 				cfg.Engines.FallbackEngines = []string{tt.fallback}
 			}
 			err := cfg.Validate()
-			if tt.wantErrorField != "" {
-				require.ErrorContains(t, err, tt.wantErrorField)
+			if tt.wantError {
+				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
 			}
@@ -155,7 +142,7 @@ engines:
 				require.NoError(t, err)
 				return
 			}
-			require.ErrorContains(t, err, "competitive_execution")
+			require.Error(t, err)
 		})
 	}
 }

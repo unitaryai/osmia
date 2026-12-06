@@ -329,6 +329,8 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	origin := taskrun.New("origin", "origin-key", "TICKET-1", "codex")
 	origin.CurrentEngine = "codex"
 	origin.ResultEngine = command.Name
+	origin.MergeRequestEngines = map[string]string{mrURL: command.Name}
+	origin.EngineAttempts = []string{command.Name, "codex"}
 	origin.RepoURL = repoURL
 	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: "stale/result-branch"}
 	require.NoError(t, origin.Transition(taskrun.StateRunning))
@@ -392,6 +394,7 @@ type commandReviewSCM struct {
 	comments []scm.ReviewComment
 	status   scm.PullRequest
 	replies  []string
+	pipeline *scm.Pipeline
 }
 
 func (b commandReviewSCM) ListReviewComments(context.Context, string) ([]scm.ReviewComment, error) {
@@ -405,6 +408,10 @@ func (b commandReviewSCM) GetPullRequestStatus(context.Context, string) (*scm.Pu
 func (b *commandReviewSCM) ReplyToComment(_ context.Context, _, commentID, _, _ string) error {
 	b.replies = append(b.replies, commentID)
 	return nil
+}
+
+func (b *commandReviewSCM) LatestPipeline(context.Context, string) (*scm.Pipeline, error) {
+	return b.pipeline, nil
 }
 
 func TestTournamentJudgeRefusesCommand(t *testing.T) {

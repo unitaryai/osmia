@@ -20,7 +20,7 @@ type Poller struct {
 	scmBackend       scm.Backend       // non-nil when using a single backend
 	scmRouter        *scmrouter.Router // non-nil when using multi-backend routing
 	classifier       Classifier
-	validateFollowUp func(context.Context, FollowUpRequest) (retry bool, err error)
+	validateFollowUp func(context.Context, *FollowUpRequest) (retry bool, err error)
 	cfg              config.ReviewResponseConfig
 	logger           *slog.Logger
 
@@ -62,8 +62,9 @@ func (p *Poller) WithSCMRouter(r *scmrouter.Router) *Poller {
 }
 
 // WithFollowUpValidator checks a request before acknowledging it or spending a slot.
-// Configure it before starting the poller. A retryable refusal leaves feedback eligible.
-func (p *Poller) WithFollowUpValidator(validate func(context.Context, FollowUpRequest) (retry bool, err error)) {
+// It can replace ticket metadata with verified values. A retryable refusal leaves feedback eligible.
+// Configure it before starting the poller.
+func (p *Poller) WithFollowUpValidator(validate func(context.Context, *FollowUpRequest) (retry bool, err error)) {
 	p.validateFollowUp = validate
 }
 
@@ -211,7 +212,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		}
 	}
 
-	backend, err := p.scmFor(pr.RepoURL)
+	backend, err := p.scmFor(prURL)
 	if err != nil {
 		p.logger.Warn("no SCM backend for PR, skipping",
 			"pr_url", prURL,
@@ -255,8 +256,15 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		Comments:            actionable,
 		FailedPipeline:      pipeline,
 	}
+	const maxFeedbackBytes = 100 * 1024
+	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
+		p.markDeclinedBatch(pr, req)
+		p.logger.Warn("review feedback exceeds size limit, skipping follow-up", "pr_url", prURL, "bytes", size, "limit_bytes", maxFeedbackBytes)
+		return
+	}
+
 	if p.validateFollowUp != nil {
-		retry, err := p.validateFollowUp(ctx, req)
+		retry, err := p.validateFollowUp(ctx, &req)
 		if err != nil {
 			if !retry {
 				p.markDeclinedBatch(pr, req)
@@ -266,19 +274,12 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		}
 	}
 
-	const maxFeedbackBytes = 100 * 1024
-	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
-		p.markDeclinedBatch(pr, req)
-		p.logger.Warn("review feedback exceeds size limit, skipping follow-up", "pr_url", prURL, "bytes", size, "limit_bytes", maxFeedbackBytes)
-		return
-	}
-
 	p.markActionableProcessed(pr, actionable)
 	if !p.takeFollowUpSlot(prURL, pr, pipeline) {
 		return
 	}
 
-	req.EnrichedDescription = buildEnrichedDescription(pr.OriginalDescription, actionable, pipeline)
+	req.EnrichedDescription = req.Description()
 	req.ReplyCommentIDs, req.ThreadIDs = p.acknowledgeComments(ctx, backend, prURL, actionable)
 
 	p.mu.Lock()
@@ -551,6 +552,11 @@ func (p *Poller) scmFor(repoURL string) (scm.Backend, error) {
 		return p.scmBackend, nil
 	}
 	return nil, fmt.Errorf("no SCM backend configured")
+}
+
+// Description renders the original description with the review feedback.
+func (req FollowUpRequest) Description() string {
+	return buildEnrichedDescription(req.OriginalDescription, req.Comments, req.FailedPipeline)
 }
 
 // buildEnrichedDescription constructs the follow-up task description: the

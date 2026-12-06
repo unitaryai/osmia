@@ -364,9 +364,8 @@ func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) en
 }
 
 // prepareSession calls Prepare on the session store for the given TaskRun ID.
-// It is a no-op when no session store is configured. Must be called before
-// BuildExecutionSpec so that any required storage (e.g. a per-TaskRun PVC)
-// exists before the K8s Job references it.
+// It is a no-op when no session store is configured. Call before creating
+// the Kubernetes Job so the storage it references already exists.
 func (r *Reconciler) prepareSession(ctx context.Context, taskRunID string) error {
 	if r.sessionStore == nil {
 		return nil
@@ -1312,102 +1311,13 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) {
-	// Give the follow-up its own ticket ID for job tracking.
-	ticket := ticketing.Ticket{
-		ID:          fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli()),
-		Title:       req.OriginalTitle + " [review follow-up]",
-		Description: req.EnrichedDescription,
-		RepoURL:     req.SourceRepoURL,
-		TicketType:  "issue",
-	}
-
-	engineName, err := r.reviewOrigin(ctx, req)
+	tr, job, err := r.buildReviewFollowUp(ctx, &req)
 	if err != nil {
 		r.logger.WarnContext(ctx, "cannot launch review follow-up", "pr_url", req.PRURL, "error", err)
 		return
 	}
-	branch := req.BranchName
-	eng := r.engines[engineName]
+	engineName := tr.CurrentEngine
 	engineChain := []string{engineName}
-
-	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
-	tr := taskrun.New(
-		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
-		idempotencyKey,
-		ticket.ID,
-		engineName,
-	)
-	tr.CurrentEngine = engineName
-	// The generic retry path cannot recreate the review inputs.
-	tr.MaxRetries = 0
-	tr.EngineAttempts = []string{engineName}
-	tagTaskRun(tr, usecase.NameTicketing)
-	tr.ParentTicketID = req.TicketID
-	tr.ReviewCommentID = strings.Join(req.ReplyCommentIDs, ",")
-	tr.ReviewThreadID = strings.Join(req.ThreadIDs, ",")
-	tr.ReviewPRURL = req.PRURL
-	tr.PriorBranchName = branch
-	tr.PriorMergeRequestURL = req.PRURL
-
-	task := engine.Task{
-		ID:                   ticket.ID,
-		TicketID:             req.TicketID,
-		TaskRunID:            tr.ID,
-		Title:                ticket.Title,
-		Description:          ticket.Description,
-		RepoURL:              ticket.RepoURL,
-		BranchPrefix:         r.branchPrefix(),
-		PriorBranchName:      branch,
-		PriorMergeRequestURL: req.PRURL,
-	}
-	if engineName == command.Name {
-		task.ReviewCommentsPath = reviewCommentsPath
-	} else if engineName != "claude-code" {
-		task.Description += fmt.Sprintf("\n\nCheck out branch %q and push updates to that branch for the existing pull or merge request: %s.", branch, req.PRURL)
-	}
-	r.mu.RLock()
-	parentTicket, parentOK := r.ticketCache[req.TicketID]
-	r.mu.RUnlock()
-	if parentOK {
-		task.TicketURL = parentTicket.ExternalURL
-		// Labels choose the engine's plugin profiles; without them a
-		// follow-up would run without the plugins the original task had.
-		task.Labels = parentTicket.Labels
-	}
-
-	engineCfg := r.baseEngineConfig(ctx, engineName)
-
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to build execution spec for review follow-up",
-			"ticket_id", req.TicketID,
-			"error", err,
-		)
-		return
-	}
-
-	if r.jobBuilder == nil {
-		r.logger.WarnContext(ctx, "no job builder configured, skipping review follow-up")
-		return
-	}
-
-	job, err := r.jobBuilder.Build(tr.ID, engineName, spec)
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to build K8s job for review follow-up",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		return
-	}
-
-	commentsFile := task.ReviewCommentsPath != ""
-	if commentsFile {
-		mountReviewComments(job, req)
-	}
-	if err := validateFollowUpSize(job, spec.Command, commentsFile); err != nil {
-		r.logger.WarnContext(ctx, "review follow-up input exceeds transport limit", "pr_url", req.PRURL, "error", err)
-		return
-	}
 
 	if err := r.prepareSession(ctx, tr.ID); err != nil {
 		r.logger.ErrorContext(ctx, "failed to prepare session storage for review follow-up",
@@ -1444,8 +1354,8 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	tr.JobName = job.Name
 
 	r.mu.Lock()
-	r.taskRuns[idempotencyKey] = tr
-	r.engineChains[idempotencyKey] = engineChain
+	r.taskRuns[tr.IdempotencyKey] = tr
+	r.engineChains[tr.IdempotencyKey] = engineChain
 	tr.EngineChain = engineChain
 	r.mu.Unlock()
 

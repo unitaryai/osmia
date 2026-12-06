@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func TestReviewFollowUpUsesEarliestTaskRun(t *testing.T) {
 	}{
 		{name: "earliest run supplies the origin when engines agree", laterEngine: "claude-code", wantJob: true},
 		{name: "conflicting runs for one ticket", laterEngine: "command", laterRepo: reviewTestRepo},
-		{name: "conflicting runs across tickets", laterEngine: "command", laterRepo: reviewTestRepo, otherTicket: true},
+		{name: "different tickets with the same engine", laterEngine: "claude-code", laterRepo: reviewTestRepo, otherTicket: true},
 		{name: "stored engine conflicts with recorded history", conflictsWithHistory: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -48,6 +49,7 @@ func TestReviewFollowUpUsesEarliestTaskRun(t *testing.T) {
 			if tt.laterEngine != "" {
 				later := succeeded("later", reviewTestMR, time.Now())
 				later.RepoURL, later.ResultEngine = tt.laterRepo, tt.laterEngine
+				later.Engine, later.CurrentEngine = tt.laterEngine, tt.laterEngine
 				if tt.otherTicket {
 					later.TicketID = "T-2"
 				}
@@ -93,12 +95,13 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			store := taskrun.NewMemoryStore()
 			origin := succeeded("origin", reviewTestMR, time.Now().Add(-time.Minute))
 			origin.RepoURL, origin.ResultEngine, origin.TicketDescription = reviewTestRepo, tt.engine.Name(), tt.description
+			origin.Engine, origin.CurrentEngine = tt.engine.Name(), tt.engine.Name()
 			require.NoError(t, store.Save(ctx, origin))
 			backend := &commandReviewSCM{
 				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
 				comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: tt.body, Created: time.Now()}},
 			}
-			poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+			poller := reviewpoller.New(config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 			client := fake.NewSimpleClientset()
 			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(tt.engine),
 				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns", jobbuilder.WithPodAnnotations(tt.annotations))),
@@ -107,6 +110,7 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 
 			r.restoreReviewTracking(ctx)
 			poller.PollOnce(ctx)
+			assert.Empty(t, backend.replies)
 			require.NoError(t, r.reconcileOnce(ctx))
 			jobs, err := client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
@@ -114,6 +118,31 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			runs, err := store.List(ctx)
 			require.NoError(t, err)
 			require.Len(t, runs, 1, "declining oversized input must not leave a pending task run")
+
+			origin.TicketDescription = "Original task"
+			backend.comments = append(backend.comments, scm.ReviewComment{
+				ID: "2", Author: "reviewer", Body: "fix the second issue", Created: time.Now(),
+			})
+			poller.PollOnce(ctx)
+			requests := poller.DrainFollowUps()
+			require.Len(t, requests, 1, "declining oversized input must leave the slot for the next batch")
+			require.Len(t, requests[0].Comments, 1)
+			assert.Equal(t, "2", requests[0].Comments[0].ID)
+			assert.Equal(t, []string{"2"}, backend.replies)
+
+			// Exercise the launch-time backstop after an input changes between
+			// preflight and Job creation.
+			origin.TicketDescription = tt.description
+			if tt.annotations != nil {
+				tt.annotations["other.example/later"] = strings.Repeat("a", 30*1024)
+			}
+			r.processFollowUpTask(ctx, requests[0])
+			jobs, err = client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.True(t, len(jobs.Items) == 0, "the launch backstop must decline the oversized input")
+			runs, err = store.List(ctx)
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
 		})
 	}
 }
@@ -143,7 +172,8 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 			}
 			cfg := config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1}
 			poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
-			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()), WithReviewPoller(poller))
+			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()),
+				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
 			defer r.stopEarly()
 			r.restoreReviewTracking(ctx)
 
@@ -153,6 +183,7 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 
 			backend.status.BranchName, backend.status.SourceRepoURL = "actual", reviewTestRepo
 			origin.ResultEngine = command.Name
+			origin.MergeRequestEngines = map[string]string{reviewTestMR: command.Name}
 			wantID := comment.ID
 			if !tt.retry {
 				comment.ID = "2"
@@ -167,4 +198,114 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 			assert.Equal(t, []string{wantID}, backend.replies)
 		})
 	}
+}
+
+func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
+	ctx := context.Background()
+	store := taskrun.NewMemoryStore()
+	origin := succeeded("first", reviewTestMR, time.Now().Add(-time.Minute))
+	origin.RepoURL, origin.TicketTitle, origin.TicketDescription = reviewTestRepo, "First title", "First description"
+	later := succeeded("later", reviewTestMR, time.Now())
+	later.RepoURL, later.TicketTitle, later.TicketDescription = reviewTestRepo+".git", "Later title", "Later description"
+	require.NoError(t, store.Save(ctx, origin))
+	require.NoError(t, store.Save(ctx, later))
+	backend := &commandReviewSCM{
+		status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
+	}
+	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(&mockEngine{name: "claude-code"}),
+		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+	defer r.stopEarly()
+
+	r.restoreReviewTracking(ctx)
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	req := requests[0]
+	assert.Equal(t, origin.TicketID, req.TicketID)
+	assert.Equal(t, origin.TicketTitle, req.OriginalTitle)
+	assert.Equal(t, origin.TicketDescription, req.OriginalDescription)
+	assert.Equal(t, origin.RepoURL, req.RepoURL)
+	assert.Contains(t, req.EnrichedDescription, origin.TicketDescription)
+	assert.NotContains(t, req.EnrichedDescription, later.TicketDescription)
+}
+
+func TestReviewFollowUpRejectsConflictingLegacyEngine(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		attempts     []string
+		resultEngine string
+	}{
+		{name: "same as an attempted engine but ambiguous", attempts: []string{"claude-code", command.Name}, resultEngine: command.Name},
+		{name: "disagrees with engine fields", resultEngine: command.Name},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := taskrun.NewMemoryStore()
+			origin := succeeded("origin", reviewTestMR, time.Now())
+			origin.CurrentEngine = origin.Engine
+			origin.RepoURL, origin.ResultEngine, origin.EngineAttempts = reviewTestRepo, tt.resultEngine, tt.attempts
+			require.NoError(t, store.Save(ctx, origin))
+			backend := &commandReviewSCM{
+				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+				comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
+			}
+			poller := reviewpoller.New(config.ReviewResponseConfig{ReplyToComments: true}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()),
+				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+			defer r.stopEarly()
+			r.restoreReviewTracking(ctx)
+			poller.PollOnce(ctx)
+			assert.Empty(t, poller.DrainFollowUps())
+			assert.Empty(t, backend.replies)
+		})
+	}
+}
+
+func TestReviewFollowUpRetriesStoreReadFailure(t *testing.T) {
+	ctx := context.Background()
+	store := &reviewReadStore{MemoryStore: taskrun.NewMemoryStore()}
+	origin := succeeded("origin", reviewTestMR, time.Now())
+	origin.RepoURL = reviewTestRepo
+	origin.CurrentEngine = origin.Engine
+	require.NoError(t, store.Save(ctx, origin))
+	backend := &commandReviewSCM{
+		status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
+		pipeline: &scm.Pipeline{ID: "CI-1", Status: scm.PipelineFailed},
+	}
+	cfg := config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1, FixFailedPipelines: true}
+	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(&mockEngine{name: "claude-code"}),
+		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+	defer r.stopEarly()
+	r.restoreReviewTracking(ctx)
+
+	store.listErr = errors.New("store temporarily unavailable")
+	poller.PollOnce(ctx)
+	assert.Empty(t, poller.DrainFollowUps())
+	assert.Empty(t, backend.replies)
+
+	store.listErr = nil
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	require.Len(t, requests[0].Comments, 1)
+	assert.Equal(t, "1", requests[0].Comments[0].ID)
+	require.NotNil(t, requests[0].FailedPipeline)
+	assert.Equal(t, "CI-1", requests[0].FailedPipeline.ID)
+	assert.Equal(t, []string{"1"}, backend.replies)
+}
+
+type reviewReadStore struct {
+	*taskrun.MemoryStore
+	listErr error
+}
+
+func (s *reviewReadStore) List(ctx context.Context) ([]*taskrun.TaskRun, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.MemoryStore.List(ctx)
 }

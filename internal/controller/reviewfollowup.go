@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +15,9 @@ import (
 
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
+	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 const reviewCommentsPath = "/etc/osmia/review-comments.txt"
@@ -21,14 +25,16 @@ const reviewCommentsPath = "/etc/osmia/review-comments.txt"
 var (
 	errReviewBranchUnavailable = errors.New("merge request source branch is unavailable")
 	errReviewRepoUnavailable   = errors.New("merge request source repository is unavailable")
+	errReviewStoreUnavailable  = errors.New("task run store is unavailable")
 )
 
-func (r *Reconciler) validateReviewFollowUp(ctx context.Context, req reviewpoller.FollowUpRequest) (retry bool, err error) {
-	_, err = r.reviewOrigin(ctx, req)
-	return errors.Is(err, errReviewBranchUnavailable) || errors.Is(err, errReviewRepoUnavailable), err
+func (r *Reconciler) validateReviewFollowUp(ctx context.Context, req *reviewpoller.FollowUpRequest) (retry bool, err error) {
+	_, _, err = r.buildReviewFollowUp(ctx, req)
+	return errors.Is(err, errReviewBranchUnavailable) || errors.Is(err, errReviewRepoUnavailable) ||
+		errors.Is(err, errReviewStoreUnavailable), err
 }
 
-func (r *Reconciler) reviewOrigin(ctx context.Context, req reviewpoller.FollowUpRequest) (string, error) {
+func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.FollowUpRequest) (string, error) {
 	if req.BranchName == "" {
 		return "", errReviewBranchUnavailable
 	}
@@ -42,7 +48,7 @@ func (r *Reconciler) reviewOrigin(ctx context.Context, req reviewpoller.FollowUp
 
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		return "", fmt.Errorf("listing originating task runs: %w", err)
+		return "", fmt.Errorf("%w: listing originating task runs: %w", errReviewStoreUnavailable, err)
 	}
 
 	r.mu.RLock()
@@ -59,7 +65,10 @@ func (r *Reconciler) reviewOrigin(ctx context.Context, req reviewpoller.FollowUp
 		if !matchesResult && !reported {
 			continue
 		}
-		if matchesResult && tr.TicketID == req.TicketID && tr.State == taskrun.StateSucceeded {
+		if origin != nil && origin.TicketID != tr.TicketID {
+			return "", fmt.Errorf("task runs disagree on the merge request ticket")
+		}
+		if matchesResult && tr.State == taskrun.StateSucceeded {
 			tracked = true
 		}
 		runEngine, err := reviewEngineForRun(tr, matchesResult, reportedEngine, reported)
@@ -76,34 +85,103 @@ func (r *Reconciler) reviewOrigin(ctx context.Context, req reviewpoller.FollowUp
 	if !tracked {
 		return "", fmt.Errorf("no succeeded task run for the merge request")
 	}
-	ticketRepo := origin.RepoURL
-	if ticketRepo == "" {
-		ticketRepo = r.ticketCache[req.TicketID].RepoURL
-	}
-	if sourceRepo != repositoryIdentity(ticketRepo) {
+	if sourceRepo != repositoryIdentity(origin.RepoURL) {
 		return "", fmt.Errorf("merge request source repository differs from the ticket repository")
 	}
 
 	if !r.hasEngine(engineName) {
 		return "", fmt.Errorf("originating engine %q is unavailable", engineName)
 	}
+	req.TicketID = origin.TicketID
+	req.OriginalTitle = origin.TicketTitle
+	req.OriginalDescription = origin.TicketDescription
+	req.RepoURL = origin.RepoURL
 	return engineName, nil
 }
 
 func reviewEngineForRun(tr *taskrun.TaskRun, matchesResult bool, reportedEngine string, reported bool) (string, error) {
-	if matchesResult {
-		if reported && reportedEngine != tr.ResultEngine {
-			return "", fmt.Errorf("merge request engine conflicts with recorded provenance")
-		}
-		reportedEngine = tr.ResultEngine
+	if matchesResult && reported && reportedEngine != tr.ResultEngine {
+		return "", fmt.Errorf("merge request engine conflicts with recorded provenance")
 	}
 	if reportedEngine == "" {
-		return legacyReviewEngine(tr)
+		legacyEngine, err := legacyReviewEngine(tr)
+		if err != nil {
+			return "", err
+		}
+		if matchesResult && tr.ResultEngine != "" && tr.ResultEngine != legacyEngine {
+			return "", fmt.Errorf("merge request engine conflicts with legacy history")
+		}
+		return legacyEngine, nil
 	}
 	if len(tr.EngineAttempts) > 0 && !slices.Contains(tr.EngineAttempts, reportedEngine) {
 		return "", fmt.Errorf("merge request engine conflicts with recorded attempts")
 	}
 	return reportedEngine, nil
+}
+
+func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req *reviewpoller.FollowUpRequest) (*taskrun.TaskRun, *batchv1.Job, error) {
+	engineName, err := r.bindReviewOrigin(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if r.jobBuilder == nil {
+		return nil, nil, fmt.Errorf("no job builder configured")
+	}
+
+	ticketID := fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli())
+	tr := taskrun.New(fmt.Sprintf("tr-%s-%d", ticketID, time.Now().UnixMilli()), ticketID+"-1", ticketID, engineName)
+	tr.CurrentEngine = engineName
+	// The generic retry path cannot recreate the review inputs.
+	tr.MaxRetries = 0
+	tr.EngineAttempts = []string{engineName}
+	tagTaskRun(tr, usecase.NameTicketing)
+	tr.ParentTicketID = req.TicketID
+	tr.ReviewCommentID = strings.Join(req.ReplyCommentIDs, ",")
+	tr.ReviewThreadID = strings.Join(req.ThreadIDs, ",")
+	tr.ReviewPRURL = req.PRURL
+	tr.PriorBranchName = req.BranchName
+	tr.PriorMergeRequestURL = req.PRURL
+
+	task := engine.Task{
+		ID:                   ticketID,
+		TicketID:             req.TicketID,
+		TaskRunID:            tr.ID,
+		Title:                req.OriginalTitle + " [review follow-up]",
+		Description:          req.Description(),
+		RepoURL:              req.RepoURL,
+		BranchPrefix:         r.branchPrefix(),
+		PriorBranchName:      req.BranchName,
+		PriorMergeRequestURL: req.PRURL,
+	}
+	if engineName == command.Name {
+		task.ReviewCommentsPath = reviewCommentsPath
+	} else if engineName != "claude-code" {
+		task.Description += fmt.Sprintf("\n\nCheck out branch %q and push updates to that branch for the existing pull or merge request: %s.", req.BranchName, req.PRURL)
+	}
+	r.mu.RLock()
+	parentTicket := r.ticketCache[req.TicketID]
+	r.mu.RUnlock()
+	task.TicketURL = parentTicket.ExternalURL
+	// Labels choose the engine's plugin profiles.
+	task.Labels = parentTicket.Labels
+
+	spec, err := r.engines[engineName].BuildExecutionSpec(task, r.baseEngineConfig(ctx, engineName))
+	if err != nil {
+		return nil, nil, fmt.Errorf("building review follow-up execution spec: %w", err)
+	}
+	job, err := r.jobBuilder.Build(tr.ID, engineName, spec)
+	if err != nil {
+		return nil, nil, fmt.Errorf("building review follow-up job: %w", err)
+	}
+
+	commentsFile := task.ReviewCommentsPath != ""
+	if commentsFile {
+		mountReviewComments(job, *req)
+	}
+	if err := validateFollowUpSize(job, spec.Command, commentsFile); err != nil {
+		return nil, nil, fmt.Errorf("review follow-up input exceeds transport limit: %w", err)
+	}
+	return tr, job, nil
 }
 
 func validateFollowUpSize(job *batchv1.Job, commandArgs []string, commentsFile bool) error {
@@ -133,12 +211,10 @@ func legacyReviewEngine(tr *taskrun.TaskRun) (string, error) {
 		return "", fmt.Errorf("merge request engine is ambiguous after multiple attempts")
 	case len(tr.EngineAttempts) == 1:
 		return tr.EngineAttempts[0], nil
-	case tr.Engine != "" && tr.CurrentEngine != "" && tr.Engine != tr.CurrentEngine:
-		return "", fmt.Errorf("merge request engine is ambiguous after an engine change")
-	case tr.CurrentEngine != "":
-		return tr.CurrentEngine, nil
-	default:
+	case tr.Engine != "" && tr.Engine == tr.CurrentEngine:
 		return tr.Engine, nil
+	default:
+		return "", fmt.Errorf("merge request engine is ambiguous without consistent history")
 	}
 }
 

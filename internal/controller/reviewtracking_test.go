@@ -24,6 +24,7 @@ var restoreNow = time.Date(2026, 10, 27, 11, 16, 0, 0, time.UTC)
 // succeeded builds a persisted, succeeded originating TaskRun that opened prURL.
 func succeeded(id, prURL string, finished time.Time) *taskrun.TaskRun {
 	tr := taskrun.New(id, id, "T-1", "claude-code")
+	tr.CurrentEngine = tr.Engine
 	tr.State = taskrun.StateSucceeded
 	tr.CreatedAt = finished.Add(-10 * time.Minute)
 	tr.UpdatedAt = finished

@@ -111,11 +111,12 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return nil
 	}
 
-	if tr.State == taskrun.StateRetrying {
+	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
 		if err := r.markRelaunchRunning(tr, jobName); err != nil {
 			return err
 		}
 	} else if tr.State != taskrun.StateRunning {
+		// A Retrying row without a pending name is reprocessed from its failed Job.
 		if err := tr.Transition(taskrun.StateRunning); err != nil {
 			return err
 		}
@@ -231,7 +232,10 @@ func recoveryJobName(tr *taskrun.TaskRun) string {
 		}
 		return ""
 	case taskrun.StateRetrying:
-		return tr.PendingJobName
+		if tr.PendingJobName != "" {
+			return tr.PendingJobName
+		}
+		return tr.JobName
 	default:
 		return ""
 	}

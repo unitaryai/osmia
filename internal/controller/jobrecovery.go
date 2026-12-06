@@ -91,7 +91,7 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		}
 
 		if tr.State == taskrun.StateRetrying {
-			recovered, err := r.restoreRetryingRun(ctx, tr, jobName)
+			recovered, err := r.restoreRetryingRun(ctx, tr)
 			if err != nil {
 				r.logger.WarnContext(ctx, "could not restore retrying task run",
 					"task_run_id", tr.ID,
@@ -115,17 +115,14 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 	return counts
 }
 
-func (r *Reconciler) restoreRetryingRun(ctx context.Context, tr *taskrun.TaskRun, jobName string) (*taskrun.TaskRun, error) {
+func (r *Reconciler) restoreRetryingRun(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, error) {
 	recovered := *tr
-	if tr.PendingJobName == "" {
-		// The Job poller needs a Running run to reprocess the failed attempt.
-		if err := recovered.Transition(taskrun.StateRunning); err != nil {
-			return nil, err
-		}
-		return &recovered, nil
-	}
-	if err := r.markRelaunchRunning(&recovered, jobName); err != nil {
+	if err := r.markRelaunchRunning(&recovered); err != nil {
 		return nil, err
+	}
+	if tr.PendingJobName == "" {
+		// Keep the failed attempt on disk until the poller reprocesses it.
+		return &recovered, nil
 	}
 	if err := r.taskRunStore.Save(ctx, &recovered); err != nil {
 		return nil, err
@@ -172,11 +169,8 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	return true
 }
 
-// runningTaskRunsToRestore picks the persisted runs that may still have a
-// live Job. The controller tracks one run per idempotency key, so the most
-// recently updated run for each key is chosen first, whatever its state, and
-// only then checked for a recoverable Job name. This prevents an earlier
-// crash from reviving a run superseded by a newer, finished run.
+// runningTaskRunsToRestore considers only the latest run per idempotency key,
+// so a newer finished run prevents a superseded Job from being adopted.
 func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
@@ -197,15 +191,11 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 }
 
 func recoveryJobName(tr *taskrun.TaskRun) string {
-	switch tr.State {
-	case taskrun.StateRetrying:
-		if tr.PendingJobName != "" {
-			return tr.PendingJobName
-		}
-		return tr.JobName
-	case taskrun.StateRunning:
-		return tr.JobName
-	default:
-		return ""
+	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
+		return tr.PendingJobName
 	}
+	if tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying {
+		return tr.JobName
+	}
+	return ""
 }

@@ -1782,7 +1782,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
+	if err := r.markRelaunchRunning(tr); err != nil {
 		r.logger.ErrorContext(ctx, "failed to transition task run to running after fallback",
 			"task_run", tr.ID,
 			"error", err,
@@ -1820,15 +1820,17 @@ func (r *Reconciler) createRelaunchJob(ctx context.Context, tr *taskrun.TaskRun,
 	return nil
 }
 
-func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
+func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := tr.Transition(taskrun.StateRunning); err != nil {
 		return err
 	}
-	tr.JobName = jobName
-	tr.PendingJobName = ""
-	clearPreviousAttemptResult(tr)
+	if tr.PendingJobName != "" {
+		tr.JobName = tr.PendingJobName
+		tr.PendingJobName = ""
+		clearPreviousAttemptResult(tr)
+	}
 	return nil
 }
 
@@ -3270,7 +3272,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
+	if err := r.markRelaunchRunning(tr); err != nil {
 		r.logger.ErrorContext(ctx, "failed to transition task run to running after retry",
 			"task_run_id", tr.ID,
 			"error", err,

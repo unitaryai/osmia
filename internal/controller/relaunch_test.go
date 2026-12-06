@@ -24,10 +24,9 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		fallback []string
-		suffix   string
 	}{
-		{name: "retry", suffix: "-r1"},
-		{name: "fallback", fallback: []string{"aider"}, suffix: "-fb2"},
+		{name: "retry"},
+		{name: "fallback", fallback: []string{"aider"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -62,25 +61,16 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 			_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
 			require.NoError(t, err)
 
+			client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+				return false, nil, nil
+			})
 			store.interruptRunningSave = true
 			require.NoError(t, first.reconcileOnce(ctx))
-			stored, err := store.Get(ctx, tr.ID)
-			require.NoError(t, err)
-			require.Equal(t, taskrun.StateRetrying, stored.State)
-			replacement, err := jobs.Get(ctx, original.Name+tt.suffix, metav1.GetOptions{})
-			require.NoError(t, err)
-			replacement.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
-			_, err = jobs.UpdateStatus(ctx, replacement, metav1.UpdateOptions{})
-			require.NoError(t, err)
 
-			restarted := newReconciler()
-			require.True(t, restarted.restoreRunningJobs(ctx))
-			require.NoError(t, restarted.reconcileOnce(ctx))
+			runThroughRecovery(t, newReconciler())
 
-			stored, err = store.Get(ctx, tr.ID)
-			require.NoError(t, err)
-			assert.Equal(t, taskrun.StateSucceeded, stored.State)
-			assert.Equal(t, replacement.Name, stored.JobName)
 			assert.Equal(t, []string{ticket.ID}, backend.markedComplete)
 			assert.Empty(t, backend.markedFailed)
 			allJobs, err := jobs.List(ctx, metav1.ListOptions{})

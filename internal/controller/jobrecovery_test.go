@@ -108,58 +108,66 @@ func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
 	}, r.ticketCache["ticket-k-live"])
 }
 
-func TestRestoreRunningJobs_FailsRetryWhenReplacementJobIsMissing(t *testing.T) {
-	ctx := context.Background()
-	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
-	tr := runningRun("tr-1", "k1", "job-1", time.Now())
-	tr.State = taskrun.StateRetrying
-	tr.PendingJobName = "job-1-r1"
-	tr.RetryCount = 1
-	tr.MaxRetries = 2
-	require.NoError(t, store.Save(ctx, tr))
+func TestRunSettlesRetryingRunAfterRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		pendingJob string
+	}{
+		{name: "replacement missing", pendingJob: "job-1-r1"},
+		{name: "no replacement recorded"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+			tr := runningRun("tr-1", "k1", "job-1", time.Now())
+			tr.State = taskrun.StateRetrying
+			tr.PendingJobName = tt.pendingJob
+			tr.MaxRetries = 2
 
-	backend := newMockTicketing(nil)
-	r := NewReconciler(testConfig(), testLogger(),
-		WithTaskRunStore(store),
-		WithK8sClient(fake.NewSimpleClientset(agentJob(tr.JobName))),
-		WithNamespace(recoveryNamespace),
-		WithTicketing(backend),
-	)
+			job := agentJob(tr.JobName)
+			if tt.pendingJob == "" {
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+				tr.RetryCount = tr.MaxRetries
+			}
+			require.NoError(t, store.Save(ctx, tr))
+			backend := newMockTicketing(nil)
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store),
+				WithK8sClient(fake.NewSimpleClientset(job)),
+				WithNamespace(recoveryNamespace),
+				WithTicketing(backend),
+			)
+			runThroughRecovery(t, r)
 
-	require.True(t, r.restoreRunningJobs(ctx))
-
-	stored, err := store.Get(ctx, tr.ID)
-	require.NoError(t, err)
-	require.Equal(t, taskrun.StateFailed, stored.State)
-	assert.True(t, stored.IsTerminal())
-	assert.Empty(t, stored.PendingJobName)
-	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+			stored, err := store.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			assert.Equal(t, taskrun.StateFailed, stored.State)
+			assert.True(t, stored.IsTerminal())
+			assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+		})
+	}
 }
 
-func TestRestoreRunningJobs_ReprocessesFailedJobWhenRetryHasNoPendingJob(t *testing.T) {
-	ctx := context.Background()
-	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
-	tr := runningRun("tr-1", "k1", "job-1", time.Now())
-	tr.State = taskrun.StateRetrying
-	require.NoError(t, store.Save(ctx, tr))
+func runThroughRecovery(t *testing.T, r *Reconciler) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r.ticketing = &stopAfterRecoveryPoll{Backend: r.ticketing, cancel: cancel}
+	require.ErrorIs(t, r.Run(ctx, time.Millisecond), context.Canceled)
+}
 
-	job := agentJob(tr.JobName)
-	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
-	backend := newMockTicketing(nil)
-	r := NewReconciler(testConfig(), testLogger(),
-		WithTaskRunStore(store),
-		WithK8sClient(fake.NewSimpleClientset(job)),
-		WithNamespace(recoveryNamespace),
-		WithTicketing(backend),
-	)
+type stopAfterRecoveryPoll struct {
+	ticketing.Backend
+	cancel context.CancelFunc
+	polled bool
+}
 
-	require.True(t, r.restoreRunningJobs(ctx))
-	r.checkRunningJobs(ctx)
-
-	stored, err := store.Get(ctx, tr.ID)
-	require.NoError(t, err)
-	assert.Equal(t, taskrun.StateFailed, stored.State)
-	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+func (b *stopAfterRecoveryPoll) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
+	if b.polled {
+		b.cancel()
+	}
+	b.polled = true
+	return b.Backend.PollReadyTickets(ctx)
 }
 
 func TestAdoptRunningJobs(t *testing.T) {

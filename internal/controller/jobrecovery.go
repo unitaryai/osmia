@@ -91,9 +91,9 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		}
 
 		if tr.State == taskrun.StateRetrying {
-			recovered, err := r.restoreRelaunchedRun(ctx, tr, jobName)
+			recovered, err := r.restoreRetryingRun(ctx, tr, jobName)
 			if err != nil {
-				r.logger.WarnContext(ctx, "could not restore task run for replacement job",
+				r.logger.WarnContext(ctx, "could not restore retrying task run",
 					"task_run_id", tr.ID,
 					"job", jobName,
 					"error", err,
@@ -115,8 +115,15 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 	return counts
 }
 
-func (r *Reconciler) restoreRelaunchedRun(ctx context.Context, tr *taskrun.TaskRun, jobName string) (*taskrun.TaskRun, error) {
+func (r *Reconciler) restoreRetryingRun(ctx context.Context, tr *taskrun.TaskRun, jobName string) (*taskrun.TaskRun, error) {
 	recovered := *tr
+	if tr.PendingJobName == "" {
+		// The Job poller needs a Running run to reprocess the failed attempt.
+		if err := recovered.Transition(taskrun.StateRunning); err != nil {
+			return nil, err
+		}
+		return &recovered, nil
+	}
 	if err := r.markRelaunchRunning(&recovered, jobName); err != nil {
 		return nil, err
 	}
@@ -191,10 +198,13 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 
 func recoveryJobName(tr *taskrun.TaskRun) string {
 	switch tr.State {
+	case taskrun.StateRetrying:
+		if tr.PendingJobName != "" {
+			return tr.PendingJobName
+		}
+		return tr.JobName
 	case taskrun.StateRunning:
 		return tr.JobName
-	case taskrun.StateRetrying:
-		return tr.PendingJobName
 	default:
 		return ""
 	}

@@ -136,6 +136,32 @@ func TestRestoreRunningJobs_FailsRetryWhenReplacementJobIsMissing(t *testing.T) 
 	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
 }
 
+func TestRestoreRunningJobs_ReprocessesFailedJobWhenRetryHasNoPendingJob(t *testing.T) {
+	ctx := context.Background()
+	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+	tr := runningRun("tr-1", "k1", "job-1", time.Now())
+	tr.State = taskrun.StateRetrying
+	require.NoError(t, store.Save(ctx, tr))
+
+	job := agentJob(tr.JobName)
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+	backend := newMockTicketing(nil)
+	r := NewReconciler(testConfig(), testLogger(),
+		WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset(job)),
+		WithNamespace(recoveryNamespace),
+		WithTicketing(backend),
+	)
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	r.checkRunningJobs(ctx)
+
+	stored, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateFailed, stored.State)
+	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+}
+
 func TestAdoptRunningJobs(t *testing.T) {
 	now := time.Now()
 

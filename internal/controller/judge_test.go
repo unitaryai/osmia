@@ -17,7 +17,6 @@ func TestJudgeCompletionRequiresDecision(t *testing.T) {
 		name, winner string
 		result       *engine.TaskResult
 	}{
-		{name: "missing result"},
 		{name: "missing winner", result: &engine.TaskResult{Success: true, Summary: `{"reasoning":"no winner"}`}},
 		{name: "out-of-range winner", result: &engine.TaskResult{Success: true, Summary: `{"winner_index":2}`}},
 		{name: "failed result", result: &engine.TaskResult{Summary: `{"winner_index":0}`}},

@@ -68,7 +68,12 @@ func NewReader(logger *slog.Logger, opts ...ReaderOption) *Reader {
 // reading completes or the context is cancelled.
 func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh chan<- *StreamEvent) error {
 	return r.readStream(ctx, stream, func(event *StreamEvent) error {
-		return sendEvent(ctx, eventCh, event)
+		select {
+		case eventCh <- event:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	})
 }
 
@@ -145,15 +150,6 @@ func (r *Reader) handleLine(ctx context.Context, line []byte, emit func(*StreamE
 	return nil
 }
 
-func sendEvent(ctx context.Context, eventCh chan<- *StreamEvent, ev *StreamEvent) error {
-	select {
-	case eventCh <- ev:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // readLine returns the next line without its ending. A line whose content is
 // over maxBytes is discarded and tooLong is set. At EOF it may return a final
 // unterminated line together with io.EOF.
@@ -179,14 +175,22 @@ func readLine(br *bufio.Reader, maxBytes int) (line []byte, tooLong bool, err er
 	}
 }
 
-// ReadPodLogs follows a container's logs until the container exits or the context is cancelled.
+// ReadPodLogs connects to a running Kubernetes pod's log stream and reads
+// NDJSON events from the specified container. It delegates to ReadStream
+// for the actual parsing. The follow option is set so that the stream
+// remains open until the container exits or the context is cancelled.
 func (r *Reader) ReadPodLogs(
 	ctx context.Context,
 	client kubernetes.Interface,
 	namespace, podName, containerName string,
 	eventCh chan<- *StreamEvent,
 ) error {
-	stream, err := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{Follow: true, Container: containerName}).Stream(ctx)
+	opts := &corev1.PodLogOptions{
+		Follow:    true,
+		Container: containerName,
+	}
+
+	stream, err := client.CoreV1().Pods(namespace).GetLogs(podName, opts).Stream(ctx)
 	if err != nil {
 		return err
 	}

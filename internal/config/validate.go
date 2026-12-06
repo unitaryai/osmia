@@ -311,7 +311,9 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
+	if c.ReviewResponse.Enabled && !slices.ContainsFunc(c.Engines.DefaultChain(), func(name string) bool {
+		return c.Engines.configuredPromptEngine(name) != nil
+	}) {
 		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
 	}
 	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {

@@ -136,8 +136,7 @@ func (r *Reconciler) buildLaunchExecutionSpec(spec launchSpec) (*engine.Executio
 		return nil, fmt.Errorf("command engine requires shadow_command in shadow mode")
 	}
 
-	// The controller has authorised the shadow argv. Use the engine to build the
-	// base spec, then replace the command before the spec can reach a Job builder.
+	// The engine only accepts live tasks so the controller must authorise shadow argv.
 	task := spec.Task
 	task.Shadow = false
 	execSpec, err := spec.Engine.BuildExecutionSpec(task, spec.EngineConfig)
@@ -257,7 +256,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	format, emitsStream := r.streamFormatFor(spec.EngineName)
 	needsFinalResult := emitsStream && format.FinalResult
 
-	// Persist before admitting the Job to completion checks or capturing its result.
+	// Recovery needs the dispatched attempt even if completion starts immediately.
 	if tr.Shadow {
 		if err := r.taskRunStore.Save(ctx, tr); err != nil {
 			return nil, fmt.Errorf("%w: recording dispatched shadow job: %w", errShadowJobCreatePending, err)

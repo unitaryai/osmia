@@ -366,10 +366,6 @@ func PromptEngineChain(names []string, available func(string) bool) []string {
 	return eligible
 }
 
-func (e EnginesConfig) enablesPromptEngine(name string) bool {
-	return e.configuredPromptEngine(name) != nil
-}
-
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {
 	switch {
 	case name == claudeCodeEngine:

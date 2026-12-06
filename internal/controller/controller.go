@@ -743,7 +743,6 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		r.mu.RUnlock()
 	}
 
-	// Shadow intake caches the ticket after reserving its run.
 	if !shadow {
 		r.mu.Lock()
 		r.ticketCache[ticket.ID] = ticket
@@ -2937,7 +2936,6 @@ func (r *Reconciler) resolveAgentPod(ctx context.Context, jobName string) (*core
 	}
 }
 
-// startedAgentPod returns the first pod whose agent is running or finished.
 func startedAgentPod(pods []corev1.Pod) *corev1.Pod {
 	for i := range pods {
 		for _, cs := range pods[i].Status.ContainerStatuses {

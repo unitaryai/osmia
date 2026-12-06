@@ -36,7 +36,6 @@ type commandOutcome struct {
 	neverStarted bool
 }
 
-// completeCommandAttempt runs with the observed Job attempt claimed.
 func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition, format *adapters.Format) {
 	outcome, err := r.collectFinalResult(ctx, tr, job, condition.Type, format)
 	if errors.Is(err, errShadowPodTerminating) {

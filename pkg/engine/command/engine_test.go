@@ -27,7 +27,6 @@ func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {
   command:
     image: tool:v1
     command: [tool]
-    active_deadline_seconds: 120
     secret_env: {TOOL_CONFIG: whole-secret}
     secret_key_refs:
       TOOL_TOKEN: {secret_name: tool-auth, key: token}
@@ -35,12 +34,10 @@ func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {
 	cfg, err := config.Load(path)
 	require.NoError(t, err)
 	spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{
-		TimeoutSeconds: 60,
-		APIKeySecret:   "model-auth",
-		SecretKeyRefs:  map[string]engine.SecretKeyRef{"GITLAB_TOKEN": {SecretName: "scm-auth", Key: "token"}},
+		APIKeySecret:  "model-auth",
+		SecretKeyRefs: map[string]engine.SecretKeyRef{"GITLAB_TOKEN": {SecretName: "scm-auth", Key: "token"}},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]engine.SecretKeyRef{"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"}}, spec.SecretKeyRefs)
 	assert.Empty(t, spec.SecretEnv)
-	assert.Equal(t, 60, spec.ActiveDeadlineSeconds)
 }

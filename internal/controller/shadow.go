@@ -25,19 +25,15 @@ const shadowJobLookupWindow = time.Minute
 
 var errShadowJobCreatePending = errors.New("shadow job creation needs reconciliation")
 
+type ticketWriter interface {
+	MarkInProgress(context.Context, string) error
+	MarkComplete(context.Context, string, engine.TaskResult) error
+	MarkFailed(context.Context, string, string) error
+}
+
 type shadowTicketing struct {
-	backend ticketing.Backend
-	logger  *slog.Logger
+	logger *slog.Logger
 }
-
-var _ ticketing.Backend = shadowTicketing{}
-
-func (s shadowTicketing) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
-	return s.backend.PollReadyTickets(ctx)
-}
-
-func (s shadowTicketing) Name() string          { return s.backend.Name() }
-func (s shadowTicketing) InterfaceVersion() int { return s.backend.InterfaceVersion() }
 
 func (s shadowTicketing) MarkInProgress(ctx context.Context, ticketID string) error {
 	return s.skipWrite(ctx, ticketID, "mark_in_progress")
@@ -51,19 +47,15 @@ func (s shadowTicketing) MarkFailed(ctx context.Context, ticketID, _ string) err
 	return s.skipWrite(ctx, ticketID, "mark_failed")
 }
 
-func (s shadowTicketing) AddComment(ctx context.Context, ticketID, _ string) error {
-	return s.skipWrite(ctx, ticketID, "add_comment")
-}
-
 func (s shadowTicketing) skipWrite(ctx context.Context, ticketID, operation string) error {
 	s.logger.InfoContext(ctx, "shadow run skipped ticketing write", "ticket_id", ticketID, "operation", operation)
 	return nil
 }
 
 // Use the persisted shadow policy for writes on an existing run.
-func (r *Reconciler) ticketingForPolicy(shadow bool) ticketing.Backend {
+func (r *Reconciler) ticketingForPolicy(shadow bool) ticketWriter {
 	if shadow {
-		return shadowTicketing{backend: r.ticketing, logger: r.logger}
+		return shadowTicketing{logger: r.logger}
 	}
 	return r.ticketing
 }

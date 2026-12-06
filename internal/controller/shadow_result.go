@@ -65,7 +65,6 @@ func jobFailureReason(condition batchv1.JobCondition, fallback string) string {
 	return fallback
 }
 
-// readShadowResult distinguishes missing or invalid payloads from retryable API reads.
 func (r *Reconciler) readShadowResult(ctx context.Context, engineName string, job *batchv1.Job, condition batchv1.JobCondition) (*engine.TaskResult, string, error) {
 	pods := r.k8sClient.CoreV1().Pods(r.namespace)
 	list, err := pods.List(ctx, metav1.ListOptions{

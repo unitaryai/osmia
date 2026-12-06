@@ -454,6 +454,8 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 		engineChains:           make(map[string][]string),
 		streamReaders:          make(map[string]context.CancelFunc),
 		streamDone:             make(map[string]chan struct{}),
+		claimedAttempts:        make(map[string]struct{}),
+		commandResults:         make(map[string]commandStreamResult),
 		prmEvaluators:          make(map[string]*prm.Evaluator),
 		ticketCache:            make(map[string]ticketing.Ticket),
 		heartbeats:             make(map[string]*watchdog.Heartbeat),
@@ -1975,7 +1977,9 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	tr.JobName = job.Name
 	clearPreviousAttemptResult(tr)
 
-	// Persist the Job name so the controller can re-adopt this attempt after a restart.
+	// Persist the new state and Job name. Without this the store kept the
+	// Retrying state and the previous Job, so a controller restart could not
+	// find the fallback Job to re-adopt.
 	r.saveTaskRunOrLog(ctx, tr)
 	if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
 		r.startStreamReaderLocked(tr, format)
@@ -2679,7 +2683,9 @@ func (r *Reconciler) startStreamReader(ctx context.Context, tr *taskrun.TaskRun)
 }
 
 func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapters.Format) {
-	// Retry, fallback and continuation Jobs use attempt-specific names.
+	// The pod is found through its Job, not the TaskRun ID: continuation,
+	// retry and fallback Jobs are built with a suffixed ID, so a lookup by
+	// TaskRun ID would miss their pod, or find an earlier attempt's.
 	jobName := tr.JobName
 
 	streamCtx, cancel := context.WithCancel(r.backgroundContext())
@@ -2755,9 +2761,6 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 			if r.streamDone[tr.ID] == done && tr.JobName == jobName {
 				result := taskResultFromEvent(re, lastCost)
 				if format.FinalResult {
-					if r.commandResults == nil {
-						r.commandResults = make(map[string]commandStreamResult)
-					}
 					r.commandResults[tr.ID] = commandStreamResult{podUID: podUID, result: result}
 				} else {
 					tr.Result = result
@@ -4308,7 +4311,8 @@ func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRu
 		return
 	}
 
-	// The result summary may contain prose around the JSON object.
+	// Parse the JudgeDecision from the result summary. The judge may embed
+	// prose around the JSON block, so we extract the first {...} substring.
 	summaryJSON := tr.Result.Summary
 	if start, end := strings.Index(summaryJSON, "{"), strings.LastIndex(summaryJSON, "}"); start >= 0 && end > start {
 		summaryJSON = summaryJSON[start : end+1]

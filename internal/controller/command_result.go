@@ -127,7 +127,7 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 	r.mu.RLock()
 	cached := r.commandResults[tr.ID]
 	r.mu.RUnlock()
-	if cached.podUID == pod.UID && cached.result != nil {
+	if cached.podUID == pod.UID {
 		return commandOutcome{result: cached.result}, nil
 	}
 	event, err := reader.ReadCompletedResult(ctx, r.k8sClient, r.namespace, pod.Name, "agent")

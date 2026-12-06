@@ -35,6 +35,8 @@ type commandOutcome struct {
 	result       *engine.TaskResult
 	neverStarted bool
 	startedAt    *time.Time
+	finishedAt   *time.Time
+	podUID       string
 }
 
 // completeCommandAttempt runs with the observed Job attempt claimed.
@@ -47,6 +49,8 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 	r.mu.Lock()
 	tr.Result = outcome.result
 	tr.AttemptStartedAt = outcome.startedAt
+	tr.AttemptFinishedAt = outcome.finishedAt
+	tr.AttemptPodUID = outcome.podUID
 	r.mu.Unlock()
 	if err != nil {
 		r.cancelStreamReader(tr.ID)
@@ -122,21 +126,34 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 	r.mu.RLock()
 	cached := r.commandResults[tr.ID]
 	r.mu.RUnlock()
-	var startedAt *time.Time
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == "agent" && status.State.Terminated != nil && !status.State.Terminated.StartedAt.IsZero() {
-			startedAt = &status.State.Terminated.StartedAt.Time
-			break
+	outcome := commandOutcome{podUID: string(pod.UID)}
+	if terminated := terminatedCommandContainer(pod); terminated != nil {
+		if !terminated.StartedAt.IsZero() {
+			outcome.startedAt = &terminated.StartedAt.Time
+		}
+		if !terminated.FinishedAt.IsZero() {
+			outcome.finishedAt = &terminated.FinishedAt.Time
 		}
 	}
 	if cached.podUID == pod.UID && cached.result != nil {
-		return commandOutcome{result: cached.result, startedAt: startedAt}, nil
+		outcome.result = cached.result
+		return outcome, nil
 	}
 	event, err := reader.ReadCompletedResult(ctx, r.k8sClient, r.namespace, pod.Name, "agent")
 	if err != nil || event == nil {
 		return commandOutcome{}, err
 	}
-	return commandOutcome{result: taskResultFromEvent(event, agentstream.CostEvent{}), startedAt: startedAt}, nil
+	outcome.result = taskResultFromEvent(event, agentstream.CostEvent{})
+	return outcome, nil
+}
+
+func terminatedCommandContainer(pod *corev1.Pod) *corev1.ContainerStateTerminated {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "agent" {
+			return status.State.Terminated
+		}
+	}
+	return nil
 }
 
 // completedCommandPod returns nil only when the failed Job did not start the

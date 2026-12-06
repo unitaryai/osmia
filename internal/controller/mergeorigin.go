@@ -10,8 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/unitaryai/osmia/internal/metrics"
+	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
@@ -49,7 +54,17 @@ func (r *Reconciler) mergeReleaseCandidate(tr *taskrun.TaskRun) (mergeReleaseCan
 
 var errMergeVerificationPending = errors.New("merge release verification pending")
 
-func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.TaskRun, candidate mergeReleaseCandidate) (*taskrun.VerifiedMergeRequest, error) {
+const mergeRequestClockSkew = 2 * time.Minute
+
+type verifiedMergeOrigin struct {
+	request *taskrun.VerifiedMergeRequest
+	merged  *scm.PullRequest
+}
+
+func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.TaskRun, candidate mergeReleaseCandidate) (*verifiedMergeOrigin, error) {
+	if tr.AttemptFinishedAt == nil || tr.AttemptFinishedAt.IsZero() {
+		return nil, fmt.Errorf("%w: the agent container termination time is unavailable", errMergeVerificationPending)
+	}
 	backend, err := r.scmFor(candidate.repo.String())
 	if err != nil {
 		return nil, fmt.Errorf("%w: no scm backend available", errMergeVerificationPending)
@@ -77,8 +92,8 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 	if status == nil {
 		return nil, fmt.Errorf("%w: the scm request lookup returned no status", errMergeVerificationPending)
 	}
-	if status.State != "open" {
-		return nil, fmt.Errorf("scm did not report an open request")
+	if status.State != "open" && status.State != "merged" {
+		return nil, fmt.Errorf("scm did not report an open or merged request")
 	}
 	if status.BranchName != tr.Result.BranchName {
 		return nil, fmt.Errorf("scm reported a different source branch")
@@ -86,7 +101,8 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 	if !slices.Contains(r.config.MergeRelease.AllowedAuthors, status.Author) {
 		return nil, fmt.Errorf("the scm request author is not allowed")
 	}
-	if status.CreatedAt.IsZero() || status.CreatedAt.Before(*tr.AttemptStartedAt) {
+	if status.CreatedAt.IsZero() || status.CreatedAt.Before(*tr.AttemptStartedAt) ||
+		status.CreatedAt.After(tr.AttemptFinishedAt.Add(mergeRequestClockSkew)) {
 		return nil, fmt.Errorf("the scm request was not created during this attempt")
 	}
 	if status.BaseBranch != r.config.MergeRelease.TargetBranch {
@@ -98,10 +114,14 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 		status.ProjectID <= 0 || status.SourceProjectID != status.ProjectID || backend.Name() == "" {
 		return nil, fmt.Errorf("scm could not confirm the request identity or source repository")
 	}
-	return &taskrun.VerifiedMergeRequest{
+	verified := &verifiedMergeOrigin{request: &taskrun.VerifiedMergeRequest{
 		URL: canonical, Backend: backend.Name(), Instance: instance, ProjectID: status.ProjectID,
 		Number: status.Number, TargetBranch: status.BaseBranch,
-	}, nil
+	}}
+	if status.State == "merged" {
+		verified.merged = status
+	}
+	return verified, nil
 }
 
 func parseMergeReleaseURL(rawURL string) (string, int) {
@@ -165,23 +185,25 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 	r.mu.RUnlock()
 
 	mergeOrigin := r.config.MergeRelease.Enabled && completed.CurrentEngine == command.Name && completed.MergeRelease == nil
+	var verified *verifiedMergeOrigin
 	if mergeOrigin {
 		candidate, err := r.mergeReleaseCandidate(&completed)
 		if err == nil {
 			if completed.MergeVerificationURL == "" {
 				completed.MergeVerificationURL = candidate.requestURL
-				saved, saveErr := r.taskRunStore.SaveIfState(ctx, &completed, completed.State)
-				if saveErr != nil {
-					return false, fmt.Errorf("persisting pending merge release verification: %w", saveErr)
+				if saved, err := r.savePendingMergeVerification(ctx, tr, &completed); err != nil || !saved {
+					return false, err
 				}
-				if !saved {
-					return false, r.adoptSuccessfulOrigin(ctx, tr)
-				}
-				r.mu.Lock()
-				tr.MergeVerificationURL = candidate.requestURL
-				r.mu.Unlock()
 			}
-			completed.VerifiedMergeRequest, err = r.verifyMergeReleaseOrigin(ctx, &completed, candidate)
+			if completed.AttemptFinishedAt == nil || completed.AttemptFinishedAt.IsZero() {
+				if finishedAt := r.lookupMergeAttemptFinishingTime(ctx, &completed); finishedAt != nil {
+					completed.AttemptFinishedAt = finishedAt
+					if saved, err := r.savePendingMergeVerification(ctx, tr, &completed); err != nil || !saved {
+						return false, err
+					}
+				}
+			}
+			verified, err = r.verifyMergeReleaseOrigin(ctx, &completed, candidate)
 		}
 		if errors.Is(err, errMergeVerificationPending) {
 			return false, err
@@ -189,7 +211,8 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 		if err != nil {
 			r.logger.WarnContext(ctx, "merge release watch rejected", "task_run_id", tr.ID, "reason", err)
 		}
-		if completed.VerifiedMergeRequest != nil {
+		if verified != nil {
+			completed.VerifiedMergeRequest = verified.request
 			completed.MergeReleaseWatch = taskrun.MergeReleasePending
 		}
 	}
@@ -218,7 +241,59 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 	if !mergeOrigin {
 		r.saveTaskRunOrLog(ctx, tr)
 	}
+	if verified != nil {
+		r.watchVerifiedMergeOrigin(ctx, &completed, verified)
+	}
 	return true, nil
+}
+
+func (r *Reconciler) savePendingMergeVerification(ctx context.Context, tr, pending *taskrun.TaskRun) (bool, error) {
+	saved, err := r.taskRunStore.SaveIfState(ctx, pending, pending.State)
+	if err != nil {
+		return false, fmt.Errorf("persisting pending merge release verification: %w", err)
+	}
+	if !saved {
+		return false, r.adoptSuccessfulOrigin(ctx, tr)
+	}
+	r.mu.Lock()
+	tr.MergeVerificationURL, tr.AttemptFinishedAt = pending.MergeVerificationURL, pending.AttemptFinishedAt
+	r.mu.Unlock()
+	return true, nil
+}
+
+func (r *Reconciler) lookupMergeAttemptFinishingTime(ctx context.Context, run *taskrun.TaskRun) *time.Time {
+	if r.k8sClient == nil || run.JobName == "" || run.AttemptPodUID == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, finalResultTimeout)
+	defer cancel()
+	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, run.JobName, metav1.GetOptions{})
+	if err != nil {
+		return nil
+	}
+	pod, err := r.completedCommandPod(ctx, job, batchv1.JobComplete)
+	if err != nil || pod == nil || string(pod.UID) != run.AttemptPodUID {
+		return nil
+	}
+	terminated := terminatedCommandContainer(pod)
+	if terminated == nil || terminated.FinishedAt.IsZero() {
+		return nil
+	}
+	return &terminated.FinishedAt.Time
+}
+
+func (r *Reconciler) watchVerifiedMergeOrigin(ctx context.Context, run *taskrun.TaskRun, verified *verifiedMergeOrigin) {
+	if verified.merged != nil {
+		observation := reviewpoller.MergeObservation{
+			OriginID: run.ID, Backend: verified.request.Backend, Instance: verified.request.Instance, Request: *verified.merged,
+		}
+		err := r.observeMergeRelease(ctx, observation)
+		if err == nil {
+			return
+		}
+		r.logger.WarnContext(ctx, "processing verified merged request", "task_run_id", run.ID, "error", err)
+	}
+	r.registerForMergeRelease(run)
 }
 
 func (r *Reconciler) adoptSuccessfulOrigin(ctx context.Context, tr *taskrun.TaskRun) error {
@@ -258,6 +333,7 @@ func (r *Reconciler) retryMergeReleaseVerification(ctx context.Context, run *tas
 	if current.MergeVerificationURL == "" {
 		r.mu.Lock()
 		tr.MergeVerificationURL, tr.AttemptStartedAt, tr.Result = run.MergeVerificationURL, run.AttemptStartedAt, run.Result
+		tr.AttemptFinishedAt, tr.AttemptPodUID = run.AttemptFinishedAt, run.AttemptPodUID
 		r.mu.Unlock()
 	}
 	if current.State == taskrun.StateNeedsHuman {

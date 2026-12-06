@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
@@ -29,15 +30,16 @@ import (
 
 func TestMergeReleaseOriginRetriesSCMFailures(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		err   error
-		retry bool
+		name          string
+		err           error
+		retry, merged bool
 	}{
-		{"not found", &scm.HTTPStatusError{StatusCode: http.StatusNotFound}, false},
-		{"wrong backend", scm.ErrInvalidPullRequestURL, false},
-		{"timeout", context.DeadlineExceeded, true},
-		{"unavailable", &scm.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}, true},
-		{"rate limited", &scm.HTTPStatusError{StatusCode: http.StatusTooManyRequests}, true},
+		{"not found", &scm.HTTPStatusError{StatusCode: http.StatusNotFound}, false, false},
+		{"wrong backend", scm.ErrInvalidPullRequestURL, false, false},
+		{"timeout", context.DeadlineExceeded, true, false},
+		{"unavailable", &scm.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}, true, false},
+		{"rate limited", &scm.HTTPStatusError{StatusCode: http.StatusTooManyRequests}, true, false},
+		{"merged during the outage", &scm.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
@@ -61,16 +63,66 @@ func TestMergeReleaseOriginRetriesSCMFailures(t *testing.T) {
 			assert.False(t, poller.IsTracked(releaseRequest))
 			assert.Empty(t, tb.markedComplete)
 			require.NoError(t, f.jobs().Delete(f.ctx, pending.JobName, metav1.DeleteOptions{}))
-			f.scm.set(openReleaseRequest())
+			status := openReleaseRequest()
+			if tt.merged {
+				status.State, status.MergeSHA = "merged", releaseSHA
+			}
+			f.scm.set(status)
 			store = f.openStore()
 			_, poller, tb, stop = f.start(store)
 			run := f.waitForRun(store, id, taskrun.StateSucceeded)
-			stop()
 			assert.Empty(t, run.MergeVerificationURL)
-			assert.True(t, poller.IsTracked(releaseRequest))
+			if tt.merged {
+				assert.Equal(t, 1, f.releaseCreateCount(), "release starts without another SCM poll")
+				poller.Poll(f.ctx)
+				poller.Poll(f.ctx)
+				assert.Equal(t, 1, f.releaseCreateCount())
+			}
+			stop()
+			assert.Equal(t, !tt.merged, poller.IsTracked(releaseRequest))
 			assert.Equal(t, []string{"T-1"}, tb.markedComplete)
+			if tt.merged {
+				f.assertRestoredWatch(false)
+				assert.Equal(t, 1, f.releaseCreateCount())
+			}
 		})
 	}
+}
+
+func TestMergeReleaseOriginWaitsForTerminationTime(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.originFinishedAt = time.Time{}
+	store := f.openStore()
+	r, poller, ticketing, stop := f.start(store)
+	id := f.finishOriginJob(r, false)
+	require.Eventually(t, func() bool {
+		run, err := store.Get(f.ctx, id)
+		return err == nil && run.MergeVerificationURL == releaseRequest
+	}, 5*time.Second, 5*time.Millisecond)
+	stop()
+	assert.False(t, poller.IsTracked(releaseRequest))
+	assert.Empty(t, ticketing.markedComplete)
+
+	store = f.openStore()
+	_, poller, _, stop = f.start(store)
+	pending, err := store.Get(f.ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateRunning, pending.State)
+	assert.Equal(t, releaseRequest, pending.MergeVerificationURL)
+	assert.Nil(t, pending.AttemptFinishedAt)
+	assert.False(t, poller.IsTracked(releaseRequest))
+
+	pods := f.kube.CoreV1().Pods(releaseNamespace)
+	pod, err := pods.Get(f.ctx, "pod-"+id, metav1.GetOptions{})
+	require.NoError(t, err)
+	pod.Status.ContainerStatuses[0].State.Terminated.FinishedAt = metav1.NewTime(releaseAttemptFinish)
+	_, err = pods.UpdateStatus(f.ctx, pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	run := f.waitForRun(store, id, taskrun.StateSucceeded)
+	stop()
+	require.NotNil(t, run.AttemptFinishedAt)
+	assert.True(t, run.AttemptFinishedAt.Equal(releaseAttemptFinish))
+	assert.True(t, poller.IsTracked(releaseRequest))
 }
 
 func TestMergeReleaseLaunchWithoutJob(t *testing.T) {
@@ -200,7 +252,7 @@ func TestMergeReleaseCommentDelivery(t *testing.T) {
 func TestMergeReleaseKeysSeparateConfiguredInstances(t *testing.T) {
 	f := newReleaseFixture(t)
 	store := f.openStore()
-	for _, baseURL := range []string{"https://SCM.EXAMPLE:443/api/v4", "https://scm.example:8443/api/v4"} {
+	for _, baseURL := range []string{"https://SCM.EXAMPLE:443/api/v4/", "https://scm.example/other/api/v4"} {
 		f.scm.baseURL = baseURL
 		f.scm.set(openReleaseRequest())
 		r, poller, _, stop := f.start(store)
@@ -221,7 +273,54 @@ func TestMergeReleaseKeysSeparateConfiguredInstances(t *testing.T) {
 			keys = append(keys, run.IdempotencyKey)
 		}
 	}
-	assert.ElementsMatch(t, []string{releaseTestKey, "gitlab/https://scm.example:8443/12/!42@" + releaseSHA}, keys)
+	assert.ElementsMatch(t, []string{releaseTestKey, "gitlab/https://scm.example/other/api/v4/12/!42@" + releaseSHA}, keys)
+}
+
+func TestMergeReleaseCreatesJobWhenWatchCloseFails(t *testing.T) {
+	f := newReleaseFixture(t)
+	store := &interruptedMergeReleaseStore{TaskRunStore: f.openStore()}
+	store.blockWatchClose.Store(true)
+	r, poller, _, stop := f.start(store)
+	id := f.finishOriginJob(r, false)
+	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+	status := openReleaseRequest()
+	status.State, status.MergeSHA = "merged", releaseSHA
+	f.scm.set(status)
+	poller.Poll(f.ctx)
+	assert.Equal(t, 1, f.releaseCreateCount())
+	run, err := store.Get(f.ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.MergeReleasePending, run.MergeReleaseWatch)
+
+	store.blockWatchClose.Store(false)
+	poller.Poll(f.ctx)
+	stop()
+	run, err = store.Get(f.ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.MergeReleaseClosed, run.MergeReleaseWatch)
+	assert.Equal(t, 1, f.releaseCreateCount())
+}
+
+func TestMergeReleaseCreatesJobWhenLaunchUpdateFails(t *testing.T) {
+	f := newReleaseFixture(t)
+	store := &interruptedMergeReleaseStore{TaskRunStore: f.openStore()}
+	store.blockLaunchWrite.Store(true)
+	r, poller, _, stop := f.start(store)
+	f.finishOriginJob(r, false)
+	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+	status := openReleaseRequest()
+	status.State, status.MergeSHA = "merged", releaseSHA
+	f.scm.set(status)
+	poller.Poll(f.ctx)
+	job := f.releaseJob()
+	id := job.Labels[jobbuilder.LabelTaskRunID]
+	f.waitForRun(store, id, taskrun.StateLaunching)
+
+	store.blockLaunchWrite.Store(false)
+	f.waitForRun(store, id, taskrun.StateRunning)
+	stop()
+	assert.Equal(t, 1, f.releaseCreateCount())
+	assert.Equal(t, job.UID, f.releaseJob().UID)
 }
 
 func TestMergeReleaseStartupSkipsDeliveredTerminalRuns(t *testing.T) {

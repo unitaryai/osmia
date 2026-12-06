@@ -2213,6 +2213,8 @@ func clearPreviousAttemptResult(tr *taskrun.TaskRun) {
 	}
 	tr.Result = nil
 	tr.AttemptStartedAt = nil
+	tr.AttemptFinishedAt = nil
+	tr.AttemptPodUID = ""
 }
 
 // completedResult is the result to record for a run that succeeded: the

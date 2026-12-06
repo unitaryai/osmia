@@ -31,7 +31,6 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 	if r.config.ReviewResponse.Enabled {
 		r.registerReviewComments(tr, prURL)
 	}
-	r.registerForMergeRelease(tr)
 }
 
 func (r *Reconciler) registerReviewComments(tr *taskrun.TaskRun, prURL string) {
@@ -88,6 +87,10 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
 	if r.reviewPoller == nil || !r.config.MergeRelease.Enabled || tr.MergeReleaseWatch != taskrun.MergeReleasePending ||
 		tr.State != taskrun.StateSucceeded || tr.VerifiedMergeRequest == nil || tr.VerifiedMergeRequest.Instance == "" {
+		return
+	}
+	if tr.AttemptFinishedAt == nil || tr.AttemptFinishedAt.IsZero() {
+		r.logger.Warn("merge release watch has no agent termination time", "task_run_id", tr.ID)
 		return
 	}
 	prURL := tr.VerifiedMergeRequest.URL

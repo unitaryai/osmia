@@ -16,7 +16,7 @@ type InstanceProvider interface {
 	BaseURL() string
 }
 
-// Instance identifies a backend by the scheme, host and port of its API URL.
+// Instance identifies a backend by the scheme, host, port and path of its API URL.
 func Instance(backend Backend) string {
 	provider, ok := backend.(InstanceProvider)
 	if !ok {
@@ -34,7 +34,7 @@ func Instance(backend Backend) string {
 	} else if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
-	return u.Scheme + "://" + host
+	return u.Scheme + "://" + host + strings.TrimRight(u.EscapedPath(), "/")
 }
 
 // HTTPStatusError is an unsuccessful SCM HTTP response.

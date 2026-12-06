@@ -147,6 +147,10 @@ type TaskRun struct {
 	MergeVerificationURL string `json:"merge_verification_url,omitempty"`
 	// AttemptStartedAt is the start time of the container that produced Result.
 	AttemptStartedAt *time.Time `json:"attempt_started_at,omitempty"`
+	// AttemptFinishedAt is the termination time of that container.
+	AttemptFinishedAt *time.Time `json:"attempt_finished_at,omitempty"`
+	// AttemptPodUID identifies the pod that produced Result.
+	AttemptPodUID string `json:"attempt_pod_uid,omitempty"`
 	// CommentPending is the ticket comment still awaiting delivery.
 	CommentPending       string     `json:"comment_pending,omitempty"`
 	CommentReleaseKey    string     `json:"comment_release_key,omitempty"`

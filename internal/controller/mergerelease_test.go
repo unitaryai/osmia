@@ -48,10 +48,13 @@ const (
 	releaseRepo      = "https://gitlab.com/team/repo"
 	releaseRequest   = releaseRepo + "/-/merge_requests/42"
 	releaseSHA       = "a14346388d1f43b47e841054f8ca31e99d6e7048"
-	releaseTestKey   = "gitlab/https://scm.example/12/!42@" + releaseSHA
+	releaseTestKey   = "gitlab/https://scm.example/api/v4/12/!42@" + releaseSHA
 )
 
-var releaseAttemptStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+var (
+	releaseAttemptStart  = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	releaseAttemptFinish = releaseAttemptStart.Add(time.Minute)
+)
 
 func TestMergeReleaseOrigin(t *testing.T) {
 	for _, tt := range []struct {
@@ -65,9 +68,11 @@ func TestMergeReleaseOrigin(t *testing.T) {
 		{name: "wrong reported branch", branch: "someone/else"},
 		{name: "wrong SCM branch", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-2" }},
 		{name: "source repository is a fork", status: func(pr *scm.PullRequest) { pr.SourceProjectID = 13 }},
-		{name: "already merged", status: func(pr *scm.PullRequest) { pr.State = "merged" }},
+		{name: "closed unmerged", status: func(pr *scm.PullRequest) { pr.State = "closed" }},
 		{name: "wrong author", status: func(pr *scm.PullRequest) { pr.Author = "osmia-scm" }},
 		{name: "old request", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptStart.Add(-time.Second) }},
+		{name: "creation at the upper bound", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptFinish.Add(2 * time.Minute) }, wantWatch: true},
+		{name: "creation later than the upper bound", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptFinish.Add(2*time.Minute + time.Nanosecond) }},
 		{name: "retargeted before verification", status: func(pr *scm.PullRequest) { pr.BaseBranch = "other" }},
 		{name: "only an earlier attempt reported the request", prior: true},
 	} {
@@ -97,7 +102,7 @@ func TestMergeReleaseOrigin(t *testing.T) {
 			assert.Equal(t, tt.wantWatch, poller.IsTracked(releaseRequest))
 			if tt.wantWatch {
 				assert.Equal(t, &taskrun.VerifiedMergeRequest{
-					URL: releaseRequest, Backend: "gitlab", Instance: "https://scm.example", ProjectID: 12, Number: 42, TargetBranch: "main",
+					URL: releaseRequest, Backend: "gitlab", Instance: "https://scm.example/api/v4", ProjectID: 12, Number: 42, TargetBranch: "main",
 				}, run.VerifiedMergeRequest)
 			} else {
 				assert.Nil(t, run.VerifiedMergeRequest)
@@ -233,7 +238,7 @@ func TestMergeRelease(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, releaseTestKey, record.IdempotencyKey)
 			assert.Equal(t, "T-1", record.TicketID)
-			completeReleaseTestJob(t, f.kube, job, "release-pod")
+			completeReleaseTestJob(t, f.kube, job, "release-pod", releaseAttemptFinish)
 			f.waitForRun(store, releaseID, tt.wantState)
 			if !tt.comment {
 				require.Eventually(t, func() bool {
@@ -330,6 +335,7 @@ type releaseFixture struct {
 	scm                  *mergeReleaseSCM
 	kube                 releaseTestKube
 	originLog, resultLog string
+	originFinishedAt     time.Time
 	clock                *clocktesting.FakeClock
 	commentError         error
 	posts                atomic.Int32
@@ -341,7 +347,8 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 	f := &releaseFixture{
 		t: t, ctx: context.Background(), cfg: testConfig(), db: filepath.Join(t.TempDir(), "taskruns.db"),
 		scm:       &mergeReleaseSCM{status: openReleaseRequest(), baseURL: "https://SCM.EXAMPLE:443/api/v4/"},
-		originLog: releaseOriginLog("osmia/T-1", releaseRequest), clock: clocktesting.NewFakeClock(time.Now()), logger: testLogger(),
+		originLog: releaseOriginLog("osmia/T-1", releaseRequest), originFinishedAt: releaseAttemptFinish,
+		clock: clocktesting.NewFakeClock(time.Now()), logger: testLogger(),
 	}
 	f.cfg.Engines.Default = command.Name
 	f.cfg.Engines.Command = &command.Config{
@@ -418,7 +425,7 @@ func (f *releaseFixture) finishOriginJob(r *Reconciler, prior bool) string {
 	r.mu.Unlock()
 	job, err := f.jobs().Get(f.ctx, jobName, metav1.GetOptions{})
 	require.NoError(f.t, err)
-	completeReleaseTestJob(f.t, f.kube, *job, "pod-"+id)
+	completeReleaseTestJob(f.t, f.kube, *job, "pod-"+id, f.originFinishedAt)
 	return id
 }
 
@@ -604,6 +611,8 @@ func openReleaseRequest() scm.PullRequest {
 type interruptedMergeReleaseStore struct {
 	taskrun.TaskRunStore
 	blockOrigin      atomic.Bool
+	blockWatchClose  atomic.Bool
+	blockLaunchWrite atomic.Bool
 	originFailed     chan struct{}
 	interruptLaunch  bool
 	interruptComment bool
@@ -623,12 +632,19 @@ func (s *interruptedMergeReleaseStore) SaveIfState(ctx context.Context, run *tas
 }
 
 func (s *interruptedMergeReleaseStore) UpdateIfState(ctx context.Context, id string, state taskrun.State, update func(*taskrun.TaskRun) (bool, error)) (*taskrun.TaskRun, error) {
+	if state == taskrun.StateLaunching && s.blockLaunchWrite.Load() {
+		return nil, errors.New("launch update could not start")
+	}
 	return s.TaskRunStore.UpdateIfState(ctx, id, state, func(run *taskrun.TaskRun) (bool, error) {
+		watch := run.MergeReleaseWatch
 		if s.interruptComment && run.CommentPending != "" {
 			return false, errors.New("interrupted terminal comment delivery")
 		}
 		hadComment := run.CommentPending != ""
 		changed, err := update(run)
+		if watch == taskrun.MergeReleasePending && run.MergeReleaseWatch == taskrun.MergeReleaseClosed && s.blockWatchClose.Load() {
+			return false, errors.New("interrupted watch close")
+		}
 		if hadComment && changed && run.CommentPending == "" && s.interruptAck.CompareAndSwap(true, false) {
 			s.ackFailed.Store(true)
 			return false, errors.New("interrupted comment acknowledgement")
@@ -667,7 +683,7 @@ func (p releaseTestPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.
 	return p.logs.GetLogs(name, opts)
 }
 
-func completeReleaseTestJob(t *testing.T, kube releaseTestKube, job batchv1.Job, podName string) {
+func completeReleaseTestJob(t *testing.T, kube releaseTestKube, job batchv1.Job, podName string, finishedAt time.Time) {
 	t.Helper()
 	ctx := context.Background()
 	if job.UID == "" {
@@ -682,7 +698,9 @@ func completeReleaseTestJob(t *testing.T, kube releaseTestKube, job batchv1.Job,
 		Status: corev1.PodStatus{
 			Phase: corev1.PodSucceeded,
 			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{StartedAt: metav1.NewTime(releaseAttemptStart)}},
+				Name: "agent", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					StartedAt: metav1.NewTime(releaseAttemptStart), FinishedAt: metav1.NewTime(finishedAt),
+				}},
 			}},
 		},
 	}

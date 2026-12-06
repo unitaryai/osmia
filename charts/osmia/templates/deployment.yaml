@@ -53,6 +53,7 @@ spec:
           {{- end }}
           args:
             - --config=/etc/osmia/config.yaml
+            - --namespace={{ .Release.Namespace }}
             - --metrics-addr=:{{ .Values.metrics.port }}
             {{- if .Values.leaderElection.enabled }}
             - --leader-elect=true

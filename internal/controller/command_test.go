@@ -332,12 +332,12 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	origin.MergeRequestEngines = map[string]string{mrURL: command.Name}
 	origin.EngineAttempts = []string{command.Name, "codex"}
 	origin.RepoURL = "git@gitlab.com:team/repo.git"
-	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: "stale/result-branch"}
+	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: branch}
 	require.NoError(t, origin.Transition(taskrun.StateRunning))
 	require.NoError(t, origin.Transition(taskrun.StateSucceeded))
 	require.NoError(t, store.Save(ctx, origin))
 
-	backend := commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: repoURL}, comments: []scm.ReviewComment{{
+	backend := commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: repoURL, HeadSHA: "0123456789012345678901234567890123456789"}, comments: []scm.ReviewComment{{
 		ID: "comment-1", Author: "review-bot", FilePath: "main.go", Line: 3, Body: body, Created: time.Now(),
 	}}}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(&backend)
@@ -345,7 +345,7 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	cfg.Engines.Default = "codex"
 	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}),
 		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(k8s), WithNamespace("test-ns"),
-		WithTaskRunStore(store), WithTicketing(newMockTicketing(nil)), WithReviewPoller(poller))
+		WithTaskRunStore(store), WithTicketing(newMockTicketing(nil)), WithReviewPoller(poller), WithSCMBackend(&backend))
 	done := make(chan error, 1)
 	go func() { done <- r.Run(ctx, time.Millisecond) }()
 	t.Cleanup(func() {
@@ -372,6 +372,7 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	// Check values without printing the container environment.
 	require.True(t, env["OSMIA_REPO_URL"] == repoURL, "follow-up must use the SCM-reported repository URL")
 	require.True(t, env["OSMIA_BRANCH"] == branch, "follow-up must receive the reported branch")
+	require.True(t, env["OSMIA_HEAD_SHA"] == backend.status.HeadSHA, "follow-up must receive the current SCM head")
 	require.True(t, env["OSMIA_PRIOR_MR_URL"] == mrURL, "follow-up must receive the original MR URL")
 	require.True(t, env["OSMIA_FOLLOW_UP"] == "true", "follow-up flag must be set")
 	path := env["OSMIA_REVIEW_COMMENTS_PATH"]
@@ -395,6 +396,7 @@ type commandReviewSCM struct {
 	comments []scm.ReviewComment
 	status   scm.PullRequest
 	replies  []string
+	notes    []string
 	pipeline *scm.Pipeline
 }
 
@@ -406,7 +408,11 @@ func (b commandReviewSCM) GetPullRequestStatus(context.Context, string) (*scm.Pu
 	return &b.status, nil
 }
 
-func (b *commandReviewSCM) ReplyToComment(_ context.Context, _, commentID, _, _ string) error {
+func (b *commandReviewSCM) ReplyToComment(_ context.Context, _, commentID, _, body string) error {
+	if commentID == "" {
+		b.notes = append(b.notes, body)
+		return nil
+	}
 	b.replies = append(b.replies, commentID)
 	return nil
 }

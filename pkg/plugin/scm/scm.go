@@ -36,14 +36,16 @@ type ReviewComment struct {
 type PullRequest struct {
 	// SourceRepoURL is the SCM-reported repository that owns BranchName.
 	SourceRepoURL string `json:"source_repo_url,omitempty"`
-	ID            string `json:"id"`
-	Number        int    `json:"number"`
-	Title         string `json:"title"`
-	Description   string `json:"description"`
-	URL           string `json:"url"`
-	BranchName    string `json:"branch_name"`
-	BaseBranch    string `json:"base_branch"`
-	State         string `json:"state"` // "open", "closed", "merged"
+	// HeadSHA is the current commit on the source branch.
+	HeadSHA     string `json:"head_sha,omitempty"`
+	ID          string `json:"id"`
+	Number      int    `json:"number"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	URL         string `json:"url"`
+	BranchName  string `json:"branch_name"`
+	BaseBranch  string `json:"base_branch"`
+	State       string `json:"state"` // "open", "closed", "merged"
 }
 
 // CreatePullRequestInput contains the parameters for creating a new
@@ -81,7 +83,7 @@ type Backend interface {
 	// directly to that discussion thread (most reliable for DiffNotes).
 	// When threadID is empty, the implementation looks up the thread from
 	// commentID. Falls back to a standalone note if the thread cannot be
-	// determined.
+	// determined. Pass empty comment and thread IDs to post a standalone note.
 	ReplyToComment(ctx context.Context, prURL string, commentID string, threadID string, body string) error
 
 	// ResolveThread marks a review thread as resolved. Implementations

@@ -233,7 +233,7 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"number":42,"state":"closed","merged":true,
 			"html_url":"https://github.com/acme/widgets/pull/42",
-			"head":{"ref":"feature/x","repo":{"html_url":"https://github.com/fork/widgets"}}}`))
+			"head":{"ref":"feature/x","sha":"source-sha","repo":{"html_url":"https://github.com/fork/widgets"}}}`))
 	}))
 	defer srv.Close()
 
@@ -245,6 +245,7 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 	assert.Equal(t, "merged", pr.State)
 	assert.Equal(t, "feature/x", pr.BranchName)
 	assert.Equal(t, "https://github.com/fork/widgets", pr.SourceRepoURL)
+	assert.Equal(t, "source-sha", pr.HeadSHA)
 }
 
 func TestGitHubSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

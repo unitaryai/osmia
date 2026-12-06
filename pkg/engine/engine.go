@@ -94,6 +94,8 @@ type Task struct {
 	// instruct the agent to push additional commits to the existing branch
 	// rather than creating a new MR.
 	PriorMergeRequestURL string `json:"prior_merge_request_url,omitempty"`
+	// ReviewHeadSHA pins a review follow-up to the SCM-reported source commit.
+	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
 	// ReviewCommentsPath identifies a review follow-up and its mounted feedback file.
 	ReviewCommentsPath string `json:"review_comments_path,omitempty"`
 	// SessionID, when non-empty, tells the engine to resume the named Claude

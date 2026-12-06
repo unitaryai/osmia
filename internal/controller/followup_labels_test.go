@@ -48,7 +48,8 @@ func TestReviewFollowUpKeepsOriginalProfileLabelsAfterRecovery(t *testing.T) {
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 	eng := &recordingEngine{name: "claude-code"}
 	recovered := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
-		WithEngine(eng), WithJobBuilder(&mockJobBuilder{}))
+		WithEngine(eng), WithJobBuilder(&mockJobBuilder{}), WithSCMBackend(backend),
+		WithK8sClient(fake.NewSimpleClientset()))
 	defer recovered.stopEarly()
 
 	recovered.restoreReviewTracking(ctx)
@@ -74,6 +75,7 @@ func TestReviewFollowUpDeclinesUnverifiedOrigin(t *testing.T) {
 		{name: "SCM omits branch", sourceRepo: repo},
 		{name: "SCM omits source repository", branch: "actual"},
 		{name: "source is a fork", branch: "actual", sourceRepo: "https://gitlab.com/fork/repo"},
+		{name: "head is not the recorded branch", branch: "different", sourceRepo: repo},
 		{name: "source differs from the ticket repository", branch: "actual", sourceRepo: repo, ticketRepo: "https://gitlab.com/other/repo"},
 		{name: "legacy run switched engines", branch: "actual", sourceRepo: repo, attempts: []string{"codex", "claude-code"}},
 	} {
@@ -81,7 +83,7 @@ func TestReviewFollowUpDeclinesUnverifiedOrigin(t *testing.T) {
 			ctx := context.Background()
 			store := taskrun.NewMemoryStore()
 			origin := succeeded("origin", mr, time.Now())
-			origin.RepoURL, origin.Result.BranchName = repo, "stored"
+			origin.RepoURL, origin.Result.BranchName = repo, "actual"
 			if tt.ticketRepo != "" {
 				origin.RepoURL = tt.ticketRepo
 			}

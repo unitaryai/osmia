@@ -395,10 +395,9 @@ func (b *GitLabSCMBackend) ReplyToComment(ctx context.Context, prURL string, com
 	}
 
 	// Fall back to posting a standalone note.
-	b.logger.Warn("could not determine thread for comment, posting standalone note",
-		"pr_url", prURL,
-		"comment_id", commentID,
-	)
+	if commentID != "" {
+		b.logger.Warn("could not determine thread for comment, posting standalone note", "pr_url", prURL, "comment_id", commentID)
+	}
 	apiURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/notes", b.baseURL, encodedPath, mrIID)
 	return b.doPost(ctx, apiURL, map[string]string{"body": body})
 }
@@ -526,6 +525,7 @@ func prFromMR(mr glMR) *scm.PullRequest {
 		Description: mr.Description,
 		URL:         mr.WebURL,
 		BranchName:  mr.SourceBranch,
+		HeadSHA:     mr.SHA,
 		BaseBranch:  mr.TargetBranch,
 		State:       state,
 	}

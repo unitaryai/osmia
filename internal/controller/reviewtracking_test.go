@@ -60,12 +60,11 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 			OriginalTitle:       "UC2: fail a policy",
 			OriginalDescription: "## Problem",
 			RepoURL:             repo,
-			FollowUpCount:       0,
 			HandledUntil:        finished,
 		}, got[0])
 	})
 
-	t.Run("follow-ups carry over the budget and move the handled point forward", func(t *testing.T) {
+	t.Run("legacy follow-ups move the handled point forward", func(t *testing.T) {
 		second := finished.Add(40 * time.Minute)
 		runs := []*taskrun.TaskRun{
 			succeeded("tr-1", mr256, finished),
@@ -76,7 +75,6 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		got := reviewTrackingFromTaskRuns(runs, restoreNow)
 
 		require.Len(t, got, 1)
-		assert.Equal(t, 2, got[0].FollowUpCount)
 		assert.Equal(t, second, got[0].HandledUntil)
 		assert.Equal(t, second, got[0].LastFollowUpAt, "failed pipelines are judged against the last real follow-up")
 	})

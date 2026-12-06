@@ -176,7 +176,8 @@ type Reconciler struct {
 
 	// reviewPoller monitors open PRs/MRs for review comments and emits
 	// follow-up task requests. Nil when review response is disabled.
-	reviewPoller *reviewpoller.Poller
+	reviewPoller        *reviewpoller.Poller
+	reviewBudgetNotices map[string]*taskrun.TaskRun
 
 	// ticketNotificationRefs caches the thread reference (e.g. Slack message
 	// timestamp) returned by NotifyStart for each ticket ID so that
@@ -458,6 +459,7 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 		taskRunRole:            make(map[string]string),
 		taskRunToTournament:    make(map[string]string),
 		ticketNotificationRefs: make(map[string]string),
+		reviewBudgetNotices:    make(map[string]*taskrun.TaskRun),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -599,6 +601,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	// holds plaintext credentials, and being at the job limit is no reason
 	// to leave it there.
 	defer r.sweepOrphanedTaskSecrets(ctx)
+	defer r.retryReviewBudgetNotices(ctx)
 
 	// Check concurrent job limit.
 	activeCount := r.activeJobCount()
@@ -628,7 +631,13 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	// Drain any follow-up requests from the review poller and submit jobs.
 	if r.reviewPoller != nil {
 		for _, req := range r.reviewPoller.DrainFollowUps() {
-			r.processFollowUpTask(ctx, req)
+			if activeCount >= maxConcurrent {
+				r.reviewPoller.FinishFollowUp(req, false, true)
+				continue
+			}
+			if r.processFollowUpTask(ctx, req) {
+				activeCount++
+			}
 		}
 	}
 
@@ -1304,81 +1313,6 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 		"task_run_id", tr.ID,
 		"parent_ticket_id", tr.ParentTicketID,
 		"duration", time.Since(tr.CreatedAt),
-	)
-}
-
-// processFollowUpTask creates and launches a K8s Job for a review follow-up
-// request. Unlike ProcessTicket, it skips ticketing backend calls (no
-// MarkInProgress) and sets the review-specific TaskRun fields.
-func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) {
-	tr, job, err := r.buildReviewFollowUp(ctx, req)
-	if err != nil {
-		r.logger.WarnContext(ctx, "cannot launch review follow-up", "pr_url", req.PRURL, "error", err)
-		return
-	}
-	engineName := tr.CurrentEngine
-	engineChain := []string{engineName}
-
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		r.logger.ErrorContext(ctx, "failed to prepare session storage for review follow-up",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		return
-	}
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save review follow-up task run",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
-
-	if r.k8sClient != nil {
-		if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
-			r.logger.ErrorContext(ctx, "failed to create K8s job for review follow-up",
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-			return
-		}
-	}
-
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		r.logger.ErrorContext(ctx, "failed to transition review follow-up to running",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		return
-	}
-	tr.JobName = job.Name
-
-	r.mu.Lock()
-	r.taskRuns[tr.IdempotencyKey] = tr
-	r.engineChains[tr.IdempotencyKey] = engineChain
-	tr.EngineChain = engineChain
-	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save review follow-up task run after launch",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
-
-	metrics.ActiveJobs.Inc()
-	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
-
-	if r.engineEmitsStream(engineName) {
-		r.startStreamReader(ctx, tr)
-	}
-
-	r.logger.InfoContext(ctx, "review follow-up job created",
-		"parent_ticket_id", req.TicketID,
-		"pr_url", req.PRURL,
-		"task_run_id", tr.ID,
-		"engine", engineName,
-		"job", job.Name,
 	)
 }
 

@@ -56,13 +56,15 @@ func TestReviewFollowUpUsesEarliestTaskRun(t *testing.T) {
 				require.NoError(t, store.Save(ctx, later))
 			}
 			client := fake.NewSimpleClientset()
-			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store),
+			backend := &commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo, HeadSHA: "head"}}
+			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithSCMBackend(backend),
 				WithEngine(&mockEngine{name: "claude-code"}), WithEngine(commandEngine()),
 				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(client), WithNamespace("test-ns"))
 			defer r.stopEarly()
 			req := reviewpoller.FollowUpRequest{
 				PRURL: reviewTestMR, TicketID: origin.TicketID, RepoURL: reviewTestRepo,
 				SourceRepoURL: reviewTestRepo, BranchName: "actual", OriginalTitle: "Fix",
+				Comments: []reviewpoller.ClassifiedComment{{ReviewComment: scm.ReviewComment{ID: "1", Body: "fix this"}}},
 			}
 			_, err := r.validateReviewFollowUp(ctx, &req)
 			if tt.wantJob {
@@ -105,14 +107,14 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			origin.Engine, origin.CurrentEngine = tt.engine.Name(), tt.engine.Name()
 			require.NoError(t, store.Save(ctx, origin))
 			backend := &commandReviewSCM{
-				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo, HeadSHA: "head"},
 				comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: tt.body, Created: time.Now()}},
 			}
 			poller := reviewpoller.New(config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 			client := fake.NewSimpleClientset()
 			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(tt.engine),
 				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns", jobbuilder.WithPodAnnotations(tt.annotations))),
-				WithK8sClient(client), WithNamespace("test-ns"), WithTicketing(newMockTicketing(nil)), WithReviewPoller(poller))
+				WithK8sClient(client), WithNamespace("test-ns"), WithTicketing(newMockTicketing(nil)), WithReviewPoller(poller), WithSCMBackend(backend))
 			defer r.stopEarly()
 
 			r.restoreReviewTracking(ctx)
@@ -135,7 +137,7 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			require.Len(t, requests, 1, "declining oversized input must leave the slot for the next batch")
 			require.Len(t, requests[0].Comments, 1)
 			assert.Equal(t, "2", requests[0].Comments[0].ID)
-			assert.Equal(t, []string{"2"}, backend.replies)
+			assert.Empty(t, backend.replies)
 
 			// Exercise the launch-time backstop after an input changes between
 			// preflight and Job creation.
@@ -181,7 +183,7 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 			cfg := config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1}
 			poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()),
-				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller), WithSCMBackend(backend))
 			defer r.stopEarly()
 			r.restoreReviewTracking(ctx)
 
@@ -203,7 +205,7 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 			require.Len(t, requests, 1, "declining a request must not spend the follow-up slot")
 			require.Len(t, requests[0].Comments, 1)
 			assert.Equal(t, wantID, requests[0].Comments[0].ID)
-			assert.Equal(t, []string{wantID}, backend.replies)
+			assert.Empty(t, backend.replies, "acknowledgement is deferred until launch")
 		})
 	}
 }
@@ -218,14 +220,14 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	require.NoError(t, store.Save(ctx, origin))
 	require.NoError(t, store.Save(ctx, later))
 	backend := &commandReviewSCM{
-		status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+		status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo, HeadSHA: "head"},
 		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
 	}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 	client := fake.NewSimpleClientset()
 	eng := &recordingEngine{name: "claude-code"}
 	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(eng),
-		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(client), WithNamespace("test-ns"), WithReviewPoller(poller))
+		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(client), WithNamespace("test-ns"), WithReviewPoller(poller), WithSCMBackend(backend))
 	defer r.stopEarly()
 
 	r.restoreReviewTracking(ctx)
@@ -241,8 +243,7 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	assert.Contains(t, req.Description(), origin.TicketDescription)
 	assert.NotContains(t, req.Description(), later.TicketDescription)
 
-	// The accepted request retains its own origin even if the store becomes unavailable.
-	store.listErr = errors.New("store temporarily unavailable")
+	// The accepted request keeps its verified origin metadata for dispatch.
 	origin.TicketTitle = "Changed title"
 	origin.ResultEngine = command.Name
 	r.processFollowUpTask(ctx, req)
@@ -276,12 +277,12 @@ func TestReviewFollowUpRejectsConflictingLegacyEngine(t *testing.T) {
 			origin.RepoURL, origin.ResultEngine, origin.EngineAttempts = reviewTestRepo, tt.resultEngine, tt.attempts
 			require.NoError(t, store.Save(ctx, origin))
 			backend := &commandReviewSCM{
-				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo, HeadSHA: "head"},
 				comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
 			}
 			poller := reviewpoller.New(config.ReviewResponseConfig{ReplyToComments: true}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()),
-				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller), WithSCMBackend(backend))
 			defer r.stopEarly()
 			r.restoreReviewTracking(ctx)
 			poller.PollOnce(ctx)
@@ -299,14 +300,14 @@ func TestReviewFollowUpRetriesStoreReadFailure(t *testing.T) {
 	origin.CurrentEngine = origin.Engine
 	require.NoError(t, store.Save(ctx, origin))
 	backend := &commandReviewSCM{
-		status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo},
+		status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo, HeadSHA: "head"},
 		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
 		pipeline: &scm.Pipeline{ID: "CI-1", Status: scm.PipelineFailed},
 	}
 	cfg := config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1, FixFailedPipelines: true}
 	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(&mockEngine{name: "claude-code"}),
-		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller), WithSCMBackend(backend))
 	defer r.stopEarly()
 	r.restoreReviewTracking(ctx)
 
@@ -323,7 +324,7 @@ func TestReviewFollowUpRetriesStoreReadFailure(t *testing.T) {
 	assert.Equal(t, "1", requests[0].Comments[0].ID)
 	require.NotNil(t, requests[0].FailedPipeline)
 	assert.Equal(t, "CI-1", requests[0].FailedPipeline.ID)
-	assert.Equal(t, []string{"1"}, backend.replies)
+	assert.Empty(t, backend.replies, "acknowledgement is deferred until launch")
 }
 
 type reviewReadStore struct {

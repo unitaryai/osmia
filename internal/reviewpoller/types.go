@@ -45,8 +45,8 @@ type TrackedPR struct {
 	OriginalDescription string
 	// RepoURL is the repository URL for the PR.
 	RepoURL string
-	// FollowUpCount tracks how many follow-up jobs have been submitted for this PR.
-	FollowUpCount int
+	// pending holds the request reservation until the reconciler reports its outcome.
+	pending bool
 	// ProcessedIDs is the set of comment IDs that have already been handled.
 	ProcessedIDs map[string]bool
 	// RegisteredAt is when this PR was first registered for monitoring.
@@ -57,8 +57,8 @@ type TrackedPR struct {
 	// without this every comment on the PR would be classified afresh and
 	// ones already addressed would spawn duplicate follow-up jobs.
 	IgnoreBefore time.Time
-	// LastFollowUpAt is when the most recent follow-up for this PR was
-	// emitted. A pipeline that started before it is not acted on: the
+	// LastFollowUpAt is when the most recent follow-up was launched.
+	// A pipeline that failed before it is not acted on: the
 	// follow-up will push a new commit, which runs CI again.
 	LastFollowUpAt time.Time
 	// HandledPipelineID is the ID of the last failed pipeline that was acted
@@ -80,16 +80,15 @@ type RestoredPR struct {
 	OriginalDescription string
 	// RepoURL is the repository URL for the PR.
 	RepoURL string
-	// FollowUpCount is how many follow-up jobs have already run for this PR,
-	// so a restart does not refill the MaxFollowUpJobs budget.
-	FollowUpCount int
-	// HandledUntil is the time up to which comments on the PR are known to
-	// have been seen: the later of the originating task's completion and the
-	// creation of its most recent follow-up job. Comments created before it
-	// are not acted on again.
+	// ProcessedIDs identifies comments already delivered to follow-up jobs.
+	ProcessedIDs []string
+	// HandledPipelineID is the latest failed pipeline delivered to a job.
+	HandledPipelineID string
+	// HandledUntil is the comment watermark for the origin and older runs
+	// that do not record the exact feedback IDs.
 	HandledUntil time.Time
-	// LastFollowUpAt is when the most recent follow-up job for this PR was
-	// created, or zero when there has been none. A failed pipeline from
+	// LastFollowUpAt is when the most recent follow-up was launched,
+	// or zero when there has been none. A failed pipeline from
 	// before it is not acted on again.
 	LastFollowUpAt time.Time
 }
@@ -106,6 +105,8 @@ type FollowUpRequest struct {
 	PRURL string
 	// BranchName is the source branch reported by the SCM backend.
 	BranchName string
+	// HeadSHA is the source commit verified at dispatch.
+	HeadSHA string
 	// TicketID is the originating ticket identifier.
 	TicketID string
 	// OriginalTitle is the ticket title.
@@ -119,12 +120,8 @@ type FollowUpRequest struct {
 	// Comments is the set of actionable comments that triggered this follow-up.
 	// Multiple comments from a single poll are batched into one request.
 	Comments []ClassifiedComment
-	// ReplyCommentIDs are the comment IDs to reply to when the follow-up
-	// completes. May be empty.
-	ReplyCommentIDs []string
-	// ThreadIDs are the discussion thread IDs to resolve on completion.
-	// May be empty.
-	ThreadIDs []string
+	// ReplyToComments enables acknowledgement and completion replies.
+	ReplyToComments bool
 	// FailedPipeline is the failed CI pipeline that triggered this
 	// follow-up, or nil when only review comments did.
 	FailedPipeline *scm.Pipeline

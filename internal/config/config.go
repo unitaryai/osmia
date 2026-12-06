@@ -63,8 +63,10 @@ type ReviewResponseConfig struct {
 	MinSeverity string `yaml:"min_severity"`
 	// BotAuthors restricts actionable review comments to these usernames when set.
 	BotAuthors []string `yaml:"bot_authors"`
-	// MaxFollowUpJobs is the maximum number of follow-up jobs per PR. Default: 3.
+	// MaxFollowUpJobs is the default per-PR revision budget. Default: 3.
 	MaxFollowUpJobs int `yaml:"max_follow_up_jobs"`
+	// MaxFollowUpJobsByEngine overrides the per-PR revision budget for the originating engine.
+	MaxFollowUpJobsByEngine map[string]int `yaml:"max_follow_up_jobs_by_engine,omitempty"`
 	// ReplyToComments causes Osmia to reply to actionable comments
 	// acknowledging that it is addressing them. Default: true.
 	ReplyToComments bool `yaml:"reply_to_comments"`
@@ -87,9 +89,8 @@ type ReviewResponseConfig struct {
 	IgnoreSummaryAuthors []string `yaml:"ignore_summary_authors,omitempty"`
 	// FixFailedPipelines makes Osmia start a follow-up job when the CI
 	// pipeline on a pull request it opened fails, passing the failed jobs and
-	// the end of their logs. These follow-ups count against MaxFollowUpJobs,
-	// so a pipeline that fails for reasons the agent cannot fix stops being
-	// retried. Needs an SCM backend that reports pipeline status (GitHub and
+	// the end of their logs. Pipeline-only jobs leave the revision budget unchanged.
+	// Needs an SCM backend that reports pipeline status (GitHub and
 	// GitLab do). Default: false.
 	FixFailedPipelines bool `yaml:"fix_failed_pipelines"`
 }

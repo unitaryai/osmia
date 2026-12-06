@@ -260,6 +260,7 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 			State:        "merged",
 			SourceBranch: "feature/x",
 			TargetBranch: "main",
+			SHA:          "source-sha",
 		})
 	}))
 	defer srv.Close()
@@ -270,6 +271,7 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 
 	assert.Equal(t, 42, pr.Number)
 	assert.Equal(t, "merged", pr.State)
+	assert.Equal(t, "source-sha", pr.HeadSHA)
 }
 
 func TestGitLabSCMBackend_GetPullRequestSourceRepository(t *testing.T) {

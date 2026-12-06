@@ -137,6 +137,15 @@ type TaskRun struct {
 	ReviewThreadID string `json:"review_thread_id,omitempty"`
 	// ReviewPRURL is the PR/MR URL used for SCM reply and thread resolution.
 	ReviewPRURL string `json:"review_pr_url,omitempty"`
+	// ReviewFeedbackIDs records every comment delivered, independently of reply settings.
+	ReviewFeedbackIDs []string `json:"review_feedback_ids,omitempty"`
+	// ReviewPipelineID identifies any failed pipeline delivered with the run.
+	ReviewPipelineID string `json:"review_pipeline_id,omitempty"`
+	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
+	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
+	// ReviewBudgetMRNotified and ReviewBudgetTicketNotified record successful budget notices.
+	ReviewBudgetMRNotified     bool `json:"review_budget_mr_notified,omitempty"`
+	ReviewBudgetTicketNotified bool `json:"review_budget_ticket_notified,omitempty"`
 
 	// TicketTitle, TicketDescription, TicketLabels and RepoURL record the ticket this run
 	// was launched for. The review poller needs them to follow up on the

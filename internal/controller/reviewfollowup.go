@@ -7,7 +7,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"time"
+
+	"github.com/google/uuid"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -65,6 +66,7 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	var origin *taskrun.TaskRun
 	var engineName string
 	var tracked bool
+	var recordedBranch string
 	for _, tr := range runs {
 		if tr.ReviewPRURL != "" {
 			continue
@@ -79,6 +81,12 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 		}
 		if matchesResult && tr.State == taskrun.StateSucceeded {
 			tracked = true
+			if branch := tr.Result.BranchName; branch != "" {
+				if recordedBranch != "" && recordedBranch != branch {
+					return "", fmt.Errorf("task runs disagree on the merge request branch")
+				}
+				recordedBranch = branch
+			}
 		}
 		runEngine, err := reviewEngineForRun(tr, matchesResult, reportedEngine, reported)
 		if err != nil {
@@ -93,6 +101,9 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	}
 	if !tracked {
 		return "", fmt.Errorf("no succeeded task run for the merge request")
+	}
+	if recordedBranch != "" && req.BranchName != recordedBranch {
+		return "", fmt.Errorf("merge request source branch differs from the originating run")
 	}
 	if sourceRepo != repositoryIdentity(origin.RepoURL) {
 		return "", fmt.Errorf("merge request source repository differs from the ticket repository")
@@ -138,8 +149,8 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 		return nil, nil, fmt.Errorf("no job builder configured")
 	}
 
-	ticketID := fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli())
-	tr := taskrun.New(fmt.Sprintf("tr-%s-%d", ticketID, time.Now().UnixMilli()), ticketID+"-1", ticketID, engineName)
+	ticketID := fmt.Sprintf("%s-review-%s", req.TicketID, uuid.NewString())
+	tr := taskrun.New("tr-"+ticketID, ticketID+"-1", ticketID, engineName)
 	tr.CurrentEngine = engineName
 	// The generic retry path cannot recreate the review inputs.
 	tr.MaxRetries = 0
@@ -147,9 +158,19 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	tr.TicketLabels = slices.Clone(req.Labels)
 	tagTaskRun(tr, usecase.NameTicketing)
 	tr.ParentTicketID = req.TicketID
-	tr.ReviewCommentID = strings.Join(req.ReplyCommentIDs, ",")
-	tr.ReviewThreadID = strings.Join(req.ThreadIDs, ",")
 	tr.ReviewPRURL = req.PRURL
+	var threadIDs []string
+	for _, comment := range req.Comments {
+		tr.ReviewFeedbackIDs = append(tr.ReviewFeedbackIDs, comment.ID)
+		threadIDs = append(threadIDs, comment.ThreadID)
+	}
+	if req.ReplyToComments {
+		tr.ReviewCommentID = strings.Join(tr.ReviewFeedbackIDs, ",")
+		tr.ReviewThreadID = strings.Join(threadIDs, ",")
+	}
+	if req.FailedPipeline != nil {
+		tr.ReviewPipelineID = req.FailedPipeline.ID
+	}
 	tr.PriorBranchName = req.BranchName
 	tr.PriorMergeRequestURL = req.PRURL
 
@@ -167,6 +188,7 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	}
 	if engineName == command.Name {
 		task.ReviewCommentsPath = reviewCommentsPath
+		task.ReviewHeadSHA = req.HeadSHA
 	} else if engineName != "claude-code" {
 		task.Description += fmt.Sprintf("\n\nCheck out branch %q and push updates to that branch for the existing pull or merge request: %s.", req.BranchName, req.PRURL)
 	}

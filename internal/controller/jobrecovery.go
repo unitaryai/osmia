@@ -95,6 +95,16 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			continue
 		}
 
+		if tr.State == taskrun.StateQueued {
+			if err := r.adoptQueuedReview(ctx, tr); err != nil {
+				r.logger.WarnContext(ctx, "could not save recovered review job", "task_run_id", tr.ID, "error", err)
+				counts.failed++
+				continue
+			}
+			counts.restored++
+			continue
+		}
+
 		if r.adoptTaskRun(tr) {
 			// The gauge starts at zero in a new process; the adopted Job is
 			// decremented when it finishes, like any other.
@@ -162,7 +172,7 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 
 	out := make([]*taskrun.TaskRun, 0, len(latest))
 	for _, tr := range latest {
-		if tr.State == taskrun.StateRunning && tr.JobName != "" {
+		if tr.JobName != "" && (tr.State == taskrun.StateRunning || (tr.State == taskrun.StateQueued && tr.ReviewPRURL != "")) {
 			out = append(out, tr)
 		}
 	}

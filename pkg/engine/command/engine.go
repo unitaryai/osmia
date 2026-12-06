@@ -111,6 +111,7 @@ func followUpEnvironment(task engine.Task) map[string]string {
 	return map[string]string{
 		"OSMIA_BRANCH":               strings.ReplaceAll(task.PriorBranchName, "$", "$$"),
 		"OSMIA_FOLLOW_UP":            "true",
+		"OSMIA_HEAD_SHA":             strings.ReplaceAll(task.ReviewHeadSHA, "$", "$$"),
 		"OSMIA_PRIOR_MR_URL":         strings.ReplaceAll(task.PriorMergeRequestURL, "$", "$$"),
 		"OSMIA_REVIEW_COMMENTS_PATH": task.ReviewCommentsPath,
 	}

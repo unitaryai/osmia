@@ -167,7 +167,6 @@ func baseCfg() config.ReviewResponseConfig {
 		Enabled:             true,
 		PollIntervalMinutes: 5,
 		MinSeverity:         "warning",
-		MaxFollowUpJobs:     3,
 		ReplyToComments:     false,
 	}
 }
@@ -219,7 +218,7 @@ func TestPoller_PollPR(t *testing.T) {
 		pr := p.tracked["https://example.com/pr/1"]
 		p.pollPR(context.Background(), "https://example.com/pr/1", pr)
 
-		followUps := p.DrainFollowUps()
+		followUps := acceptFollowUps(p)
 		require.Len(t, followUps, 1)
 		require.Len(t, followUps[0].Comments, 1)
 		assert.Equal(t, "c1", followUps[0].Comments[0].ID)
@@ -232,10 +231,10 @@ func TestPoller_PollPR(t *testing.T) {
 		pr := p.tracked["https://example.com/pr/1"]
 
 		p.pollPR(context.Background(), "https://example.com/pr/1", pr)
-		require.Len(t, p.DrainFollowUps(), 1)
+		require.Len(t, acceptFollowUps(p), 1)
 
 		p.pollPR(context.Background(), "https://example.com/pr/1", pr)
-		assert.Nil(t, p.DrainFollowUps(), "same comment should not be re-emitted on a subsequent poll")
+		assert.Nil(t, acceptFollowUps(p), "same comment should not be re-emitted on a subsequent poll")
 	})
 
 	t.Run("informational comments produce no follow-up", func(t *testing.T) {
@@ -334,6 +333,7 @@ func TestPoller_PollPR(t *testing.T) {
 		pr := p.tracked["https://example.com/pr/1"]
 
 		p.pollPR(context.Background(), "https://example.com/pr/1", pr)
+		acceptFollowUps(p)
 
 		assert.Len(t, backend.replyToCommentCalls, 2)
 	})
@@ -345,6 +345,7 @@ func TestPoller_PollPR(t *testing.T) {
 		pr := p.tracked["https://example.com/pr/1"]
 
 		p.pollPR(context.Background(), "https://example.com/pr/1", pr)
+		acceptFollowUps(p)
 
 		assert.Empty(t, backend.replyToCommentCalls)
 	})
@@ -357,28 +358,9 @@ func TestPoller_PollPR(t *testing.T) {
 
 		p.pollPR(context.Background(), "https://example.com/pr/1", pr)
 
-		followUps := p.DrainFollowUps()
+		followUps := acceptFollowUps(p)
 		require.Len(t, followUps, 1)
 		assert.Len(t, followUps[0].Comments, 3)
-	})
-
-	t.Run("MaxFollowUpJobs stops emitting once the limit is reached", func(t *testing.T) {
-		cfg := baseCfg()
-		cfg.MaxFollowUpJobs = 2
-		backend := &fakeSCMBackend{}
-		p := New(cfg, requiresActionClassifier(), testLogger()).WithSCMBackend(backend)
-		p.Register("https://example.com/pr/1", "T-1", "Title", "Description", "https://example.com/repo")
-		pr := p.tracked["https://example.com/pr/1"]
-
-		var totalEmitted int
-		for i := 0; i < 4; i++ {
-			backend.comments = []scm.ReviewComment{fakeComment(fmt.Sprintf("poll-%d", i))}
-			p.pollPR(context.Background(), "https://example.com/pr/1", pr)
-			totalEmitted += len(p.DrainFollowUps())
-		}
-
-		assert.Equal(t, 2, totalEmitted, "emission should stop once MaxFollowUpJobs is reached")
-		assert.Equal(t, 2, pr.FollowUpCount)
 	})
 
 	t.Run("SettlingMinutes skips poll entirely for a just-registered PR", func(t *testing.T) {
@@ -411,7 +393,7 @@ func TestPoller_PollPR(t *testing.T) {
 		status, list := backend.callCounts()
 		assert.Equal(t, 1, status)
 		assert.Equal(t, 1, list)
-		require.Len(t, p.DrainFollowUps(), 1)
+		require.Len(t, acceptFollowUps(p), 1)
 	})
 }
 
@@ -571,7 +553,7 @@ func TestPollOnceFiltersReviewAuthors(t *testing.T) {
 			p := New(cfg, requiresActionClassifier(), testLogger()).WithSCMBackend(backend)
 			p.Register("https://example.com/pr/1", "T-1", "Title", "Description", "https://example.com/repo")
 			p.PollOnce(context.Background())
-			requests := p.DrainFollowUps()
+			requests := acceptFollowUps(p)
 			if tt.wantIDs == nil {
 				require.Empty(t, requests)
 				return
@@ -586,10 +568,9 @@ func TestPollOnceFiltersReviewAuthors(t *testing.T) {
 	}
 }
 
-func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
+func TestPollOnceDeclinesOversizedFeedback(t *testing.T) {
 	ctx := context.Background()
 	cfg := baseCfg()
-	cfg.MaxFollowUpJobs = 1
 	large := fakeComment("large")
 	large.Body = strings.Repeat("é", 50*1024) + "x"
 	backend := &fakeSCMBackend{comments: []scm.ReviewComment{large}}
@@ -597,14 +578,14 @@ func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
 	p.Register("https://example.com/pr/1", "T-1", "Title", "Description", "https://example.com/repo")
 
 	p.PollOnce(ctx)
-	assert.True(t, len(p.DrainFollowUps()) == 0, "oversized feedback must not emit a follow-up")
+	assert.True(t, len(acceptFollowUps(p)) == 0, "oversized feedback must not emit a follow-up")
 
 	boundary := fakeComment("boundary")
 	boundary.Body = strings.Repeat("é", 50*1024)
 	backend.comments = []scm.ReviewComment{boundary}
 	p.PollOnce(ctx)
-	followUps := p.DrainFollowUps()
-	require.Len(t, followUps, 1, "the oversized batch must not spend the follow-up slot")
+	followUps := acceptFollowUps(p)
+	require.Len(t, followUps, 1, "the next eligible batch is emitted")
 	require.Len(t, followUps[0].Comments, 1)
 	assert.Equal(t, "boundary", followUps[0].Comments[0].ID)
 }
@@ -612,4 +593,18 @@ func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
 func TestFollowUpRequestKeepsDescriptionInputsOnly(t *testing.T) {
 	_, hasRenderedDescription := reflect.TypeFor[FollowUpRequest]().FieldByName("EnrichedDescription")
 	assert.False(t, hasRenderedDescription, "the queued request should carry description inputs only")
+}
+
+// acceptFollowUps simulates a successful dispatch for tests of polling behaviour.
+func acceptFollowUps(p *Poller) []FollowUpRequest {
+	requests := p.DrainFollowUps()
+	for _, req := range requests {
+		backend, err := p.scmFor(req.PRURL)
+		if err != nil {
+			panic(err)
+		}
+		p.AcknowledgeFollowUp(context.Background(), backend, req)
+		p.FinishFollowUp(req, true, false)
+	}
+	return requests
 }

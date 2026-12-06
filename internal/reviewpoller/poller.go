@@ -61,8 +61,8 @@ func (p *Poller) WithSCMRouter(r *scmrouter.Router) *Poller {
 	return p
 }
 
-// WithFollowUpValidator checks a request before acknowledging it or spending a slot.
-// It can replace ticket metadata with verified values. A retryable refusal leaves feedback eligible.
+// WithFollowUpValidator checks a request before it is queued. It can replace
+// ticket metadata with verified values. A retryable refusal leaves feedback eligible.
 // Configure it before starting the poller.
 func (p *Poller) WithFollowUpValidator(validate func(context.Context, *FollowUpRequest) (retry bool, err error)) {
 	p.validateFollowUp = validate
@@ -94,11 +94,8 @@ func (p *Poller) Register(prURL, ticketID, originalTitle, originalDescription, r
 	)
 }
 
-// Restore resumes monitoring a PR after a controller restart. Unlike
-// Register it carries the PR's follow-up count and the point up to which its
-// comments were already handled, both of which would otherwise be lost with
-// the poller's in-memory state. It is a no-op if the PR is already tracked,
-// so a PR registered by a task completing during startup is not overwritten.
+// Restore resumes monitoring a PR and carries forward the feedback already
+// delivered. A PR already registered during startup keeps its live state.
 func (p *Poller) Restore(r RestoredPR) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -113,20 +110,23 @@ func (p *Poller) Restore(r RestoredPR) {
 		OriginalTitle:       r.OriginalTitle,
 		OriginalDescription: r.OriginalDescription,
 		RepoURL:             r.RepoURL,
-		FollowUpCount:       r.FollowUpCount,
 		ProcessedIDs:        make(map[string]bool),
 		// Settling exists to let review bots finish posting after a PR is
 		// opened. That happened before the restart, so measure it from then
 		// rather than delaying a restored PR by a fresh settling period.
-		RegisteredAt:   r.HandledUntil,
-		IgnoreBefore:   r.HandledUntil,
-		LastFollowUpAt: r.LastFollowUpAt,
+		RegisteredAt:      r.HandledUntil,
+		IgnoreBefore:      r.HandledUntil,
+		LastFollowUpAt:    r.LastFollowUpAt,
+		HandledPipelineID: r.HandledPipelineID,
+	}
+
+	for _, id := range r.ProcessedIDs {
+		p.tracked[r.PRURL].ProcessedIDs[id] = true
 	}
 
 	p.logger.Info("restored PR for review monitoring after restart",
 		"pr_url", r.PRURL,
 		"ticket_id", r.TicketID,
-		"follow_up_count", r.FollowUpCount,
 		"ignore_comments_before", r.HandledUntil,
 	)
 }
@@ -139,8 +139,8 @@ func (p *Poller) IsTracked(prURL string) bool {
 	return ok
 }
 
-// DrainFollowUps returns and clears the accumulated list of follow-up
-// requests. The caller is responsible for submitting jobs for each request.
+// DrainFollowUps hands pending requests to the reconciler. It must call
+// FinishFollowUp for each request to release that PR for polling.
 func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -151,6 +151,42 @@ func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	out := p.followUps
 	p.followUps = nil
 	return out
+}
+
+// FinishFollowUp releases the reservation and consumes feedback handed to a job
+// or permanently declined. A retry leaves the feedback eligible for the next poll.
+func (p *Poller) FinishFollowUp(req FollowUpRequest, launched, retry bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pr := p.tracked[req.PRURL]
+	if pr == nil {
+		return
+	}
+	if !retry {
+		for _, comment := range req.Comments {
+			pr.ProcessedIDs[comment.ID] = true
+		}
+		if req.FailedPipeline != nil {
+			pr.HandledPipelineID = req.FailedPipeline.ID
+		}
+	}
+	if launched {
+		pr.LastFollowUpAt = time.Now()
+	}
+	pr.pending = false
+}
+
+// AcknowledgeFollowUp replies to the comments delivered to a job.
+func (p *Poller) AcknowledgeFollowUp(ctx context.Context, backend scm.Backend, req FollowUpRequest) {
+	if !req.ReplyToComments {
+		return
+	}
+	for _, comment := range req.Comments {
+		if err := backend.ReplyToComment(ctx, req.PRURL, comment.ID, comment.ThreadID,
+			"👋 Osmia is addressing this feedback."); err != nil {
+			p.logger.Warn("failed to reply to comment", "pr_url", req.PRURL, "comment_id", comment.ID, "error", err)
+		}
+	}
 }
 
 // Start runs the polling loop in the current goroutine until ctx is cancelled.
@@ -235,6 +271,13 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		return
 	}
 
+	p.mu.Lock()
+	pending := pr.pending
+	p.mu.Unlock()
+	if pending {
+		return
+	}
+
 	actionable, err := p.actionableComments(ctx, backend, prURL, pr)
 	if err != nil {
 		p.logger.Warn("failed to list review comments", "pr_url", prURL, "error", err)
@@ -274,14 +317,10 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		}
 	}
 
-	p.markActionableProcessed(pr, actionable)
-	if !p.takeFollowUpSlot(prURL, pr, pipeline) {
-		return
-	}
-
-	req.ReplyCommentIDs, req.ThreadIDs = p.acknowledgeComments(ctx, backend, prURL, actionable)
+	req.ReplyToComments = p.cfg.ReplyToComments
 
 	p.mu.Lock()
+	pr.pending = true
 	p.followUps = append(p.followUps, req)
 	p.mu.Unlock()
 
@@ -410,56 +449,6 @@ func (p *Poller) failedPipeline(ctx context.Context, backend scm.Backend, prURL 
 		return nil
 	}
 	return pipeline
-}
-
-// takeFollowUpSlot spends one of the PR's follow-up jobs and records the
-// pipeline, if any, as handled. It returns false when the PR has used them
-// all. The pipeline is recorded as handled either way, so an exhausted
-// budget is logged once per failed run rather than on every poll.
-func (p *Poller) takeFollowUpSlot(prURL string, pr *TrackedPR, pipeline *scm.Pipeline) bool {
-	maxFollowUps := p.cfg.MaxFollowUpJobs
-	if maxFollowUps <= 0 {
-		maxFollowUps = 3
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if pipeline != nil {
-		pr.HandledPipelineID = pipeline.ID
-	}
-	if pr.FollowUpCount >= maxFollowUps {
-		p.logger.Info("max follow-up limit reached for PR, skipping batch",
-			"pr_url", prURL,
-			"follow_up_count", pr.FollowUpCount,
-			"max", maxFollowUps,
-			"failed_pipeline", pipeline != nil,
-		)
-		return false
-	}
-	pr.FollowUpCount++
-	pr.LastFollowUpAt = time.Now()
-	return true
-}
-
-// acknowledgeComments replies to each actionable comment when configured to,
-// and returns the comment and thread IDs to follow up on completion.
-func (p *Poller) acknowledgeComments(ctx context.Context, backend scm.Backend, prURL string, actionable []ClassifiedComment) (replyIDs, threadIDs []string) {
-	for _, c := range actionable {
-		if p.cfg.ReplyToComments {
-			if replyErr := backend.ReplyToComment(ctx, prURL, c.ID, c.ThreadID,
-				"👋 Osmia is addressing this feedback."); replyErr != nil {
-				p.logger.Warn("failed to reply to comment",
-					"pr_url", prURL,
-					"comment_id", c.ID,
-					"error", replyErr,
-				)
-			}
-			replyIDs = append(replyIDs, c.ID)
-		}
-		// Always append to maintain 1:1 correspondence with replyIDs.
-		threadIDs = append(threadIDs, c.ThreadID)
-	}
-	return replyIDs, threadIDs
 }
 
 func (p *Poller) markDeclinedBatch(pr *TrackedPR, req FollowUpRequest) {

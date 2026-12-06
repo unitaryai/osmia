@@ -85,8 +85,8 @@ func (s *SQLiteStore) ResolveReviewClaim(ctx context.Context, id string, from, s
 
 // DeliverReviewNotice commits the pending state before sending a notice.
 // An immediate transaction serialises senders for a pending destination.
-func (s *SQLiteStore) DeliverReviewNotice(ctx context.Context, prURL, destination string, delivered bool, post func(context.Context) error) error {
-	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO review_budget_notices VALUES (?, ?, ?)", prURL, destination, delivered); err != nil {
+func (s *SQLiteStore) DeliverReviewNotice(ctx context.Context, prURL, destination string, post func(context.Context) error) error {
+	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO review_budget_notices VALUES (?, ?, FALSE)", prURL, destination); err != nil {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -94,6 +94,7 @@ func (s *SQLiteStore) DeliverReviewNotice(ctx context.Context, prURL, destinatio
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var delivered bool
 	if err := tx.QueryRowContext(ctx, "SELECT delivered FROM review_budget_notices WHERE pr_url = ? AND destination = ?", prURL, destination).Scan(&delivered); err != nil {
 		return err
 	}

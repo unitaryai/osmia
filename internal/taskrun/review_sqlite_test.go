@@ -78,12 +78,12 @@ func TestSQLiteReviewNoticeRestartsOnlyUndeliveredDestination(t *testing.T) {
 			return postErr
 		}
 	}
-	require.NoError(t, first.DeliverReviewNotice(ctx, "mr", "merge_request", false, post("merge_request", nil)))
+	require.NoError(t, first.DeliverReviewNotice(ctx, "mr", "merge_request", post("merge_request", nil)))
 	lost := errors.New("notice response lost")
-	require.ErrorIs(t, first.DeliverReviewNotice(ctx, "mr", "ticket", false, post("ticket", lost)), lost)
+	require.ErrorIs(t, first.DeliverReviewNotice(ctx, "mr", "ticket", post("ticket", lost)), lost)
 	require.NoError(t, first.Close())
 
-	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "merge_request", false, post("merge_request", nil)))
-	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "ticket", false, post("ticket", nil)))
+	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "merge_request", post("merge_request", nil)))
+	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "ticket", post("ticket", nil)))
 	assert.Equal(t, map[string]int{"merge_request": 1, "ticket": 2}, posts)
 }

@@ -122,17 +122,12 @@ func (tr *TaskRun) resolveReview(state State, released bool) {
 	tr.ReviewClaimReleased = released
 }
 
-// DeliverReviewNotice records a destination as pending before calling post and
-// marks it delivered only after post succeeds. Delivered destinations are skipped.
-func (m *MemoryStore) DeliverReviewNotice(ctx context.Context, prURL, destination string, delivered bool, post func(context.Context) error) error {
+// DeliverReviewNotice serialises posts and remembers successful deliveries.
+func (m *MemoryStore) DeliverReviewNotice(ctx context.Context, prURL, destination string, post func(context.Context) error) error {
 	m.noticeMu.Lock()
 	defer m.noticeMu.Unlock()
 	key := [2]string{prURL, destination}
-	if previous, ok := m.notices[key]; ok {
-		delivered = previous
-	}
-	m.notices[key] = delivered
-	if delivered {
+	if m.notices[key] {
 		return nil
 	}
 	if err := post(ctx); err != nil {

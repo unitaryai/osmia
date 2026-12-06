@@ -141,8 +141,6 @@ type TaskRun struct {
 	ReviewFeedbackIDs []string `json:"review_feedback_ids,omitempty"`
 	// ReviewPipelineID identifies any failed pipeline delivered with the run.
 	ReviewPipelineID string `json:"review_pipeline_id,omitempty"`
-	// ReviewHeadSHA pins the claim to the merge request's source commit.
-	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
 	// ReviewSubmissionStarted marks a claim that may have reached Kubernetes.
 	ReviewSubmissionStarted bool `json:"review_submission_started,omitempty"`
 	// ReviewLaunchDeadline bounds a revision claim's Kubernetes submission.
@@ -153,9 +151,6 @@ type TaskRun struct {
 	ReviewClaimReleased bool `json:"review_claim_released,omitempty"`
 	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
 	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
-	// ReviewBudgetMRNotified and ReviewBudgetTicketNotified record successful budget notices.
-	ReviewBudgetMRNotified     bool `json:"review_budget_mr_notified,omitempty"`
-	ReviewBudgetTicketNotified bool `json:"review_budget_ticket_notified,omitempty"`
 
 	// Persist the originating ticket metadata so review follow-ups keep their profile after recovery.
 	TicketTitle       string   `json:"ticket_title,omitempty"`

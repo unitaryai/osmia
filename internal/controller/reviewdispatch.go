@@ -62,7 +62,6 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 		return false, false, err
 	}
 	tr.JobName = job.Name
-	tr.ReviewHeadSHA = req.HeadSHA
 	tr.EngineChain = []string{tr.CurrentEngine}
 	launchCtx, cancel := context.WithTimeout(ctx, reviewLaunchTimeout)
 	defer cancel()
@@ -104,7 +103,7 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 		releaseErr := r.resolveReviewClaim(ctx, tr, false, true)
 		return false, retry || releaseErr != nil, errors.Join(err, releaseErr)
 	}
-	if status.HeadSHA != tr.ReviewHeadSHA || launchCtx.Err() != nil {
+	if status.HeadSHA != req.HeadSHA || launchCtx.Err() != nil {
 		return false, true, r.resolveReviewClaim(ctx, tr, false, true)
 	}
 

@@ -24,8 +24,8 @@ type TaskRunStore interface {
 	// ResolveReviewClaim changes the state of a review claim if it still matches from.
 	ResolveReviewClaim(ctx context.Context, id string, from, state State, released bool) (*TaskRun, error)
 
-	// DeliverReviewNotice persists pending and delivered states around a post.
-	DeliverReviewNotice(ctx context.Context, prURL, destination string, delivered bool, post func(context.Context) error) error
+	// DeliverReviewNotice posts to a destination unless delivery has already succeeded.
+	DeliverReviewNotice(ctx context.Context, prURL, destination string, post func(context.Context) error) error
 
 	// Get retrieves a TaskRun by its unique ID. Returns an error if the
 	// TaskRun does not exist.

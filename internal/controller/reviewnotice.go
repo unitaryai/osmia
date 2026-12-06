@@ -40,7 +40,7 @@ func (r *Reconciler) notifyReviewBudget(ctx context.Context, tr *taskrun.TaskRun
 		return backend.ReplyToComment(ctx, tr.ReviewPRURL, "", "", reviewBudgetNotice)
 	}
 	mrCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	mrErr := r.taskRunStore.DeliverReviewNotice(mrCtx, tr.ReviewPRURL, "merge_request", tr.ReviewBudgetMRNotified, postMR)
+	mrErr := r.taskRunStore.DeliverReviewNotice(mrCtx, tr.ReviewPRURL, "merge_request", postMR)
 	cancel()
 
 	if r.ticketing == nil {
@@ -51,5 +51,5 @@ func (r *Reconciler) notifyReviewBudget(ctx context.Context, tr *taskrun.TaskRun
 	}
 	ticketCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return errors.Join(mrErr, r.taskRunStore.DeliverReviewNotice(ticketCtx, tr.ReviewPRURL, "ticket", tr.ReviewBudgetTicketNotified, postTicket))
+	return errors.Join(mrErr, r.taskRunStore.DeliverReviewNotice(ticketCtx, tr.ReviewPRURL, "ticket", postTicket))
 }

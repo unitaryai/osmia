@@ -856,9 +856,11 @@ func main() {
 				}
 			}()
 		}
+		// Mark as ready.
 		ready.Store(true)
 		logger.Info("controller initialised and ready")
 	}))
+	// Create the reconciler with all backends wired up.
 	reconciler := controller.NewReconciler(cfg, logger, opts...)
 
 	// --- Webhook server (optional) ---

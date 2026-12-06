@@ -557,6 +557,8 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	startupComplete := false
 	for {
 		if jobsRecovered && !startupComplete && ctx.Err() == nil {
+			// Resume watching the PRs/MRs that were being monitored before this
+			// process started; that list is otherwise held only in memory.
 			r.restoreReviewTracking(ctx)
 			if r.startupReady != nil {
 				r.startupReady()
@@ -683,15 +685,22 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	if !eligible {
 		return nil
 	}
+	// Generate idempotency key.
 	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
+	// Resolve missing repository URL: try to extract from the description,
+	// then fall back to async Slack polling. Without a RepoURL the agent
+	// cannot push work, so reject rather than burning tokens.
 	if ticket.RepoURL == "" {
 		r.resolveRepoURL(ctx, &ticket)
 	}
+	// Select engines using the configured selector (returns ordered fallback chain).
 	engineChain := r.engineSelector.SelectEngines(ticket)
 	if len(engineChain) == 0 {
 		return fmt.Errorf("no registered engines available for ticket %q", ticket.ID)
 	}
+	// Create and persist the TaskRun.
 	tr := r.newTicketRun(ticket, idempotencyKey, engineChain, key)
+	// Check for existing TaskRun (idempotency).
 	claimed, err := r.claimTicketRun(ctx, tr)
 	if err != nil || !claimed {
 		return err
@@ -707,6 +716,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 
 	if ticket.RepoURL == "" {
 		if r.repoURLPoller != nil {
+			// Start async Slack polling; ProcessTicket returns immediately.
 			err := r.startRepoURLPoll(ctx, ticket, tr)
 			releaseClaim = err != nil
 			return err
@@ -754,6 +764,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		}
 	}
 
+	// Cache the ticket so completion handlers can access its metadata.
 	r.mu.Lock()
 	r.ticketCache[ticket.ID] = ticket
 	r.mu.Unlock()
@@ -767,6 +778,8 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		return err
 	}
 
+	// Check pre-start approval gate: if configured, hold the TaskRun in
+	// NeedsHuman state instead of launching a job immediately.
 	if r.hasApprovalGate("pre_start") {
 		if err := tr.Transition(taskrun.StateNeedsHuman); err != nil {
 			return fmt.Errorf("transitioning task run to needs human: %w", err)
@@ -852,6 +865,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		Task:           task,
 		EngineConfig:   engineCfg,
 		OnLaunched: func(ctx context.Context) {
+			// Mark ticket as in progress.
 			r.markStoryInProgress(ctx, tr)
 		},
 		LogMessage: "job created",
@@ -3691,6 +3705,9 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 			continue
 		}
 
+		// Use the standard idempotency key for the first candidate so the
+		// per-ticket idempotency check in ProcessTicket works correctly when
+		// the ticket is polled again before the tournament completes.
 		tr := first
 		if i != 0 {
 			tr = r.newTicketRun(ticket, fmt.Sprintf("%s-t%d", ticket.ID, i), []string{engineName}, "")

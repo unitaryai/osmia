@@ -44,6 +44,14 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 	r.reviewPoller.Register(prURL, tr.TicketID, title, description, repoURL)
 }
 
+// restoreReviewTracking resumes review monitoring after a restart.
+//
+// The review poller keeps its list of watched PRs in memory, so before this
+// any restart, including the autoscaler moving the controller to another
+// node, silently stopped Osmia following up on every PR it had opened. The
+// TaskRun store does persist which PR each task opened, so the list is
+// rebuilt from it. With the in-memory store this finds nothing, which is
+// correct: there is nothing to restore from.
 func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	if r.reviewPoller == nil || r.taskRunStore == nil {
 		return

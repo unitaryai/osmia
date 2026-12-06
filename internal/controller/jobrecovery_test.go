@@ -86,6 +86,10 @@ func TestRunningTaskRunsToRestore(t *testing.T) {
 	}
 }
 
+// TestRestoreRunningJobs_SurvivesRestart covers the motivating case: the
+// controller is replaced while an agent Job runs, and the new process must
+// track that Job again, count it against the concurrency limit, and have the
+// ticket details completion handling needs.
 func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "runs.db")

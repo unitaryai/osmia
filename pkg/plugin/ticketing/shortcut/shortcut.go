@@ -732,8 +732,10 @@ func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) e
 
 // MarkRunInProgress checks for an existing task-run start comment before updating the story.
 func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error {
+	// Post a start comment so humans can see progress on the Shortcut board.
 	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
-		// A comment failure must not block the status update.
+		// Non-fatal: log and continue — the agent should not be blocked by a
+		// comment failure.
 		b.logger.WarnContext(ctx, "failed to ensure start comment on story",
 			slog.String("ticket_id", ticketID),
 			slog.String("error", err.Error()),

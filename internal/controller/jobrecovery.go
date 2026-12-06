@@ -61,6 +61,8 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	return counts.failed == 0
 }
 
+// adoptRunningJobs re-adopts each restorable run whose Job still exists and
+// starts its stream reader.
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	var approvals []*taskrun.TaskRun
@@ -145,8 +147,9 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 			expireTicketClaim(tr)
 			return r.taskRunStore.Save(ctx, tr)
 		}
-		// The coordinator cannot resume judging after a restart. Keep the
-		// rows active while the surviving Jobs still occupy capacity.
+		// Tournament progress is held by the in-memory coordinator, which
+		// a restart has lost; a lone candidate cannot be completed.
+		// Keep the rows active while the surviving Jobs still occupy capacity.
 		counts.tournament++
 		r.recoverClaims.Store(true)
 		return nil
@@ -162,6 +165,8 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return err
 	}
 	if r.adoptTaskRun(tr) {
+		// The gauge starts at zero in a new process; the adopted Job is
+		// decremented when it finishes, like any other.
 		metrics.ActiveJobs.Inc()
 		r.startStreamReader(ctx, tr)
 		counts.restored++

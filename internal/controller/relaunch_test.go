@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,10 +31,6 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			firstCtx, stopFirst := context.WithTimeout(ctx, 5*time.Second)
-			defer stopFirst()
-			restartCtx, stopRestart := context.WithTimeout(ctx, 5*time.Second)
-			defer stopRestart()
 
 			cfg := testConfig()
 			cfg.Engines.Default = "codex"
@@ -43,7 +38,7 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 			client := fake.NewSimpleClientset()
 			jobs := client.BatchV1().Jobs(recoveryNamespace)
 			store := &relaunchInterruptStore{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
-			backend := &relaunchRecoveryTicketing{mockTicketing: newMockTicketing(nil), stop: stopRestart}
+			backend := newMockTicketing(nil)
 			newReconciler := func() *Reconciler {
 				return NewReconciler(cfg, testLogger(),
 					WithEngine(&mockEngine{name: "codex"}),
@@ -67,8 +62,8 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 			_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
 			require.NoError(t, err)
 
-			store.interrupt = stopFirst
-			require.ErrorIs(t, first.Run(firstCtx, time.Millisecond), context.Canceled)
+			store.interruptRunningSave = true
+			require.NoError(t, first.reconcileOnce(ctx))
 			stored, err := store.Get(ctx, tr.ID)
 			require.NoError(t, err)
 			require.Equal(t, taskrun.StateRetrying, stored.State)
@@ -78,8 +73,9 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 			_, err = jobs.UpdateStatus(ctx, replacement, metav1.UpdateOptions{})
 			require.NoError(t, err)
 
-			backend.polls = 0
-			require.ErrorIs(t, newReconciler().Run(restartCtx, time.Millisecond), context.Canceled)
+			restarted := newReconciler()
+			require.True(t, restarted.restoreRunningJobs(ctx))
+			require.NoError(t, restarted.reconcileOnce(ctx))
 
 			stored, err = store.Get(ctx, tr.ID)
 			require.NoError(t, err)
@@ -96,30 +92,15 @@ func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
 
 type relaunchInterruptStore struct {
 	*snapshotStore
-	interrupt context.CancelFunc
+	interruptRunningSave bool
 }
 
 func (s *relaunchInterruptStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
-	if s.interrupt != nil && tr.State == taskrun.StateRunning {
-		s.interrupt()
-		s.interrupt = nil
-		return ctx.Err()
+	if s.interruptRunningSave && tr.State == taskrun.StateRunning {
+		s.interruptRunningSave = false
+		return context.Canceled
 	}
 	return s.snapshotStore.Save(ctx, tr)
-}
-
-type relaunchRecoveryTicketing struct {
-	*mockTicketing
-	polls int
-	stop  context.CancelFunc
-}
-
-func (b *relaunchRecoveryTicketing) PollReadyTickets(context.Context) ([]ticketing.Ticket, error) {
-	b.polls++
-	if b.polls == 2 {
-		b.stop()
-	}
-	return nil, nil
 }
 
 // TestRelaunchClearsPreviousResult checks that each way of starting a new

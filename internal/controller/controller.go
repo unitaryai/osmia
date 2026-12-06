@@ -1542,7 +1542,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		)
 
 		r.launchFallbackJob(ctx, tr, nextEngine)
-		r.failIfRelaunchDidNotStart(ctx, tr, "fallback to "+nextEngine)
+		_ = r.failIfRelaunchDidNotStart(ctx, tr, "fallback to "+nextEngine)
 		return
 	}
 
@@ -1589,7 +1589,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 				"max_retries", tr.MaxRetries,
 			)
 			r.launchRetryJob(ctx, tr, retryPrompt)
-			r.failIfRelaunchDidNotStart(ctx, tr, "retry")
+			_ = r.failIfRelaunchDidNotStart(ctx, tr, "retry")
 			return
 		}
 		// Diagnosis advises against retry; fall through to terminal failure.
@@ -1607,7 +1607,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	tr.RetryCount = tr.MaxRetries
 	r.mu.Unlock()
 
-	r.finishFailedRun(ctx, tr, reason)
+	_ = r.finishFailedRun(ctx, tr, reason)
 }
 
 // deleteUnrecordedJob removes a Job whose create call returned an error.
@@ -1630,15 +1630,12 @@ func (r *Reconciler) deleteUnrecordedJob(ctx context.Context, tr *taskrun.TaskRu
 	}
 }
 
-// failIfRelaunchDidNotStart fails a task run whose retry or fallback Job
-// never started. Each launch moves the run to Running only once its Job is
-// created; every earlier exit leaves it in Retrying, which nothing polls,
-// so without this the run and its ticket would wait there for ever.
-func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.TaskRun, attempt string) {
+// failIfRelaunchDidNotStart settles a run still waiting for a replacement Job.
+func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.TaskRun, attempt string) error {
 	r.mu.Lock()
 	if tr.State != taskrun.StateRetrying {
 		r.mu.Unlock()
-		return
+		return nil
 	}
 	if err := tr.Transition(taskrun.StateFailed); err != nil {
 		r.mu.Unlock()
@@ -1646,7 +1643,7 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 			"task_run_id", tr.ID,
 			"error", err,
 		)
-		return
+		return err
 	}
 	// No further attempt follows, so mark the retries spent. Otherwise the
 	// run is not terminal, and it would block new triggers for its ticket
@@ -1655,21 +1652,29 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	tr.PendingJobName = ""
 	r.mu.Unlock()
 
-	r.finishFailedRun(ctx, tr, attempt+" could not be started")
+	return r.finishFailedRun(ctx, tr, attempt+" could not be started")
 }
 
-// finishFailedRun records a task run that has reached the Failed state for
-// good: it saves the run, marks the ticket failed with the reason, updates
-// the notification, and records the outcome.
-func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) {
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+// finishFailedRun saves terminal failure and reports it to the ticket backend.
+// It returns any save error so startup recovery can retry an unsettled run.
+func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
+	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
+	countedActive := tracked == tr
+	saveErr := r.taskRunStore.Save(ctx, tr)
+	if saveErr != nil {
 		r.logger.ErrorContext(ctx, "failed to save task run to store",
 			"task_run_id", tr.ID,
-			"error", err,
+			"error", saveErr,
 		)
+		// Recovery will retry the save, so leave the ticket update until then.
+		if !countedActive {
+			return saveErr
+		}
 	}
 
-	metrics.ActiveJobs.Dec()
+	if countedActive {
+		metrics.ActiveJobs.Dec()
+	}
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
 	if r.ticketing != nil {
@@ -1699,6 +1704,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 		"ticket_id", tr.TicketID,
 		"reason", reason,
 	)
+	return saveErr
 }
 
 // launchFallbackJob builds and creates a new K8s Job using the fallback

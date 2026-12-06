@@ -20,8 +20,8 @@ type jobRecoveryCounts struct {
 	failed     int
 }
 
-// restoreRunningJobs re-adopts existing Jobs for Running and Retrying runs.
-// It reports whether recovery is complete so Run can retry any store or Job lookup errors.
+// restoreRunningJobs re-adopts existing Jobs and settles missing replacement Jobs.
+// It reports whether recovery is complete so Run can retry store or Job lookup errors.
 func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	if r.taskRunStore == nil || r.k8sClient == nil {
 		return true
@@ -78,7 +78,14 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			counts.failed++
 			continue
 		case !exists:
-			// A missing Job may belong to an old run whose ticket was already handled.
+			if tr.State == taskrun.StateRetrying {
+				failed := *tr
+				if err := r.failIfRelaunchDidNotStart(ctx, &failed, "replacement job"); err != nil {
+					counts.failed++
+					continue
+				}
+			}
+			// A missing Running Job may belong to an old run whose ticket was already handled.
 			counts.jobGone++
 			continue
 		}

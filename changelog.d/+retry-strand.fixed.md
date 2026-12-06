@@ -1,1 +1,1 @@
-Resume monitoring retry and fallback Jobs after a controller restart, even if the TaskRun was still recorded as Retrying when the Job was created.
+After a controller restart, resume monitoring existing retry and fallback Jobs or mark the TaskRun and ticket as failed if the pending Job is missing.

@@ -35,3 +35,12 @@ func For(format engine.StreamFormat) (*Format, bool) {
 	t, ok := formats[format]
 	return t, ok
 }
+
+// ForEngine returns the supported log format for an engine, if any.
+func ForEngine(eng engine.ExecutionEngine) (*Format, bool) {
+	emitter, ok := eng.(engine.StreamEmitter)
+	if !ok {
+		return nil, false
+	}
+	return For(emitter.StreamFormat())
+}

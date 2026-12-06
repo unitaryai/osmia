@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,12 @@ import (
 
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+// ShortcutBackend resolves webhook stories against the polling configuration.
+type ShortcutBackend interface {
+	IsTriggerState(id int64) bool
+	ReadyTicket(ctx context.Context, storyID int) (*ticketing.Ticket, error)
+}
 
 // scWebhookPayload is the subset of a Shortcut webhook delivery we parse.
 type scWebhookPayload struct {
@@ -91,11 +98,25 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 		// workflow state changed to that specific state. This prevents every
 		// unrelated story edit (description change, comment, etc.) from
 		// reaching the controller.
-		if s.shortcutTargetStateID != 0 {
+		if s.shortcutBackend != nil {
 			if action.Changes.WorkflowState == nil ||
-				action.Changes.WorkflowState.New != int(s.shortcutTargetStateID) {
+				!s.shortcutBackend.IsTriggerState(int64(action.Changes.WorkflowState.New)) {
 				continue
 			}
+			ticket, err := s.shortcutBackend.ReadyTicket(r.Context(), action.ID)
+			if err != nil {
+				s.logger.Error("failed to hydrate shortcut story", slog.String("error", err.Error()))
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if ticket != nil {
+				tickets = append(tickets, *ticket)
+			}
+			continue
+		}
+		if s.shortcutTargetStateID != 0 && (action.Changes.WorkflowState == nil ||
+			action.Changes.WorkflowState.New != int(s.shortcutTargetStateID)) {
+			continue
 		}
 
 		ticket := ticketing.Ticket{

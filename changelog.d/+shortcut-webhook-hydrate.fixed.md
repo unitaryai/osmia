@@ -1,0 +1,1 @@
+Shortcut webhooks use the full story to check eligibility and pass its labels and repository link to the controller. The Shortcut backend now honours `ticketing.config.labels`, as GitHub and Linear do: a story must carry every listed label, in both polling and webhook dispatch.

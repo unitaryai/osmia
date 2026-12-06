@@ -895,8 +895,8 @@ func main() {
 			incidentHandler := &incidentAdapter{reconciler: reconciler, logger: logger}
 			whOpts = append(whOpts, webhook.WithIncidentHandler(incidentHandler))
 		}
-		if scBackend != nil && scBackend.WorkflowStateID() != 0 {
-			whOpts = append(whOpts, webhook.WithShortcutTargetStateID(scBackend.WorkflowStateID()))
+		if scBackend != nil {
+			whOpts = append(whOpts, webhook.WithShortcutBackend(scBackend))
 		}
 
 		approvalHandler := &approvalAdapter{reconciler: reconciler, logger: logger}
@@ -1183,6 +1183,12 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 		return nil, err
 	} else if len(excludeLabels) > 0 {
 		opts = append(opts, scticket.WithExcludeLabels(excludeLabels))
+	}
+
+	if requiredLabels, err := configStringSlice(m, "labels"); err != nil {
+		return nil, err
+	} else if len(requiredLabels) > 0 {
+		opts = append(opts, scticket.WithRequiredLabels(requiredLabels))
 	}
 
 	// Multi-workflow support: the workflows array takes precedence over the

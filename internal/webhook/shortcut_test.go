@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
 
 const testShortcutSecret = "test-shortcut-secret"
@@ -20,6 +23,54 @@ func newShortcutRequest(body []byte) *http.Request {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Payload-Signature", computeShortcutSignature(body, testShortcutSecret))
 	return req
+}
+
+func TestHandleShortcutDispatchesEligibleFullStory(t *testing.T) {
+	stories := map[string]string{
+		"/stories/1": `{"id":1,"workflow_state_id":500,"labels":[{"name":"ready"},{"name":"osmia-failed"}]}`,
+		"/stories/2": `{"id":2,"workflow_state_id":500,"labels":[{"name":"ready"},{"name":"codex"}],"external_links":["https://github.com/org/repo"]}`,
+		"/stories/3": `{"id":3,"workflow_state_id":500,"labels":[{"name":"codex"}]}`,
+		"/stories/4": `{"id":4,"workflow_state_id":100,"labels":[{"name":"ready"}]}`,
+	}
+	var requests atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, http.MethodGet, r.Method)
+		story, ok := stories[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, story)
+	}))
+	defer api.Close()
+	backend := shortcut.NewShortcutBackend("test-token", 500, testLogger(),
+		shortcut.WithBaseURL(api.URL),
+		shortcut.WithHTTPClient(api.Client()),
+		shortcut.WithRequiredLabels([]string{"ready"}),
+	)
+
+	mock := &mockEventHandler{}
+	srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret), WithShortcutBackend(backend))
+	require.NoError(t, err)
+	body := []byte(`{"actions":[
+		{"id":1,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":2,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":3,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":4,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}}
+	]}`)
+
+	response := httptest.NewRecorder()
+	srv.ServeHTTP(response, newShortcutRequest(body))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.EqualValues(t, len(stories), requests.Load())
+	require.Len(t, mock.calls, 1)
+	tickets := mock.calls[0].tickets
+	require.Len(t, tickets, 1)
+	assert.Equal(t, "2", tickets[0].ID)
+	assert.Equal(t, "https://github.com/org/repo", tickets[0].RepoURL)
+	assert.Contains(t, tickets[0].Labels, "codex")
 }
 
 func TestHandleShortcut(t *testing.T) {

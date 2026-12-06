@@ -52,6 +52,7 @@ type Server struct {
 	// acknowledged but not forwarded to the controller, preventing log noise
 	// from unrelated story edits.
 	shortcutTargetStateID int64
+	shortcutBackend       ShortcutBackend
 
 	// githubTriggerLabels, when non-empty, restricts GitHub webhook processing
 	// to issues that carry at least one of these labels. This mirrors the
@@ -125,6 +126,14 @@ func WithIncidentHandler(h IncidentHandler) Option {
 func WithShortcutTargetStateID(id int64) Option {
 	return func(s *Server) error {
 		s.shortcutTargetStateID = id
+		return nil
+	}
+}
+
+// WithShortcutBackend configures story lookup and eligibility checks for Shortcut deliveries.
+func WithShortcutBackend(backend ShortcutBackend) Option {
+	return func(s *Server) error {
+		s.shortcutBackend = backend
 		return nil
 	}
 }

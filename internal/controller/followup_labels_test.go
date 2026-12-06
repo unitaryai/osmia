@@ -35,16 +35,19 @@ func TestProcessFollowUpTaskCarriesParentLabels(t *testing.T) {
 	origin.TicketID = "sc-1"
 	origin.RepoURL = "https://github.com/example/repo"
 	require.NoError(t, r.taskRunStore.Save(context.Background(), origin))
-	r.processFollowUpTask(context.Background(), reviewpoller.FollowUpRequest{
+	req := reviewpoller.FollowUpRequest{
 		TicketID:      "sc-1",
 		OriginalTitle: "Add a widget",
 		RepoURL:       "https://github.com/example/repo",
 		PRURL:         prURL,
 		BranchName:    "feature/widget",
 		SourceRepoURL: origin.RepoURL,
-	})
+	}
+	_, err := r.validateReviewFollowUp(context.Background(), &req)
+	require.NoError(t, err)
+	r.processFollowUpTask(context.Background(), req)
 
-	require.Equal(t, 1, eng.buildCalled)
+	require.NotZero(t, eng.buildCalled)
 	assert.Equal(t, "feature/widget", eng.lastTask.PriorBranchName)
 	assert.Equal(t, []string{"osmia-plugins:build", "lang:go"}, eng.lastTask.Labels)
 }
@@ -77,10 +80,13 @@ func TestReviewFollowUpDeclinesUnverifiedOrigin(t *testing.T) {
 				WithK8sClient(k8s), WithJobBuilder(&mockJobBuilder{}), WithNamespace("test-ns"))
 			defer r.stopEarly()
 
-			r.processFollowUpTask(ctx, reviewpoller.FollowUpRequest{
+			req := reviewpoller.FollowUpRequest{
 				PRURL: mr, TicketID: origin.TicketID,
 				RepoURL: origin.RepoURL, BranchName: tt.branch, SourceRepoURL: tt.sourceRepo,
-			})
+			}
+			_, err := r.validateReviewFollowUp(ctx, &req)
+			require.Error(t, err)
+			r.processFollowUpTask(ctx, req)
 			assert.Empty(t, k8s.Actions())
 			runs, err := store.List(ctx)
 			require.NoError(t, err)

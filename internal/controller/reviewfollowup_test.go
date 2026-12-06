@@ -60,10 +60,17 @@ func TestReviewFollowUpUsesEarliestTaskRun(t *testing.T) {
 				WithEngine(&mockEngine{name: "claude-code"}), WithEngine(commandEngine()),
 				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(client), WithNamespace("test-ns"))
 			defer r.stopEarly()
-			r.processFollowUpTask(ctx, reviewpoller.FollowUpRequest{
+			req := reviewpoller.FollowUpRequest{
 				PRURL: reviewTestMR, TicketID: origin.TicketID, RepoURL: reviewTestRepo,
 				SourceRepoURL: reviewTestRepo, BranchName: "actual", OriginalTitle: "Fix",
-			})
+			}
+			_, err := r.validateReviewFollowUp(ctx, &req)
+			if tt.wantJob {
+				require.NoError(t, err)
+				r.processFollowUpTask(ctx, req)
+			} else {
+				require.Error(t, err)
+			}
 			jobs, err := client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
 			if tt.wantJob {
@@ -132,9 +139,10 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 
 			// Exercise the launch-time backstop after an input changes between
 			// preflight and Job creation.
-			origin.TicketDescription = tt.description
 			if tt.annotations != nil {
 				tt.annotations["other.example/later"] = strings.Repeat("a", 30*1024)
+			} else {
+				requests[0].Comments[0].Body = strings.Repeat("a", 120*1024)
 			}
 			r.processFollowUpTask(ctx, requests[0])
 			jobs, err = client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
@@ -202,7 +210,7 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 
 func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	ctx := context.Background()
-	store := taskrun.NewMemoryStore()
+	store := &reviewReadStore{MemoryStore: taskrun.NewMemoryStore()}
 	origin := succeeded("first", reviewTestMR, time.Now().Add(-time.Minute))
 	origin.RepoURL, origin.TicketTitle, origin.TicketDescription = reviewTestRepo, "First title", "First description"
 	later := succeeded("later", reviewTestMR, time.Now())
@@ -214,8 +222,10 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
 	}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
-	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(&mockEngine{name: "claude-code"}),
-		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller))
+	client := fake.NewSimpleClientset()
+	eng := &recordingEngine{name: "claude-code"}
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(eng),
+		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(client), WithNamespace("test-ns"), WithReviewPoller(poller))
 	defer r.stopEarly()
 
 	r.restoreReviewTracking(ctx)
@@ -224,27 +234,45 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	require.Len(t, requests, 1)
 	req := requests[0]
 	assert.Equal(t, origin.TicketID, req.TicketID)
+	assert.Equal(t, origin.Engine, req.EngineName)
 	assert.Equal(t, origin.TicketTitle, req.OriginalTitle)
 	assert.Equal(t, origin.TicketDescription, req.OriginalDescription)
 	assert.Equal(t, origin.RepoURL, req.RepoURL)
 	assert.Contains(t, req.EnrichedDescription, origin.TicketDescription)
 	assert.NotContains(t, req.EnrichedDescription, later.TicketDescription)
+
+	// The accepted request retains its own origin even if the store becomes unavailable.
+	store.listErr = errors.New("store temporarily unavailable")
+	origin.TicketTitle = "Changed title"
+	origin.ResultEngine = command.Name
+	r.processFollowUpTask(ctx, req)
+	jobs, err := client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.True(t, len(jobs.Items) == 1, "dispatch must not read the TaskRun store again")
+	assert.Equal(t, "claude-code", jobs.Items[0].Labels["osmia.io/engine"])
+	assert.Equal(t, "First title [review follow-up]", eng.lastTask.Title)
+	assert.Equal(t, "actual", eng.lastTask.PriorBranchName)
 }
 
 func TestReviewFollowUpRejectsConflictingLegacyEngine(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
-		attempts     []string
-		resultEngine string
+		name                  string
+		attempts              []string
+		resultEngine          string
+		engine, currentEngine string
 	}{
 		{name: "same as an attempted engine but ambiguous", attempts: []string{"claude-code", command.Name}, resultEngine: command.Name},
 		{name: "disagrees with engine fields", resultEngine: command.Name},
+		{name: "single recorded attempt differs from configured engine", attempts: []string{command.Name}, engine: "claude-code", currentEngine: command.Name},
+		{name: "single recorded attempt differs from current engine", attempts: []string{command.Name}, engine: command.Name, currentEngine: "claude-code"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := taskrun.NewMemoryStore()
 			origin := succeeded("origin", reviewTestMR, time.Now())
-			origin.CurrentEngine = origin.Engine
+			if tt.engine != "" {
+				origin.Engine, origin.CurrentEngine = tt.engine, tt.currentEngine
+			}
 			origin.RepoURL, origin.ResultEngine, origin.EngineAttempts = reviewTestRepo, tt.resultEngine, tt.attempts
 			require.NoError(t, store.Save(ctx, origin))
 			backend := &commandReviewSCM{

@@ -331,7 +331,7 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	origin.ResultEngine = command.Name
 	origin.MergeRequestEngines = map[string]string{mrURL: command.Name}
 	origin.EngineAttempts = []string{command.Name, "codex"}
-	origin.RepoURL = repoURL
+	origin.RepoURL = "git@gitlab.com:team/repo.git"
 	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: "stale/result-branch"}
 	require.NoError(t, origin.Transition(taskrun.StateRunning))
 	require.NoError(t, origin.Transition(taskrun.StateSucceeded))
@@ -370,6 +370,7 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 		env[v.Name] = v.Value
 	}
 	// Check values without printing the container environment.
+	require.True(t, env["OSMIA_REPO_URL"] == repoURL, "follow-up must use the SCM-reported repository URL")
 	require.True(t, env["OSMIA_BRANCH"] == branch, "follow-up must receive the reported branch")
 	require.True(t, env["OSMIA_PRIOR_MR_URL"] == mrURL, "follow-up must receive the original MR URL")
 	require.True(t, env["OSMIA_FOLLOW_UP"] == "true", "follow-up flag must be set")

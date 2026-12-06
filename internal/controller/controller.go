@@ -1311,7 +1311,7 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) {
-	tr, job, err := r.buildReviewFollowUp(ctx, &req)
+	tr, job, err := r.buildReviewFollowUp(ctx, req)
 	if err != nil {
 		r.logger.WarnContext(ctx, "cannot launch review follow-up", "pr_url", req.PRURL, "error", err)
 		return

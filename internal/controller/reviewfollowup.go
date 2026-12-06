@@ -29,9 +29,18 @@ var (
 )
 
 func (r *Reconciler) validateReviewFollowUp(ctx context.Context, req *reviewpoller.FollowUpRequest) (retry bool, err error) {
-	_, _, err = r.buildReviewFollowUp(ctx, req)
-	return errors.Is(err, errReviewBranchUnavailable) || errors.Is(err, errReviewRepoUnavailable) ||
-		errors.Is(err, errReviewStoreUnavailable), err
+	verified := *req
+	verified.EngineName, err = r.bindReviewOrigin(ctx, &verified)
+	if err != nil {
+		return errors.Is(err, errReviewBranchUnavailable) || errors.Is(err, errReviewRepoUnavailable) ||
+			errors.Is(err, errReviewStoreUnavailable), err
+	}
+
+	if _, _, err := r.buildReviewFollowUp(ctx, verified); err != nil {
+		return false, err
+	}
+	*req = verified
+	return false, nil
 }
 
 func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.FollowUpRequest) (string, error) {
@@ -119,10 +128,10 @@ func reviewEngineForRun(tr *taskrun.TaskRun, matchesResult bool, reportedEngine 
 	return reportedEngine, nil
 }
 
-func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req *reviewpoller.FollowUpRequest) (*taskrun.TaskRun, *batchv1.Job, error) {
-	engineName, err := r.bindReviewOrigin(ctx, req)
-	if err != nil {
-		return nil, nil, err
+func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.FollowUpRequest) (*taskrun.TaskRun, *batchv1.Job, error) {
+	engineName := req.EngineName
+	if engineName == "" {
+		return nil, nil, fmt.Errorf("review follow-up has no verified engine")
 	}
 	if r.jobBuilder == nil {
 		return nil, nil, fmt.Errorf("no job builder configured")
@@ -148,7 +157,7 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req *reviewpoller.
 		TaskRunID:            tr.ID,
 		Title:                req.OriginalTitle + " [review follow-up]",
 		Description:          req.Description(),
-		RepoURL:              req.RepoURL,
+		RepoURL:              req.SourceRepoURL,
 		BranchPrefix:         r.branchPrefix(),
 		PriorBranchName:      req.BranchName,
 		PriorMergeRequestURL: req.PRURL,
@@ -176,7 +185,7 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req *reviewpoller.
 
 	commentsFile := task.ReviewCommentsPath != ""
 	if commentsFile {
-		mountReviewComments(job, *req)
+		mountReviewComments(job, req)
 	}
 	if err := validateFollowUpSize(job, spec.Command, commentsFile); err != nil {
 		return nil, nil, fmt.Errorf("review follow-up input exceeds transport limit: %w", err)
@@ -210,7 +219,11 @@ func legacyReviewEngine(tr *taskrun.TaskRun) (string, error) {
 	case len(tr.EngineAttempts) > 1 || tr.RetryCount > 0:
 		return "", fmt.Errorf("merge request engine is ambiguous after multiple attempts")
 	case len(tr.EngineAttempts) == 1:
-		return tr.EngineAttempts[0], nil
+		attempt := tr.EngineAttempts[0]
+		if (tr.Engine != "" && tr.Engine != attempt) || (tr.CurrentEngine != "" && tr.CurrentEngine != attempt) {
+			return "", fmt.Errorf("recorded attempt disagrees with legacy engine fields")
+		}
+		return attempt, nil
 	case tr.Engine != "" && tr.Engine == tr.CurrentEngine:
 		return tr.Engine, nil
 	default:

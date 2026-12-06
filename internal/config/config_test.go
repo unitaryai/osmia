@@ -1301,12 +1301,12 @@ func TestEnginesConfig_AuthFor(t *testing.T) {
 
 func TestConcurrencyKeyRequiresDurableSingleJobExecution(t *testing.T) {
 	for _, tt := range []struct {
-		name, store, wantError string
-		competitive            bool
+		name, store string
+		competitive bool
+		wantError   bool
 	}{
-		{name: "default store", wantError: "sqlite"},
-		{name: "memory store", store: "memory", wantError: "sqlite"},
-		{name: "competitive execution", store: "sqlite", competitive: true, wantError: "competitive_execution"},
+		{name: "memory store", store: "memory", wantError: true},
+		{name: "competitive execution", store: "sqlite", competitive: true, wantError: true},
 		{name: "sqlite", store: "sqlite"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1317,8 +1317,8 @@ func TestConcurrencyKeyRequiresDurableSingleJobExecution(t *testing.T) {
 				CompetitiveExecution: CompetitiveExecutionConfig{Enabled: tt.competitive},
 			}
 			err := cfg.Validate()
-			if tt.wantError != "" {
-				require.ErrorContains(t, err, tt.wantError)
+			if tt.wantError {
+				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
 			}

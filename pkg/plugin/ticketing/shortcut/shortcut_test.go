@@ -909,6 +909,7 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
 	const story = `{
 		"id":42, "moved_at":"2026-01-01T10:00:00Z",
+		"created_at":"2025-12-31T10:00:00Z",
 		"custom_fields":[{"field_id":"other","value":"ignore"},{"field_id":"use-case","value":"Renewals"}]
 	}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -919,7 +920,7 @@ func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
 		case "/custom-fields":
 			body = `[{"id":"use-case","name":"Use Case"}]`
 		case "/search/stories":
-			body = `{"data":[` + story + `]}`
+			body = `{"data":[` + story + `,{"id":22,"created_at":"2026-01-02T00:00:00Z"}]}`
 		case "/stories/42":
 			body = story
 		default:
@@ -935,7 +936,8 @@ func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
 	require.NoError(t, backend.Init(t.Context()))
 	tickets, err := backend.PollReadyTickets(t.Context())
 	require.NoError(t, err)
-	require.Len(t, tickets, 1)
+	require.Len(t, tickets, 2)
+	assert.Equal(t, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), tickets[1].ReadyAt)
 	assert.Equal(t, map[string]string{"Use Case": "Renewals"}, tickets[0].CustomFields)
 	assert.Equal(t, time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), tickets[0].ReadyAt)
 
@@ -982,16 +984,4 @@ func TestShortcutKeyedPollRequiresAllTriggerQueries(t *testing.T) {
 			require.Len(t, tickets, 1)
 		}
 	}
-}
-
-func TestShortcutStoryCreatedReadyUsesCreationTime(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":[{"id":22,"moved_at":null,"created_at":"2026-01-02T00:00:00Z"}]}`))
-	}))
-	defer server.Close()
-	backend := NewShortcutBackend("test-token", 500, testLogger(), WithBaseURL(server.URL), WithHTTPClient(server.Client()))
-	tickets, err := backend.PollReadyTickets(t.Context())
-	require.NoError(t, err)
-	require.Len(t, tickets, 1)
-	assert.Equal(t, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), tickets[0].ReadyAt)
 }

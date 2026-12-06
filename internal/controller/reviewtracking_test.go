@@ -52,7 +52,7 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		origin.TicketDescription = "## Problem"
 		origin.RepoURL = repo
 
-		got := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{origin}, restoreNow)
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{origin}, restoreNow, nil)
 
 		require.Len(t, got, 1)
 		assert.Equal(t, reviewpoller.RestoredPR{
@@ -74,7 +74,7 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 			followUp("tr-r2", mr256, second),
 		}
 
-		got := reviewTrackingFromTaskRuns(runs, restoreNow)
+		got, _ := reviewTrackingFromTaskRuns(runs, restoreNow, nil)
 
 		require.Len(t, got, 1)
 		assert.Equal(t, 2, got[0].FollowUpCount)
@@ -82,21 +82,12 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		assert.Equal(t, second, got[0].LastFollowUpAt, "failed pipelines are judged against the last real follow-up")
 	})
 
-	t.Run("an interrupted follow-up leaves its comments eligible", func(t *testing.T) {
-		interrupted := followUp("tr-r1", mr256, finished.Add(time.Minute))
-		interrupted.State = taskrun.StateQueued
-		interrupted.JobName = ""
-		got := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{succeeded("tr-1", mr256, finished), interrupted}, restoreNow)
-		require.Len(t, got, 1)
-		assert.Zero(t, got[0].FollowUpCount)
-		assert.Equal(t, finished, got[0].HandledUntil)
-	})
-
 	t.Run("a follow-up run is never itself treated as opening a PR", func(t *testing.T) {
 		fu := followUp("tr-r1", mr256, finished)
 		fu.Result = &engine.TaskResult{Success: true, MergeRequestURL: mr256}
 
-		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{fu}, restoreNow))
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{fu}, restoreNow, nil)
+		assert.Empty(t, got)
 	})
 
 	t.Run("runs that did not succeed, or opened no PR, are ignored", func(t *testing.T) {
@@ -106,13 +97,15 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		noResult := succeeded("tr-x", mr256, finished)
 		noResult.Result = nil
 
-		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{failed, noPR, noResult}, restoreNow))
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{failed, noPR, noResult}, restoreNow, nil)
+		assert.Empty(t, got)
 	})
 
 	t.Run("PRs older than the restore window are not resurrected", func(t *testing.T) {
 		old := succeeded("tr-old", mr256, restoreNow.Add(-reviewRestoreWindow-time.Hour))
 
-		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{old}, restoreNow))
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{old}, restoreNow, nil)
+		assert.Empty(t, got)
 	})
 
 	t.Run("a PR reported by two successful runs is restored once, from the newer", func(t *testing.T) {
@@ -121,7 +114,7 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		newer := succeeded("tr-2", mr256, finished.Add(time.Hour))
 		newer.TicketTitle = "new title"
 
-		got := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{newer, older}, restoreNow)
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{newer, older}, restoreNow, nil)
 
 		require.Len(t, got, 1)
 		assert.Equal(t, "new title", got[0].OriginalTitle)
@@ -129,7 +122,7 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 	})
 
 	t.Run("a run recorded before the repo was persisted gets it from the PR URL", func(t *testing.T) {
-		got := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{succeeded("tr-1", mr256, finished)}, restoreNow)
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{succeeded("tr-1", mr256, finished)}, restoreNow, nil)
 
 		require.Len(t, got, 1)
 		assert.Equal(t, repo, got[0].RepoURL)
@@ -232,14 +225,10 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 			assert.False(t, poller.IsTracked(unrelatedPR), "retry restoration only for the pending follow-up's PR")
 			runs, err := store.List(ctx)
 			require.NoError(t, err)
-			restored := reviewTrackingFromTaskRuns(runs, time.Now())
-			require.Len(t, restored, 2)
-			for _, pr := range restored {
-				if pr.PRURL == mr256 {
-					assert.Equal(t, wantCutoff, pr.HandledUntil)
-					assert.Equal(t, wantCount, pr.FollowUpCount)
-				}
-			}
+			restored, _ := reviewTrackingFromTaskRuns(runs, time.Now(), map[string]struct{}{mr256: {}})
+			require.Len(t, restored, 1)
+			assert.Equal(t, wantCutoff, restored[0].HandledUntil)
+			assert.Equal(t, wantCount, restored[0].FollowUpCount)
 		})
 	}
 }

@@ -19,7 +19,6 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
@@ -954,21 +953,22 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		return
 	}
 
-	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
+	job, err := r.taskRunJob(ctx, tr.JobName)
 	termination := r.watchdogTerminationFor(tr)
-	if termination != "" && apierrors.IsNotFound(err) {
-		r.finishWatchdogTermination(ctx, tr, termination)
-		return
-	}
-	if apierrors.IsNotFound(err) {
-		r.handleJobFailed(ctx, tr, "job no longer exists")
-		return
-	}
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to get job status",
 			"job", tr.JobName,
 			"error", err,
 		)
+		return
+	}
+
+	if job == nil {
+		if termination != "" {
+			r.finishWatchdogTermination(ctx, tr, termination)
+		} else {
+			r.handleJobFailed(ctx, tr, "job no longer exists")
+		}
 		return
 	}
 
@@ -1680,7 +1680,6 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	// run is not terminal, and it would block new triggers for its ticket
 	// and count as an active job.
 	tr.RetryCount = tr.MaxRetries
-	tr.PendingJobName = ""
 	r.mu.Unlock()
 
 	return r.finishFailedRun(ctx, tr, attempt+" could not be started")
@@ -1826,61 +1825,6 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		"job", job.Name,
 		"task_run_id", tr.ID,
 	)
-}
-
-func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRun, name string) {
-	job, waiting, err := r.lookupPendingJob(ctx, tr, name)
-	if err != nil {
-		r.logger.WarnContext(ctx, "will retry checking job", "job", name, "error", err)
-		return
-	}
-	if waiting {
-		return
-	}
-	if job == nil {
-		if tr.State == taskrun.StateRetrying {
-			_ = r.settleMissingRelaunch(ctx, tr)
-		} else {
-			r.mu.Lock()
-			r.failTicketClaim(ctx, tr)
-			r.mu.Unlock()
-		}
-		return
-	}
-	countJob := tr.State != taskrun.StateRetrying || tr.ApprovalGateType == "continuation"
-	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
-		r.logger.ErrorContext(ctx, "failed to adopt job", "job", name, "error", err)
-		return
-	}
-	r.saveTaskRunOrLog(ctx, tr)
-	if countJob {
-		metrics.ActiveJobs.Inc()
-	}
-	if r.engineEmitsStream(tr.CurrentEngine) {
-		r.startStreamReader(ctx, tr)
-	}
-}
-
-func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
-	r.mu.Lock()
-	tr.ClearPendingJob()
-	r.mu.Unlock()
-	return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
-}
-
-func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		return err
-	}
-	tr.JobName = jobName
-	tr.ClearPendingJob()
-	if tr.ApprovalGateType == "continuation" {
-		tr.ApprovalGateType = ""
-	}
-	clearPreviousAttemptResult(tr)
-	return nil
 }
 
 // activeJobCount returns the number of currently active (non-terminal) TaskRuns.

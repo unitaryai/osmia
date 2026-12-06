@@ -304,3 +304,18 @@ func (r *Reconciler) lookupPendingJob(ctx context.Context, tr *taskrun.TaskRun, 
 	waiting := job == nil && err == nil && time.Since(deadline) < jobCreateSettleWindow
 	return job, waiting, err
 }
+
+func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := tr.Transition(taskrun.StateRunning); err != nil {
+		return err
+	}
+	tr.JobName = jobName
+	tr.ClearPendingJob()
+	if tr.ApprovalGateType == "continuation" {
+		tr.ApprovalGateType = ""
+	}
+	clearPreviousAttemptResult(tr)
+	return nil
+}

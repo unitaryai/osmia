@@ -61,7 +61,6 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	return counts.failed == 0
 }
 
-// adoptRunningJobs settles or adopts each recoverable run from one Job lookup.
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	var approvals []*taskrun.TaskRun
@@ -168,6 +167,46 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		counts.restored++
 	}
 	return nil
+}
+
+func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRun, name string) {
+	job, waiting, err := r.lookupPendingJob(ctx, tr, name)
+	if err != nil {
+		r.logger.WarnContext(ctx, "will retry checking job", "job", name, "error", err)
+		return
+	}
+	if waiting {
+		return
+	}
+	if job == nil {
+		if tr.State == taskrun.StateRetrying {
+			_ = r.settleMissingRelaunch(ctx, tr)
+		} else {
+			r.mu.Lock()
+			r.failTicketClaim(ctx, tr)
+			r.mu.Unlock()
+		}
+		return
+	}
+	countJob := tr.State != taskrun.StateRetrying || tr.ApprovalGateType == "continuation"
+	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to adopt job", "job", name, "error", err)
+		return
+	}
+	r.saveTaskRunOrLog(ctx, tr)
+	if countJob {
+		metrics.ActiveJobs.Inc()
+	}
+	if r.engineEmitsStream(tr.CurrentEngine) {
+		r.startStreamReader(ctx, tr)
+	}
+}
+
+func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
+	r.mu.Lock()
+	tr.ClearPendingJob()
+	r.mu.Unlock()
+	return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
 }
 
 func unconfirmedInitialStory(tr *taskrun.TaskRun) bool {
@@ -309,10 +348,7 @@ func (r *Reconciler) taskRunJob(ctx context.Context, name string) (*batchv1.Job,
 	return job, err
 }
 
-// adoptTaskRun puts a persisted TaskRun back under tracking, together with
-// its engine fallback chain and the ticket details completion handling reads
-// from the ticket cache. It
-// leaves the same run or an active run in place.
+// adoptTaskRun restores tracking unless the key already holds this run or an active run.
 func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -343,11 +379,8 @@ func recoveryBlocked(tracked, recovered *taskrun.TaskRun) bool {
 	return tracked != nil && (tracked.ID == recovered.ID || !tracked.IsTerminal())
 }
 
-// runningTaskRunsToRestore picks the persisted runs that may still have a
-// live Job. The controller tracks one run per idempotency key, so the most
-// recently updated run for each key is chosen first, whatever its state, and
-// then checked for an unsettled claim. Superseded tournament rows still
-// need settling when their Jobs disappear, as they also occupy capacity.
+// runningTaskRunsToRestore selects unsettled runs by latest update per key.
+// Superseded tournament runs can still occupy capacity.
 func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
@@ -375,15 +408,13 @@ func recoveryJobName(tr *taskrun.TaskRun) string {
 		return tr.PendingJobName
 	}
 	switch tr.State {
-	case taskrun.StateRunning, taskrun.StateQueued:
+	case taskrun.StateRunning, taskrun.StateQueued, taskrun.StateRetrying:
 		return tr.JobName
 	case taskrun.StateNeedsHuman:
 		if tr.ApprovalGateType == "pre_start" {
 			return tr.JobName
 		}
 		return ""
-	case taskrun.StateRetrying:
-		return tr.JobName
 	default:
 		return ""
 	}

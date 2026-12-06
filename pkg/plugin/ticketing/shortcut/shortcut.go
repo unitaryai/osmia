@@ -340,7 +340,7 @@ func (b *ShortcutBackend) resolveCustomField(ctx context.Context) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("Shortcut custom field %q not found", b.customFieldName)
+	return fmt.Errorf("no Shortcut custom field named %q", b.customFieldName)
 }
 
 // InProgressStateID returns zero; state resolution is now done per-story at
@@ -473,7 +473,7 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 	var stories []scStory
 	for {
 		if _, repeated := seen[pageQuery]; repeated {
-			return nil, fmt.Errorf("Shortcut story search repeated a page")
+			return nil, fmt.Errorf("repeated page in Shortcut story search")
 		}
 		seen[pageQuery] = struct{}{}
 		body, err := b.doGet(ctx, endpoint+"?"+pageQuery)

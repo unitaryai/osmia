@@ -40,16 +40,12 @@ func (r *Reconciler) claimTicketRun(ctx context.Context, tr *taskrun.TaskRun) (b
 		return false, fmt.Errorf("admitting task run: %w", err)
 	}
 	if claimed {
-		r.recordAdmission(tr)
+		if r.launching == nil {
+			r.launching = make(map[string]struct{})
+		}
+		r.launching[tr.ID] = struct{}{}
 	}
 	return claimed, nil
-}
-
-func (r *Reconciler) recordAdmission(tr *taskrun.TaskRun) {
-	if r.launching == nil {
-		r.launching = make(map[string]struct{})
-	}
-	r.launching[tr.ID] = struct{}{}
 }
 
 func (r *Reconciler) finishAdmission(tr *taskrun.TaskRun) {

@@ -47,12 +47,11 @@ func (m *MemoryStore) Claim(_ context.Context, tr *TaskRun, maxActive int) (bool
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	tr.Claimed = false
 	if existing, exists := m.store[tr.ID]; exists && (existing.State != StateNeedsHuman ||
 		tr.State != StateNeedsHuman || existing.TicketID != tr.TicketID || existing.IdempotencyKey != tr.IdempotencyKey) {
-		tr.Claimed = false
 		return false, nil
 	}
-	tr.Claimed = false
 
 	active := 0
 	for _, existing := range m.store {

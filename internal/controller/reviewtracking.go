@@ -44,14 +44,6 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 	r.reviewPoller.Register(prURL, tr.TicketID, title, description, repoURL)
 }
 
-// restoreReviewTracking resumes review monitoring after a restart.
-//
-// The review poller keeps its list of watched PRs in memory, so before this
-// any restart, including the autoscaler moving the controller to another
-// node, silently stopped Osmia following up on every PR it had opened. The
-// TaskRun store does persist which PR each task opened, so the list is
-// rebuilt from it. With the in-memory store this finds nothing, which is
-// correct: there is nothing to restore from.
 func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	if r.reviewPoller == nil || r.taskRunStore == nil {
 		return
@@ -66,29 +58,9 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 		return
 	}
 
-	if r.reviewRestorePRs != nil {
-		selected := runs[:0]
-		for _, tr := range runs {
-			prURL := tr.ReviewPRURL
-			if prURL == "" && tr.Result != nil {
-				prURL = tr.Result.MergeRequestURL
-			}
-			if _, waiting := r.reviewRestorePRs[prURL]; waiting {
-				selected = append(selected, tr)
-			}
-		}
-		runs = selected
-	}
-
-	waiting := make(map[string]struct{})
-	for _, tr := range runs {
-		if unconfirmedFollowUp(tr) {
-			waiting[tr.ReviewPRURL] = struct{}{}
-		}
-	}
-	r.reviewRestorePRs = waiting
-	r.reviewRestorePending = len(waiting) > 0
-	restored := reviewTrackingFromTaskRuns(runs, time.Now())
+	restored, pending := reviewTrackingFromTaskRuns(runs, time.Now(), r.reviewRestorePRs)
+	r.reviewRestorePRs = pending
+	r.reviewRestorePending = len(pending) > 0
 	for _, pr := range restored {
 		r.reviewPoller.Restore(pr)
 	}
@@ -98,33 +70,23 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	)
 }
 
-func unconfirmedFollowUp(tr *taskrun.TaskRun) bool {
-	return tr.ReviewPRURL != "" && tr.JobName == "" && tr.PendingJobName != "" && !tr.IsTerminal()
-}
-
-// reviewTrackingFromTaskRuns works out which PRs to resume watching from the
-// persisted TaskRuns, and how much of each PR's history was already handled.
-//
-// A PR is restored when a succeeded, non-follow-up TaskRun opened it within
-// reviewRestoreWindow. Follow-up TaskRuns with a recorded Job supply
-// the follow-up count, so a restart does not refill MaxFollowUpJobs, and the
-// handled-until point: each follow-up was created from the comments the
-// poller had seen by then, so comments before the newest follow-up's creation
-// are not acted on again. When no follow-up has run, the point is when the
-// originating task finished, since nothing on the PR had been read before
-// it was registered.
-func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []reviewpoller.RestoredPR {
+// reviewTrackingFromTaskRuns rebuilds review state and returns PRs still waiting on a Job.
+// A follow-up counts once its Job is confirmed, so abandoned launches leave comments eligible.
+func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time, only map[string]struct{}) ([]reviewpoller.RestoredPR, map[string]struct{}) {
 	origins := make(map[string]*taskrun.TaskRun)
 	followUps := make(map[string]int)
 	lastFollowUp := make(map[string]time.Time)
 	pending := make(map[string]struct{})
 
 	for _, tr := range runs {
-		if tr.ReviewPRURL != "" {
-			if unconfirmedFollowUp(tr) {
-				pending[tr.ReviewPRURL] = struct{}{}
+		if prURL := tr.ReviewPRURL; prURL != "" {
+			if _, selected := only[prURL]; only != nil && !selected {
+				continue
 			}
 			if tr.JobName == "" {
+				if tr.PendingJobName != "" && !tr.IsTerminal() {
+					pending[prURL] = struct{}{}
+				}
 				continue
 			}
 			followUps[tr.ReviewPRURL]++
@@ -140,6 +102,9 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 			continue
 		}
 		prURL := tr.Result.MergeRequestURL
+		if _, selected := only[prURL]; only != nil && !selected {
+			continue
+		}
 		// A ticket retried to success can report the same PR more than once;
 		// keep the most recent run, whose metadata is freshest.
 		if existing, ok := origins[prURL]; !ok || tr.UpdatedAt.After(existing.UpdatedAt) {
@@ -172,7 +137,7 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 			LastFollowUpAt:      lastFollowUp[prURL],
 		})
 	}
-	return restored
+	return restored, pending
 }
 
 // repoURLFromPRURL derives a repository URL from a GitLab merge request or

@@ -20,7 +20,7 @@ const defaultApprovalCleanupTimeout = 30 * time.Second
 // It uses up the retry budget so there is no retry, and frees the concurrency slot.
 func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
-	if tr.State != taskrun.StateNeedsHuman {
+	if _, resolving := r.approvalsInFlight[tr.ID]; resolving || tr.State != taskrun.StateNeedsHuman {
 		// The approval was resolved after the watchdog check; keep that result.
 		r.mu.Unlock()
 		return

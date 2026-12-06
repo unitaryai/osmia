@@ -4,6 +4,9 @@ import (
 	"context"
 	"sort"
 
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -77,24 +80,31 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, counts *jobRecoveryCounts) error {
 	jobName := recoveryJobName(tr)
 	if tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType != "missing_repo_url" && jobName == "" {
-		if r.adoptTaskRun(tr) && tr.ApprovalGateType == "pre_merge" {
-			metrics.ActiveJobs.Inc()
-		}
-		return nil
+		return r.recoverApproval(ctx, tr)
 	}
 
-	exists := false
+	var job *batchv1.Job
 	if jobName != "" {
 		var err error
-		exists, err = r.jobExists(ctx, jobName)
+		job, err = r.taskRunJob(ctx, jobName)
 		if err != nil {
 			return err
 		}
 	}
-	if !exists {
+	if job == nil {
 		counts.jobGone++
 		if tr.State == taskrun.StateRetrying {
-			return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
+			return r.settleMissingRelaunch(ctx, tr)
+		}
+		if tr.WatchdogTerminationReason != "" {
+			if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
+				return err
+			}
+			if r.adoptTaskRun(tr) {
+				metrics.ActiveJobs.Inc()
+				r.finishWatchdogTermination(ctx, tr, tr.WatchdogTerminationReason)
+			}
+			return nil
 		}
 		if tr.ParentTicketID != "" && tr.State == taskrun.StateQueued {
 			// The name was written before Create. No Job was found to adopt.
@@ -104,6 +114,10 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return r.taskRunStore.Save(ctx, tr)
 	}
 	if tr.TournamentID != "" {
+		if jobFinished(job) {
+			expireTicketClaim(tr)
+			return r.taskRunStore.Save(ctx, tr)
+		}
 		// The coordinator cannot resume judging after a restart. Keep the
 		// rows active while the surviving Jobs still occupy capacity.
 		counts.tournament++
@@ -135,6 +149,34 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 	return nil
 }
 
+func (r *Reconciler) recoverApproval(ctx context.Context, tr *taskrun.TaskRun) error {
+	if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
+		return err
+	}
+	if r.config.Concurrency.KeyFrom != nil && tr.ConcurrencyKey == "" {
+		expireTicketClaim(tr)
+		return r.taskRunStore.Save(ctx, tr)
+	}
+	tr.Claimed = true
+	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		return err
+	}
+	if r.adoptTaskRun(tr) && tr.ApprovalGateType == "pre_merge" {
+		metrics.ActiveJobs.Inc()
+	}
+	return nil
+}
+
+func jobFinished(job *batchv1.Job) bool {
+	for _, condition := range job.Status.Conditions {
+		if condition.Status == corev1.ConditionTrue &&
+			(condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Reconciler) backfillConcurrencyKey(ctx context.Context, tr *taskrun.TaskRun) error {
 	if tr.ConcurrencyKey != "" || r.config.Concurrency.KeyFrom == nil ||
 		(tr.UseCase != "" && tr.UseCase != usecase.NameTicketing) {
@@ -156,13 +198,13 @@ func (r *Reconciler) backfillConcurrencyKey(ctx context.Context, tr *taskrun.Tas
 	return nil
 }
 
-// jobExists reports whether the named Job is still in the cluster.
-func (r *Reconciler) jobExists(ctx context.Context, jobName string) (bool, error) {
-	_, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, jobName, metav1.GetOptions{})
+// taskRunJob returns nil when Kubernetes confirms the Job is gone.
+func (r *Reconciler) taskRunJob(ctx context.Context, name string) (*batchv1.Job, error) {
+	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return nil, nil
 	}
-	return err == nil, err
+	return job, err
 }
 
 // adoptTaskRun puts a persisted TaskRun back under tracking, together with
@@ -214,7 +256,7 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 		if tr != latest[tr.IdempotencyKey] && tr.TournamentID == "" {
 			continue
 		}
-		if !tr.IsTerminal() && (tr.Claimed || tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying) {
+		if !tr.IsTerminal() && (tr.Claimed || tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying || tr.State == taskrun.StateNeedsHuman) {
 			out = append(out, tr)
 		}
 	}

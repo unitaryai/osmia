@@ -87,7 +87,7 @@ type Reconciler struct {
 	mu       sync.RWMutex
 	taskRuns map[string]*taskrun.TaskRun // keyed by idempotency key
 
-	watchdogTerminations map[string]watchdogTermination
+	approvalsInFlight map[string]struct{}
 
 	// approvalCleanupTimeout bounds each external call made while failing an
 	// unanswered approval. Zero means defaultApprovalCleanupTimeout; tests
@@ -908,13 +908,21 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0)
 	for _, tr := range r.taskRuns {
-		if tr.State == taskrun.StateRunning && tr.JobName != "" {
+		if (tr.State == taskrun.StateRunning && tr.JobName != "") ||
+			(tr.State == taskrun.StateRetrying && tr.PendingJobName != "") {
 			running = append(running, tr)
 		}
 	}
 	r.mu.RUnlock()
 
 	for _, tr := range running {
+		r.mu.RLock()
+		pending := tr.PendingJobName
+		r.mu.RUnlock()
+		if pending != "" {
+			r.checkPendingRelaunch(ctx, tr, pending)
+			continue
+		}
 		r.checkJobStatus(ctx, tr)
 	}
 }
@@ -932,7 +940,7 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		r.finishWatchdogTermination(ctx, tr, termination)
 		return
 	}
-	if tr.Claimed && apierrors.IsNotFound(err) {
+	if apierrors.IsNotFound(err) {
 		r.handleJobFailed(ctx, tr, "job no longer exists")
 		return
 	}
@@ -1538,6 +1546,8 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 
 	r.mu.Lock()
 
+	tr.WatchdogTerminationReason = ""
+
 	// Use a fallback engine before exhausting retries, unless the failure was
 	// infrastructure.
 	if canFallBack && !isInfraFailure(diag) {
@@ -1631,30 +1641,10 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	_ = r.finishFailedRun(ctx, tr, reason)
 }
 
-// deleteUnrecordedJob removes a Job whose create call returned an error.
-// The API server may still have stored it, for example when the call timed
-// out. The run never records such a Job, so the controller could neither
-// track it nor stop it once the run has failed. A Job that does not exist
-// is fine. It uses a context of its own, since the create may have failed
-// because ctx was cancelled.
-func (r *Reconciler) deleteUnrecordedJob(ctx context.Context, tr *taskrun.TaskRun, jobName string) {
-	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	propagation := metav1.DeletePropagationBackground
-	err := r.k8sClient.BatchV1().Jobs(r.namespace).Delete(deleteCtx, jobName, metav1.DeleteOptions{PropagationPolicy: &propagation})
-	if err != nil && !apierrors.IsNotFound(err) {
-		r.logger.ErrorContext(ctx, "failed to delete a job whose create returned an error",
-			"task_run_id", tr.ID,
-			"job_name", jobName,
-			"error", err,
-		)
-	}
-}
-
 // failIfRelaunchDidNotStart settles a run still waiting for a replacement Job.
 func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.TaskRun, attempt string) error {
 	r.mu.Lock()
-	if tr.State != taskrun.StateRetrying {
+	if tr.State != taskrun.StateRetrying || tr.PendingJobName != "" {
 		r.mu.Unlock()
 		return nil
 	}
@@ -1821,20 +1811,66 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 // createRelaunchJob records the replacement's name before creating it so
 // startup recovery can find the Job if the Running state never gets saved.
 func (r *Reconciler) createRelaunchJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
-	r.mu.Lock()
-	tr.PendingJobName = job.Name
-	r.mu.Unlock()
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+	r.mu.RLock()
+	pending := *tr
+	r.mu.RUnlock()
+	pending.PendingJobName = job.Name
+	if err := r.taskRunStore.Save(ctx, &pending); err != nil {
 		return fmt.Errorf("saving replacement job name: %w", err)
 	}
 	if r.k8sClient == nil {
 		return nil
 	}
-	if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
-		r.deleteUnrecordedJob(ctx, tr, job.Name)
-		return err
+	_, createErr := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
+	if createErr == nil {
+		return nil
 	}
-	return nil
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	existing, err := r.taskRunJob(checkCtx, job.Name)
+	if err != nil {
+		// The poller may check this name once the outcome of Create is uncertain.
+		r.mu.Lock()
+		tr.PendingJobName = job.Name
+		r.mu.Unlock()
+		return fmt.Errorf("checking replacement job after create error: %w", err)
+	}
+	if existing != nil {
+		return nil
+	}
+	return createErr
+}
+
+func (r *Reconciler) checkPendingRelaunch(ctx context.Context, tr *taskrun.TaskRun, name string) {
+	job, err := r.taskRunJob(ctx, name)
+	if err != nil {
+		r.logger.WarnContext(ctx, "will retry checking replacement job", "job", name, "error", err)
+		return
+	}
+	if job == nil {
+		_ = r.settleMissingRelaunch(ctx, tr)
+		return
+	}
+	continuation := tr.ApprovalGateType == "continuation"
+	if err := r.markRelaunchRunning(tr, name); err != nil {
+		r.logger.ErrorContext(ctx, "failed to adopt replacement job", "job", name, "error", err)
+		return
+	}
+	r.saveTaskRunOrLog(ctx, tr)
+	if continuation {
+		metrics.ActiveJobs.Inc()
+	}
+	if r.engineEmitsStream(tr.CurrentEngine) {
+		r.startStreamReader(ctx, tr)
+	}
+}
+
+func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
+	r.mu.Lock()
+	tr.PendingJobName = ""
+	r.mu.Unlock()
+	return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
 }
 
 func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
@@ -1887,18 +1923,24 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 			break
 		}
 	}
-	r.mu.Unlock()
-
 	if target == nil {
+		r.mu.Unlock()
 		return fmt.Errorf("task run %q not found", taskRunID)
 	}
 
-	if target.State != taskrun.StateNeedsHuman {
-		return fmt.Errorf("task run %q is in state %q, not NeedsHuman", taskRunID, target.State)
+	state := target.State
+	_, inFlight := r.approvalsInFlight[taskRunID]
+	if inFlight || state != taskrun.StateNeedsHuman {
+		r.mu.Unlock()
+		if !approved || inFlight {
+			r.logger.InfoContext(ctx, "ignoring approval callback for a run already being resolved",
+				"task_run_id", taskRunID, "state", state)
+			return nil
+		}
+		return fmt.Errorf("task run %q is in state %q, not NeedsHuman", taskRunID, state)
 	}
 
 	if !approved {
-		r.mu.Lock()
 		if err := target.Transition(taskrun.StateFailed); err != nil {
 			r.mu.Unlock()
 			return fmt.Errorf("transitioning task run to failed: %w", err)
@@ -1928,6 +1970,17 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 		)
 		return nil
 	}
+
+	if r.approvalsInFlight == nil {
+		r.approvalsInFlight = make(map[string]struct{})
+	}
+	r.approvalsInFlight[taskRunID] = struct{}{}
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.approvalsInFlight, taskRunID)
+		r.mu.Unlock()
+	}()
 
 	switch target.ApprovalGateType {
 	case "pre_start":
@@ -3463,7 +3516,6 @@ func (r *Reconciler) cleanupHeartbeat(taskRunID string) {
 	r.mu.Lock()
 	delete(r.heartbeats, taskRunID)
 	delete(r.heartbeatSeqs, taskRunID)
-	delete(r.watchdogTerminations, taskRunID)
 	r.mu.Unlock()
 }
 

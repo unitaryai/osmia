@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,4 +134,142 @@ func TestWatchdogWaitsForForegroundDeletionBeforeRetry(t *testing.T) {
 	require.NoError(t, r.reconcileOnce(ctx))
 	assert.Equal(t, 1, tr.RetryCount)
 	assert.NotEqual(t, original, tr.JobName)
+}
+
+func TestRejectionDuringApprovedLaunchIsIgnored(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.GuardRails.ApprovalGates = []string{"pre_start"}
+	story := keyedStory("1", "shared", time.Now())
+	backend := newMockTicketing(nil)
+	client := fake.NewSimpleClientset()
+	builder := &heldJobBuilder{entered: make(chan struct{}), proceed: make(chan struct{})}
+	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithK8sClient(client),
+		WithNamespace("test-ns"), WithJobBuilder(builder), WithEngine(&mockEngine{name: "codex"}))
+
+	require.NoError(t, r.ProcessTicket(ctx, story))
+	tr, ok := r.GetTaskRun("1-1")
+	require.True(t, ok)
+	approved := make(chan error, 1)
+	go func() { approved <- r.ResolveApproval(ctx, tr.ID, true, "reviewer") }()
+	select {
+	case <-builder.entered:
+	case <-ctx.Done():
+		t.Fatal("approval did not reach Job creation")
+	}
+	rejected := r.ResolveApproval(ctx, tr.ID, false, "other reviewer")
+	close(builder.proceed)
+	require.NoError(t, <-approved)
+	assert.NoError(t, rejected)
+	assert.Empty(t, backend.markedFailed)
+	assert.Equal(t, taskrun.StateRunning, tr.State)
+}
+
+func TestWatchdogFailureSurvivesRestartAfterJobDeletion(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "runs.db")
+	store, err := taskrun.NewSQLiteStore(ctx, path, testLogger())
+	require.NoError(t, err)
+	client := fake.NewSimpleClientset()
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	wdCfg := watchdog.DefaultConfig()
+	wdCfg.Rules.MaxCostPerJob = 1
+	wdCfg.MinConsecutiveTicks = 1
+	backend := newMockTicketing(nil)
+	newReconciler := func(store taskrun.TaskRunStore) *Reconciler {
+		return NewReconciler(cfg, testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+			WithEngine(&mockEngine{name: "codex"}), WithK8sClient(client),
+			WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}),
+			WithWatchdog(watchdog.New(wdCfg, testLogger())))
+	}
+	r := newReconciler(store)
+	require.NoError(t, r.ProcessTicket(ctx, keyedStory("1", "shared", time.Now())))
+	tr, ok := r.GetTaskRun("1-1")
+	require.True(t, ok)
+	tr.MaxRetries = 0
+	tr.CostUSD = 2
+	tr.CreatedAt = time.Now().Add(-time.Hour)
+	client.PrependReactor("delete", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		saved, err := store.Get(ctx, tr.ID)
+		require.NoError(t, err)
+		assert.Contains(t, saved.WatchdogTerminationReason, "cost")
+		return false, nil, nil
+	})
+	r.runWatchdogChecks(ctx)
+	require.NoError(t, r.reconcileOnce(ctx))
+	jobs, err := client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, jobs.Items)
+	require.NoError(t, store.Close())
+
+	store, err = taskrun.NewSQLiteStore(ctx, path, testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	require.True(t, newReconciler(store).restoreRunningJobs(ctx))
+	assert.Equal(t, []string{"1"}, backend.markedFailed)
+	if assert.Len(t, backend.failReasons, 1) {
+		assert.Contains(t, backend.failReasons[0], "cost")
+	}
+}
+
+func TestDeletingReplacementKeepsClaimAfterUncertainCreate(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewSimpleClientset()
+	var replacementName string
+	client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		if !strings.HasSuffix(job.Name, "-r1") {
+			return false, nil, nil
+		}
+		replacementName = job.Name
+		now := metav1.Now()
+		job.DeletionTimestamp = &now
+		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: "True"}}
+		require.NoError(t, client.Tracker().Add(job))
+		return true, nil, errors.New("create response lost")
+	})
+	firstLookup := true
+	client.PrependReactor("get", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if firstLookup && action.(k8stesting.GetAction).GetName() == replacementName {
+			firstLookup = false
+			return true, nil, errors.New("lookup unavailable")
+		}
+		return false, nil, nil
+	})
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	backend := newMockTicketing(nil)
+	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithK8sClient(client),
+		WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}), WithEngine(&mockEngine{name: "codex"}))
+	story := keyedStory("1", "shared", time.Now())
+	waiting := keyedStory("2", "shared", time.Now())
+	require.NoError(t, r.ProcessTicket(ctx, story))
+	tr, ok := r.GetTaskRun("1-1")
+	require.True(t, ok)
+	jobs := client.BatchV1().Jobs("test-ns")
+	original, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+	require.NoError(t, err)
+	original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: "True"}}
+	_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, r.reconcileOnce(ctx))
+	require.Equal(t, taskrun.StateRetrying, tr.State)
+	require.NoError(t, r.ProcessTicket(ctx, waiting))
+	require.NoError(t, r.reconcileOnce(ctx))
+	require.Equal(t, replacementName, tr.JobName)
+	backend.tickets = append(backend.tickets, waiting)
+	require.NoError(t, r.reconcileOnce(ctx))
+	assert.Equal(t, taskrun.StateRunning, tr.State)
+	assert.Equal(t, []string{"1"}, backend.markedProgress)
+
+	require.NoError(t, jobs.Delete(ctx, replacementName, metav1.DeleteOptions{}))
+	require.NoError(t, r.reconcileOnce(ctx))
+	require.True(t, tr.IsTerminal())
+	require.NoError(t, r.reconcileOnce(ctx))
+	assert.Equal(t, []string{"1", "2"}, backend.markedProgress)
 }

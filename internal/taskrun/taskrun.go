@@ -75,6 +75,8 @@ type TaskRun struct {
 	Result      *engine.TaskResult `json:"result,omitempty"`
 	// PendingJobName identifies the replacement Job while the run is Retrying.
 	PendingJobName string `json:"pending_job_name,omitempty"`
+	// WatchdogTerminationReason records why the current Job is being deleted.
+	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,

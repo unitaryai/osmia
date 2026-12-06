@@ -9,11 +9,6 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 )
 
-type watchdogTermination struct {
-	jobName string
-	reason  string
-}
-
 func (r *Reconciler) requestWatchdogTermination(tr *taskrun.TaskRun, jobName, reason string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -21,24 +16,28 @@ func (r *Reconciler) requestWatchdogTermination(tr *taskrun.TaskRun, jobName, re
 	if tr.State != taskrun.StateRunning || tr.JobName != jobName || jobName == "" {
 		return
 	}
-	if r.watchdogTerminations == nil {
-		r.watchdogTerminations = make(map[string]watchdogTermination)
+	if tr.WatchdogTerminationReason == "" {
+		tr.WatchdogTerminationReason = reason
 	}
-	r.watchdogTerminations[tr.ID] = watchdogTermination{jobName: jobName, reason: reason}
 }
 
 func (r *Reconciler) watchdogTerminationFor(tr *taskrun.TaskRun) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	pending := r.watchdogTerminations[tr.ID]
-	if pending.jobName == tr.JobName {
-		return pending.reason
-	}
-	return ""
+	return tr.WatchdogTerminationReason
 }
 
 func (r *Reconciler) deleteWatchdogJob(ctx context.Context, tr *taskrun.TaskRun) {
+	r.mu.RLock()
+	pending := *tr
+	r.mu.RUnlock()
+	if err := r.taskRunStore.Save(ctx, &pending); err != nil {
+		r.logger.WarnContext(ctx, "will retry saving watchdog termination before deleting job",
+			"task_run_id", tr.ID, "error", err)
+		return
+	}
+
 	propagation := metav1.DeletePropagationForeground
 	err := r.k8sClient.BatchV1().Jobs(r.namespace).Delete(ctx, tr.JobName, metav1.DeleteOptions{
 		PropagationPolicy: &propagation,
@@ -49,9 +48,6 @@ func (r *Reconciler) deleteWatchdogJob(ctx context.Context, tr *taskrun.TaskRun)
 }
 
 func (r *Reconciler) finishWatchdogTermination(ctx context.Context, tr *taskrun.TaskRun, reason string) {
-	r.mu.Lock()
-	delete(r.watchdogTerminations, tr.ID)
-	r.mu.Unlock()
 	r.handleJobFailed(ctx, tr, reason)
 	if r.approvalBackend != nil {
 		_ = r.approvalBackend.CancelPending(ctx, tr.ID)

@@ -569,7 +569,7 @@ func (s *startupRecoveryStore) List(ctx context.Context) ([]*taskrun.TaskRun, er
 	}
 }
 
-func TestRecoveredTournamentReleasesAdmissionWhenJobDisappears(t *testing.T) {
+func TestRecoveredTournamentReleasesAdmissionWhenJobCompletes(t *testing.T) {
 	ctx := t.Context()
 	store := taskrun.NewMemoryStore()
 	run := runningRun("tr-candidate", "k1", "candidate", time.Now())
@@ -588,11 +588,69 @@ func TestRecoveredTournamentReleasesAdmissionWhenJobDisappears(t *testing.T) {
 	require.True(t, r.restoreRunningJobs(ctx))
 	require.NoError(t, r.reconcileOnce(ctx))
 	assert.Empty(t, ticketBackend.markedProgress)
-	require.NoError(t, client.BatchV1().Jobs(recoveryNamespace).Delete(ctx, run.JobName, metav1.DeleteOptions{}))
+	jobs := client.BatchV1().Jobs(recoveryNamespace)
+	job, err := jobs.Get(ctx, run.JobName, metav1.GetOptions{})
+	require.NoError(t, err)
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
+	require.NoError(t, err)
 
 	require.True(t, r.tick(ctx, true))
 	stored, err := store.Get(ctx, run.ID)
 	require.NoError(t, err)
 	assert.True(t, stored.IsTerminal())
 	assert.Equal(t, []string{waiting.ID}, ticketBackend.markedProgress)
+}
+
+type fetchingShortcut struct {
+	*mockTicketing
+	key string
+}
+
+func (s fetchingShortcut) FetchTicket(_ context.Context, id string) (ticketing.Ticket, error) {
+	return keyedStory(id, s.key, time.Now()), nil
+}
+
+func TestRecoveryKeysOrSettlesApprovalHeldBeforeKeyedMode(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		key     string
+		claimed bool
+	}{
+		{name: "legacy approval", key: "shared"},
+		{name: "claimed approval", key: "shared", claimed: true},
+		{name: "approval missing field"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := taskrun.NewMemoryStore()
+			tr := runningRun("tr-approval", "k1", "", time.Now())
+			tr.State = taskrun.StateNeedsHuman
+			tr.ApprovalGateType = "pre_start"
+			tr.Claimed = tt.claimed
+			require.NoError(t, store.Save(ctx, tr))
+			cfg := testConfig()
+			cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+			r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store),
+				WithK8sClient(fake.NewSimpleClientset()),
+				WithTicketing(fetchingShortcut{mockTicketing: newMockTicketing(nil), key: tt.key}))
+
+			require.True(t, r.restoreRunningJobs(ctx))
+			stored, err := store.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			_, tracked := r.GetTaskRun(tr.IdempotencyKey)
+			if tt.key == "" {
+				assert.True(t, stored.IsTerminal())
+				assert.False(t, tracked)
+				return
+			}
+			assert.True(t, tracked)
+			assert.Equal(t, tt.key, stored.ConcurrencyKey)
+			waiting := taskrun.New("tr-waiting", "another-story", "another-story", "codex")
+			waiting.ConcurrencyKey = tt.key
+			claimed, err := store.Claim(ctx, waiting, 5)
+			require.NoError(t, err)
+			assert.False(t, claimed)
+		})
+	}
 }

@@ -1,1 +1,1 @@
-After a controller restart, resume monitoring existing retry and fallback Jobs or mark the TaskRun and ticket as failed if the pending Job is missing.
+Osmia recovers retry, fallback and continuation Jobs after a restart or a lost Kubernetes create response. It keeps the story claimed while a replacement Job is being deleted and resumes watchdog failure handling if the controller restarts after deletion.

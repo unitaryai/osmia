@@ -181,6 +181,45 @@ func TestMergeReleaseLaunchWithoutJob(t *testing.T) {
 	}
 }
 
+func TestMergeReleaseRecoversAfterLostCreateResponse(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.resultLog = `{"type":"result","success":true,"summary":"released"}`
+	kube := f.kube.Interface.(*fake.Clientset)
+	kube.PrependReactor("create", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
+		job := action.(ktesting.CreateAction).GetObject().(*batchv1.Job)
+		if !strings.HasPrefix(job.Name, "osmia-release-") {
+			return false, nil, nil
+		}
+		if err := kube.Tracker().Create(action.GetResource(), job, action.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		return true, nil, context.DeadlineExceeded
+	})
+	store := f.openStore()
+	r, poller, _, stop := f.start(store)
+	f.watchOrigin(r, poller)
+	stop()
+
+	f.scm.merge()
+	poller.Poll(f.ctx)
+	job := f.releaseJob()
+	id := job.Labels[jobbuilder.LabelTaskRunID]
+	f.waitForRun(store, id, taskrun.StateLaunching)
+
+	store = f.openStore()
+	_, poller, tickets, stop := f.start(store)
+	poller.Poll(f.ctx)
+	f.waitForRun(store, id, taskrun.StateRunning)
+	completeReleaseTestJob(t, f.kube, job, "release-pod", releaseAttemptFinish)
+	f.waitForRun(store, id, taskrun.StateSucceeded)
+	f.waitForComment(store, id, 1, false)
+	stop()
+
+	f.assertTicketComment(tickets, "released")
+	assert.Equal(t, 1, f.releaseCreateCount())
+	f.releaseJob()
+}
+
 func TestMergeReleaseCommentDelivery(t *testing.T) {
 	for _, tt := range []struct {
 		name     string

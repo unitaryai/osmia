@@ -79,8 +79,6 @@ type TaskRun struct {
 	PendingMarkInProgress bool `json:"pending_mark_in_progress,omitempty"`
 	// JobCreateDeadline anchors the wait for an unconfirmed Job.
 	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
-	// JobCreateAttemptedAt is the timestamp stored by controllers before deadlines were recorded.
-	JobCreateAttemptedAt time.Time `json:"job_create_attempted_at,omitzero"`
 	// WatchdogTerminationReason records why the current Job is being deleted.
 	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
@@ -208,7 +206,6 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 func (tr *TaskRun) ClearPendingJob() {
 	tr.PendingJobName = ""
 	tr.JobCreateDeadline = time.Time{}
-	tr.JobCreateAttemptedAt = time.Time{}
 }
 
 // Transition attempts to move the TaskRun to the given target state.

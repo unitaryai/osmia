@@ -194,7 +194,7 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 			pending.ParentTicketID = origin.TicketID
 			pending.JobName = ""
 			pending.PendingJobName = "job-pending"
-			pending.JobCreateAttemptedAt = started
+			pending.JobCreateDeadline = started.Add(jobCreateTimeout)
 			store := taskrun.NewMemoryStore()
 			require.NoError(t, store.Save(ctx, origin))
 			require.NoError(t, store.Save(ctx, pending))
@@ -216,7 +216,7 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 				require.NoError(t, client.Tracker().Add(agentJob(pending.PendingJobName)))
 				wantCutoff, wantCount = pending.CreatedAt, 1
 			} else {
-				pending.JobCreateAttemptedAt = time.Now().Add(-5 * time.Minute)
+				pending.JobCreateDeadline = started.Add(-jobCreateSettleWindow)
 				require.NoError(t, store.Save(ctx, pending))
 			}
 

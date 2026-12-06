@@ -297,11 +297,7 @@ func jobCreateRejected(err error) bool {
 
 func (r *Reconciler) lookupPendingJob(ctx context.Context, tr *taskrun.TaskRun, name string) (*batchv1.Job, bool, error) {
 	job, err := r.taskRunJob(ctx, name)
-	deadline := tr.JobCreateDeadline
-	if deadline.IsZero() && !tr.JobCreateAttemptedAt.IsZero() {
-		deadline = tr.JobCreateAttemptedAt.Add(jobCreateTimeout)
-	}
-	waiting := job == nil && err == nil && time.Since(deadline) < jobCreateSettleWindow
+	waiting := job == nil && err == nil && time.Since(tr.JobCreateDeadline) < jobCreateSettleWindow
 	return job, waiting, err
 }
 

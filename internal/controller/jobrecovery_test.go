@@ -654,3 +654,51 @@ func TestRecoveryKeysOrSettlesApprovalHeldBeforeKeyedMode(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveredApprovalWaitsForActiveStoryClaim(t *testing.T) {
+	ctx := t.Context()
+	store, err := taskrun.NewSQLiteStore(ctx, ":memory:", testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	now := time.Now()
+	waiting := runningRun("approval", "k-approval", "", now.Add(-time.Hour))
+	waiting.State = taskrun.StateNeedsHuman
+	waiting.ApprovalGateType = "pre_start"
+	waiting.Engine = "codex"
+	waiting.CurrentEngine = "codex"
+	live := runningRun("live", "k-live", "job-live", now)
+	require.NoError(t, store.Save(ctx, waiting))
+	require.NoError(t, store.Save(ctx, live))
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	backend := fetchingShortcut{mockTicketing: newMockTicketing(nil), key: "shared"}
+	client := fake.NewSimpleClientset(agentJob(live.JobName))
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(client),
+		WithNamespace(recoveryNamespace), WithTicketing(backend), WithEngine(&mockEngine{name: "codex"}),
+		WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)))
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, waiting.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.Claimed)
+	assert.Equal(t, taskrun.StateNeedsHuman, saved.State)
+	assert.Error(t, r.ResolveApproval(ctx, waiting.ID, true, "reviewer"))
+	jobs := client.BatchV1().Jobs(recoveryNamespace)
+	list, err := jobs.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+
+	original := list.Items[0]
+	original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	_, err = jobs.UpdateStatus(ctx, &original, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.True(t, r.tick(ctx, true))
+	require.True(t, r.tick(ctx, true))
+	require.NoError(t, r.ResolveApproval(ctx, waiting.ID, true, "reviewer"))
+	saved, err = store.Get(ctx, waiting.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.Claimed)
+	assert.Equal(t, "shared", saved.ConcurrencyKey)
+	assert.Equal(t, taskrun.StateRunning, saved.State)
+}

@@ -695,7 +695,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	defer r.finishAdmission(tr)
 	releaseClaim := true
 	defer func() {
-		if releaseClaim && tr.JobName == "" {
+		if releaseClaim && tr.JobName == "" && tr.PendingJobName == "" {
 			r.failTicketClaim(ctx, tr)
 		}
 	}()
@@ -908,8 +908,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0)
 	for _, tr := range r.taskRuns {
-		if (tr.State == taskrun.StateRunning && tr.JobName != "") ||
-			(tr.State == taskrun.StateRetrying && tr.PendingJobName != "") {
+		if (tr.State == taskrun.StateRunning && tr.JobName != "") || tr.PendingJobName != "" {
 			running = append(running, tr)
 		}
 	}
@@ -920,7 +919,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 		pending := tr.PendingJobName
 		r.mu.RUnlock()
 		if pending != "" {
-			r.checkPendingRelaunch(ctx, tr, pending)
+			r.checkUnconfirmedJob(ctx, tr, pending)
 			continue
 		}
 		r.checkJobStatus(ctx, tr)
@@ -1365,7 +1364,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	}
 	defer r.finishAdmission(tr)
 	defer func() {
-		if tr.State == taskrun.StateQueued && tr.JobName == "" {
+		if tr.State == taskrun.StateQueued && tr.JobName == "" && tr.PendingJobName == "" {
 			r.failTicketClaim(ctx, tr)
 		}
 	}()
@@ -1780,7 +1779,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+	if _, err := r.createTrackedJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to create fallback k8s job",
 			"engine", engineName,
 			"task_run", tr.ID,
@@ -1808,57 +1807,32 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	)
 }
 
-// createRelaunchJob records the replacement's name before creating it so
-// startup recovery can find the Job if the Running state never gets saved.
-func (r *Reconciler) createRelaunchJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
-	r.mu.RLock()
-	pending := *tr
-	r.mu.RUnlock()
-	pending.PendingJobName = job.Name
-	if err := r.taskRunStore.Save(ctx, &pending); err != nil {
-		return fmt.Errorf("saving replacement job name: %w", err)
-	}
-	if r.k8sClient == nil {
-		return nil
-	}
-	_, createErr := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-	if createErr == nil {
-		return nil
-	}
-
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	existing, err := r.taskRunJob(checkCtx, job.Name)
+func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRun, name string) {
+	job, waiting, err := r.lookupPendingJob(ctx, tr, name)
 	if err != nil {
-		// The poller may check this name once the outcome of Create is uncertain.
-		r.mu.Lock()
-		tr.PendingJobName = job.Name
-		r.mu.Unlock()
-		return fmt.Errorf("checking replacement job after create error: %w", err)
+		r.logger.WarnContext(ctx, "will retry checking job", "job", name, "error", err)
+		return
 	}
-	if existing != nil {
-		return nil
-	}
-	return createErr
-}
-
-func (r *Reconciler) checkPendingRelaunch(ctx context.Context, tr *taskrun.TaskRun, name string) {
-	job, err := r.taskRunJob(ctx, name)
-	if err != nil {
-		r.logger.WarnContext(ctx, "will retry checking replacement job", "job", name, "error", err)
+	if waiting {
 		return
 	}
 	if job == nil {
-		_ = r.settleMissingRelaunch(ctx, tr)
+		if tr.State == taskrun.StateRetrying {
+			_ = r.settleMissingRelaunch(ctx, tr)
+		} else {
+			r.mu.Lock()
+			r.failTicketClaim(ctx, tr)
+			r.mu.Unlock()
+		}
 		return
 	}
-	continuation := tr.ApprovalGateType == "continuation"
-	if err := r.markRelaunchRunning(tr, name); err != nil {
-		r.logger.ErrorContext(ctx, "failed to adopt replacement job", "job", name, "error", err)
+	countJob := tr.State != taskrun.StateRetrying || tr.ApprovalGateType == "continuation"
+	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to adopt job", "job", name, "error", err)
 		return
 	}
 	r.saveTaskRunOrLog(ctx, tr)
-	if continuation {
+	if countJob {
 		metrics.ActiveJobs.Inc()
 	}
 	if r.engineEmitsStream(tr.CurrentEngine) {
@@ -1869,6 +1843,7 @@ func (r *Reconciler) checkPendingRelaunch(ctx context.Context, tr *taskrun.TaskR
 func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.mu.Lock()
 	tr.PendingJobName = ""
+	tr.JobCreateAttemptedAt = time.Time{}
 	r.mu.Unlock()
 	return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
 }
@@ -1881,6 +1856,7 @@ func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) er
 	}
 	tr.JobName = jobName
 	tr.PendingJobName = ""
+	tr.JobCreateAttemptedAt = time.Time{}
 	if tr.ApprovalGateType == "continuation" {
 		tr.ApprovalGateType = ""
 	}
@@ -2026,10 +2002,12 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	r.mu.Unlock()
 
 	defer func() {
-		if launchErr != nil && tr.Claimed && tr.JobName == "" {
+		if launchErr != nil && tr.Claimed {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			r.failTicketClaim(ctx, tr)
+			if tr.JobName == "" && tr.PendingJobName == "" && !tr.IsTerminal() {
+				r.failTicketClaim(ctx, tr)
+			}
 		}
 	}()
 
@@ -2506,7 +2484,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		return
 	}
 
-	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+	if _, err := r.createTrackedJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to create continuation k8s job", "task_run_id", tr.ID, "error", err)
 		return
 	}
@@ -3312,7 +3290,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+	if _, err := r.createTrackedJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to create retry k8s job",
 			"engine", tr.CurrentEngine,
 			"task_run_id", tr.ID,

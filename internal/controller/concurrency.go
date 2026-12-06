@@ -68,6 +68,8 @@ func (r *Reconciler) failTicketClaim(ctx context.Context, tr *taskrun.TaskRun) {
 func expireTicketClaim(tr *taskrun.TaskRun) {
 	tr.State = taskrun.StateFailed
 	tr.RetryCount = tr.MaxRetries
+	tr.PendingJobName = ""
+	tr.JobCreateAttemptedAt = time.Time{}
 	tr.UpdatedAt = time.Now()
 }
 

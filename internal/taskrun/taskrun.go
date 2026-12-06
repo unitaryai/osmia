@@ -73,8 +73,10 @@ type TaskRun struct {
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 	Result      *engine.TaskResult `json:"result,omitempty"`
-	// PendingJobName identifies the replacement Job while the run is Retrying.
+	// PendingJobName identifies a submitted Job whose launch is not yet confirmed.
 	PendingJobName string `json:"pending_job_name,omitempty"`
+	// JobCreateAttemptedAt anchors the wait for an unconfirmed Job.
+	JobCreateAttemptedAt time.Time `json:"job_create_attempted_at,omitzero"`
 	// WatchdogTerminationReason records why the current Job is being deleted.
 	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge

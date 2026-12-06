@@ -127,6 +127,8 @@ competitive_execution:
   max_concurrent_tournaments: 3  # cap on parallel tournaments cluster-wide
 ```
 
+Tournament candidate and judge Jobs can take the total above `guardrails.max_concurrent_jobs`.
+
 The `default_candidates` value sets how many engines are launched. Osmia selects engines from the configured fallback chain in order, so with `default: claude-code` and `fallback_engines: [codex, aider]`, a 2-candidate tournament runs Claude Code and Codex.
 
 To specify engines explicitly for a tournament, use `candidate_engines` per task label (see [Per-task engine override](#per-task-engine-override)).

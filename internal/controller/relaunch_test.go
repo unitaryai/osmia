@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -213,7 +214,7 @@ func TestHandleJobFailedFailsRunWhenRetryCannotStart(t *testing.T) {
 	_ = tr.Transition(taskrun.StateRunning)
 	k8s := fake.NewSimpleClientset()
 	k8s.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("api server unavailable")
+		return true, nil, apierrors.NewForbidden(batchv1.Resource("jobs"), "replacement", errors.New("create forbidden"))
 	})
 	r := relaunchReconciler(tr, k8s)
 	r.ticketing = tb

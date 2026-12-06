@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -272,4 +273,115 @@ func TestDeletingReplacementKeepsClaimAfterUncertainCreate(t *testing.T) {
 	require.True(t, tr.IsTerminal())
 	require.NoError(t, r.reconcileOnce(ctx))
 	assert.Equal(t, []string{"1", "2"}, backend.markedProgress)
+}
+
+func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		replacement bool
+		appears     bool
+	}{
+		{name: "initial job appears", appears: true},
+		{name: "replacement job appears", replacement: true, appears: true},
+		{name: "initial job never appears"},
+		{name: "replacement job never appears", replacement: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			client := fake.NewSimpleClientset()
+			loseResponse := !tt.replacement
+			var late *batchv1.Job
+			client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if !loseResponse {
+					return false, nil, nil
+				}
+				loseResponse = false
+				late = action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				return true, nil, apierrors.NewTimeoutError("create response lost", 0)
+			})
+			cfg := testConfig()
+			cfg.Engines.Default = "codex"
+			cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+			path := filepath.Join(t.TempDir(), "runs.db")
+			store, err := taskrun.NewSQLiteStore(ctx, path, testLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			backend := newMockTicketing(nil)
+			newReconciler := func() *Reconciler {
+				return NewReconciler(cfg, testLogger(), WithTicketing(backend), WithK8sClient(client),
+					WithNamespace("test-ns"), WithTaskRunStore(store), WithJobBuilder(&mockJobBuilder{}),
+					WithEngine(&mockEngine{name: "codex"}), WithSecretsResolver(testResolver(t)))
+			}
+			r := newReconciler()
+			story := keyedStory("1", "shared", time.Now())
+			withSecret := !tt.replacement && tt.appears
+			if withSecret {
+				story.Description = "<!-- osmia:secrets\n- ref: vault://secret/data/db#url\n  env: DATABASE_URL\n-->"
+			}
+			waiting := keyedStory("2", "shared", time.Now())
+			jobs := client.BatchV1().Jobs("test-ns")
+			err = r.ProcessTicket(ctx, story)
+			if tt.replacement {
+				require.NoError(t, err)
+				tr, ok := r.GetTaskRun("1-1")
+				require.True(t, ok)
+				original, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+				require.NoError(t, err)
+				original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: "True"}}
+				_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				loseResponse = true
+				require.NoError(t, r.reconcileOnce(ctx))
+			} else {
+				require.Error(t, err)
+			}
+
+			require.NotNil(t, late)
+			require.NoError(t, r.ProcessTicket(ctx, waiting))
+			assert.NotContains(t, backend.markedProgress, waiting.ID, "the first NotFound cannot free the claim")
+			require.NoError(t, store.Close())
+			store, err = taskrun.NewSQLiteStore(ctx, path, testLogger())
+			require.NoError(t, err)
+			runs, err := store.ListByTicketID(ctx, story.ID)
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			missing := runs[0]
+			require.False(t, missing.IsTerminal())
+			assert.Equal(t, late.Name, missing.PendingJobName)
+			assert.False(t, missing.JobCreateAttemptedAt.IsZero())
+
+			r = newReconciler()
+			require.True(t, r.restoreRunningJobs(ctx))
+			require.NoError(t, r.ProcessTicket(ctx, waiting))
+			assert.NotContains(t, backend.markedProgress, waiting.ID, "a restart cannot free the unconfirmed claim")
+
+			if tt.appears {
+				require.NoError(t, client.Tracker().Add(late))
+				require.True(t, r.tick(ctx, true))
+				tr, ok := r.GetTaskRun("1-1")
+				require.True(t, ok)
+				assert.Equal(t, late.Name, tr.JobName)
+				assert.Equal(t, taskrun.StateRunning, tr.State)
+				if withSecret {
+					secret, err := client.CoreV1().Secrets("test-ns").Get(ctx, taskSecretName(tr.ID), metav1.GetOptions{})
+					require.NoError(t, err)
+					require.Len(t, secret.OwnerReferences, 1)
+					assert.Equal(t, late.Name, secret.OwnerReferences[0].Name)
+				}
+				return
+			}
+
+			missing.JobCreateAttemptedAt = time.Now().Add(-110 * time.Second)
+			require.NoError(t, store.Save(ctx, missing))
+			require.True(t, r.tick(ctx, true))
+			require.NoError(t, r.ProcessTicket(ctx, waiting))
+			assert.NotContains(t, backend.markedProgress, waiting.ID, "the settle window is still open")
+
+			missing.JobCreateAttemptedAt = time.Now().Add(-2 * time.Minute)
+			require.NoError(t, store.Save(ctx, missing))
+			require.True(t, r.tick(ctx, true))
+			require.NoError(t, r.ProcessTicket(ctx, waiting))
+			assert.Contains(t, backend.markedProgress, waiting.ID)
+		})
+	}
 }

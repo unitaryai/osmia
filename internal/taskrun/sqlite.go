@@ -104,9 +104,9 @@ func (s *SQLiteStore) Claim(ctx context.Context, tr *TaskRun, maxActive int) (bo
 	result, err := s.db.ExecContext(ctx, `
 		WITH active AS (
 			SELECT ticket_id, content_json FROM task_runs
-			WHERE state NOT IN ('Succeeded', 'TimedOut')
+			WHERE id != ? AND state NOT IN ('Succeeded', 'TimedOut')
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
-			  AND (state != 'Queued' OR json_extract(content_json, '$.claimed') = 1)
+			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1)
 		)
 		INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?
@@ -116,8 +116,14 @@ func (s *SQLiteStore) Claim(ctx context.Context, tr *TaskRun, maxActive int) (bo
 			WHERE COALESCE(NULLIF(json_extract(content_json, '$.parent_ticket_id'), ''), ticket_id) = ?
 			   OR (? != '' AND json_extract(content_json, '$.concurrency_key') = ?)
 		  )
-		ON CONFLICT(id) DO NOTHING`,
-		tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
+		ON CONFLICT(id) DO UPDATE SET
+			job_name = excluded.job_name,
+			content_json = excluded.content_json,
+			updated_at = excluded.updated_at
+		WHERE task_runs.state = 'NeedsHuman' AND excluded.state = 'NeedsHuman'
+		  AND task_runs.ticket_id = excluded.ticket_id
+		  AND task_runs.idempotency_key = excluded.idempotency_key`,
+		tr.ID, tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
 		tr.CreatedAt.UTC().Format(time.RFC3339), tr.UpdatedAt.UTC().Format(time.RFC3339),
 		maxActive, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
 	if err != nil {

@@ -12,7 +12,7 @@ import (
 // The default implementation is MemoryStore; future backends (SQLite,
 // Postgres) can implement this interface for durable storage.
 type TaskRunStore interface {
-	// Claim inserts a run if its story and key are free and capacity remains.
+	// Claim admits a new run or an existing approval if its story and key are free.
 	Claim(ctx context.Context, tr *TaskRun, maxActive int) (bool, error)
 
 	// Save persists a TaskRun, creating or updating it by ID.
@@ -47,9 +47,17 @@ func (m *MemoryStore) Claim(_ context.Context, tr *TaskRun, maxActive int) (bool
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if existing, exists := m.store[tr.ID]; exists && (existing.State != StateNeedsHuman ||
+		tr.State != StateNeedsHuman || existing.TicketID != tr.TicketID || existing.IdempotencyKey != tr.IdempotencyKey) {
+		tr.Claimed = false
+		return false, nil
+	}
+	tr.Claimed = false
+
 	active := 0
 	for _, existing := range m.store {
-		if existing.IsTerminal() || (existing.State == StateQueued && !existing.Claimed) {
+		if existing.ID == tr.ID || existing.IsTerminal() ||
+			((existing.State == StateQueued || existing.State == StateNeedsHuman) && !existing.Claimed) {
 			continue
 		}
 		if storyID(&existing) == storyID(tr) ||
@@ -58,7 +66,7 @@ func (m *MemoryStore) Claim(_ context.Context, tr *TaskRun, maxActive int) (bool
 		}
 		active++
 	}
-	if _, exists := m.store[tr.ID]; exists || active >= maxActive {
+	if active >= maxActive {
 		return false, nil
 	}
 	tr.Claimed = true

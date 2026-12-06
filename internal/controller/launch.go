@@ -186,7 +186,9 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	if r.k8sClient != nil {
 		created, err := r.createInitialJob(ctx, tr, job)
 		if err != nil {
-			r.discardTaskSecret(ctx, tr.ID, secretPlan)
+			if tr.PendingJobName == "" {
+				r.discardTaskSecret(ctx, tr.ID, secretPlan)
+			}
 			return nil, err
 		}
 		// Hand ownership of the ephemeral secret to the Job so that
@@ -232,42 +234,68 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	return tr, nil
 }
 
-// createInitialJob records the intended Job name before submitting it so that
-// recovery can tell a lost response from a launch that never reached Kubernetes.
+// createInitialJob submits an initial Job, preserving any story claim
+// while the cluster's response is uncertain.
 func (r *Reconciler) createInitialJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
 	if r.k8sClient == nil {
 		return job, nil
 	}
 	if tr.Claimed {
-		r.mu.RLock()
-		pending := *tr
-		r.mu.RUnlock()
-		pending.JobName = job.Name
-		err := r.taskRunStore.Save(ctx, &pending)
-		if err != nil {
-			return nil, fmt.Errorf("saving job name for claimed task run: %w", err)
-		}
+		return r.createTrackedJob(ctx, tr, job)
+	}
+	return r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
+}
+
+const jobCreateSettleWindow = 2 * time.Minute
+
+// createTrackedJob records the intended launch before sending the create.
+// An inconclusive response leaves the record available to the poller and recovery.
+func (r *Reconciler) createTrackedJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
+	if r.k8sClient == nil {
+		return job, nil
+	}
+	r.mu.RLock()
+	pending := *tr
+	r.mu.RUnlock()
+	pending.PendingJobName = job.Name
+	pending.JobCreateAttemptedAt = time.Now()
+	if err := r.taskRunStore.Save(ctx, &pending); err != nil {
+		return nil, fmt.Errorf("recording job create attempt: %w", err)
 	}
 
-	jobs := r.k8sClient.BatchV1().Jobs(r.namespace)
-	created, err := jobs.Create(ctx, job, metav1.CreateOptions{})
+	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err == nil {
 		return created, nil
 	}
-	if tr.Claimed {
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		existing, lookupErr := jobs.Get(checkCtx, job.Name, metav1.GetOptions{})
-		if lookupErr == nil {
-			return existing, nil
-		}
-		if !apierrors.IsNotFound(lookupErr) {
-			r.mu.Lock()
-			tr.JobName = job.Name
-			r.mu.Unlock()
-			r.recoverClaims.Store(true)
-			return nil, fmt.Errorf("checking whether job %q was created: %w", job.Name, lookupErr)
-		}
+	if jobCreateRejected(err) {
+		return nil, err
 	}
-	return nil, fmt.Errorf("creating k8s job: %w", err)
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	existing, lookupErr := r.taskRunJob(checkCtx, job.Name)
+	if lookupErr == nil && existing != nil {
+		return existing, nil
+	}
+
+	r.mu.Lock()
+	tr.PendingJobName = job.Name
+	tr.JobCreateAttemptedAt = pending.JobCreateAttemptedAt
+	r.mu.Unlock()
+	r.recoverClaims.Store(true)
+	if lookupErr != nil {
+		return nil, fmt.Errorf("checking job %q after create error: %w", job.Name, lookupErr)
+	}
+	return nil, fmt.Errorf("job %q create unconfirmed: %w", job.Name, err)
+}
+
+func jobCreateRejected(err error) bool {
+	return apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) || apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err)
+}
+
+func (r *Reconciler) lookupPendingJob(ctx context.Context, tr *taskrun.TaskRun, name string) (*batchv1.Job, bool, error) {
+	job, err := r.taskRunJob(ctx, name)
+	waiting := job == nil && err == nil && time.Since(tr.JobCreateAttemptedAt) < jobCreateSettleWindow
+	return job, waiting, err
 }

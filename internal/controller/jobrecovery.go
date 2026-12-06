@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"sort"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -61,6 +62,7 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 // adoptRunningJobs settles or adopts each recoverable run from one Job lookup.
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
+	var approvals []*taskrun.TaskRun
 	for _, tr := range runningTaskRunsToRestore(runs) {
 		if _, launching := r.launching[tr.ID]; launching {
 			r.recoverClaims.Store(true)
@@ -69,9 +71,22 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		if tracked, ok := r.GetTaskRun(tr.IdempotencyKey); ok && (tracked.ID == tr.ID || tr.TournamentID == "") {
 			continue
 		}
+		if tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType != "missing_repo_url" && recoveryJobName(tr) == "" {
+			approvals = append(approvals, tr)
+			continue
+		}
 		if err := r.recoverTaskRun(ctx, tr, &counts); err != nil {
 			r.logger.WarnContext(ctx, "could not recover task run", "task_run_id", tr.ID, "error", err)
 			counts.failed++
+		}
+	}
+	// Live Jobs must have their keys backfilled before an approval can claim one.
+	if counts.failed == 0 {
+		for _, tr := range approvals {
+			if err := r.recoverApproval(ctx, tr); err != nil {
+				r.logger.WarnContext(ctx, "could not recover approval", "task_run_id", tr.ID, "error", err)
+				counts.failed++
+			}
 		}
 	}
 	return counts
@@ -79,16 +94,24 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 
 func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, counts *jobRecoveryCounts) error {
 	jobName := recoveryJobName(tr)
-	if tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType != "missing_repo_url" && jobName == "" {
-		return r.recoverApproval(ctx, tr)
-	}
 
 	var job *batchv1.Job
 	if jobName != "" {
+		var waiting bool
 		var err error
-		job, err = r.taskRunJob(ctx, jobName)
+		job, waiting, err = r.lookupPendingJob(ctx, tr, jobName)
 		if err != nil {
 			return err
+		}
+		if waiting {
+			r.recoverClaims.Store(true)
+			if tr.ConcurrencyKey == "" && r.config.Concurrency.KeyFrom != nil {
+				if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
+					return err
+				}
+				return r.taskRunStore.Save(ctx, tr)
+			}
+			return nil
 		}
 	}
 	if job == nil {
@@ -125,15 +148,8 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return nil
 	}
 
-	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
-		if err := r.markRelaunchRunning(tr, jobName); err != nil {
-			return err
-		}
-	} else if tr.State != taskrun.StateRunning {
-		// A Retrying row without a pending name is reprocessed from its failed Job.
-		if err := tr.Transition(taskrun.StateRunning); err != nil {
-			return err
-		}
+	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
+		return err
 	}
 	if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
 		return err
@@ -149,6 +165,33 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 	return nil
 }
 
+func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
+	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
+		return r.markRelaunchRunning(tr, job.Name)
+	}
+
+	r.mu.Lock()
+	if tr.State != taskrun.StateRunning {
+		// A Retrying row without a pending name is reprocessed from its failed Job.
+		if err := tr.Transition(taskrun.StateRunning); err != nil {
+			r.mu.Unlock()
+			return err
+		}
+	}
+	needsSecretOwner := !tr.JobCreateAttemptedAt.IsZero()
+	tr.JobName = job.Name
+	tr.PendingJobName = ""
+	tr.JobCreateAttemptedAt = time.Time{}
+	r.mu.Unlock()
+
+	if needsSecretOwner {
+		if err := r.setTaskSecretOwner(ctx, tr.ID, job); err != nil && !apierrors.IsNotFound(err) {
+			r.logger.WarnContext(ctx, "failed to set recovered job as owner of task secret", "task_run_id", tr.ID, "error", err)
+		}
+	}
+	return nil
+}
+
 func (r *Reconciler) recoverApproval(ctx context.Context, tr *taskrun.TaskRun) error {
 	if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
 		return err
@@ -157,9 +200,13 @@ func (r *Reconciler) recoverApproval(ctx context.Context, tr *taskrun.TaskRun) e
 		expireTicketClaim(tr)
 		return r.taskRunStore.Save(ctx, tr)
 	}
-	tr.Claimed = true
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+	claimed, err := r.taskRunStore.Claim(ctx, tr, r.maxConcurrentJobs())
+	if err != nil {
 		return err
+	}
+	if !claimed {
+		r.recoverClaims.Store(true)
+		return r.taskRunStore.Save(ctx, tr)
 	}
 	if r.adoptTaskRun(tr) && tr.ApprovalGateType == "pre_merge" {
 		metrics.ActiveJobs.Inc()
@@ -265,6 +312,9 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 }
 
 func recoveryJobName(tr *taskrun.TaskRun) string {
+	if tr.PendingJobName != "" {
+		return tr.PendingJobName
+	}
 	switch tr.State {
 	case taskrun.StateRunning, taskrun.StateQueued:
 		return tr.JobName
@@ -274,9 +324,6 @@ func recoveryJobName(tr *taskrun.TaskRun) string {
 		}
 		return ""
 	case taskrun.StateRetrying:
-		if tr.PendingJobName != "" {
-			return tr.PendingJobName
-		}
 		return tr.JobName
 	default:
 		return ""

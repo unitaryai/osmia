@@ -25,7 +25,7 @@ const (
 	unknownMergeRelease      = "release state unknown: check by hand"
 	mergeReleaseClaimTimeout = 10 * time.Minute
 	mergeReleaseSubmitWindow = mergeReleaseClaimTimeout - time.Minute
-	// Bound external calls made while holding the TaskRun store's write lock.
+	mergeReleaseClaimBackoff = 100 * time.Millisecond
 	mergeReleaseWriteTimeout = 4 * time.Second
 )
 
@@ -135,17 +135,22 @@ func (r *Reconciler) launchMergeRelease(ctx context.Context, origin *taskrun.Tas
 
 // submitMergeReleaseJob runs only for the controller that committed the claim.
 func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*taskrun.TaskRun, error) {
-	current, err := r.taskRunStore.Get(ctx, tr.ID)
-	if err != nil {
-		return nil, fmt.Errorf("checking release claim: %w", err)
-	}
 	deadline := tr.MergeRelease.ClaimedAt.Add(mergeReleaseSubmitWindow)
+	claimCtx, cancelClaim := context.WithDeadline(ctx, deadline)
+	defer cancelClaim()
+	current, err := r.readMergeReleaseClaim(claimCtx, tr.ID, deadline)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return tr, nil
+	}
 	if current.State != taskrun.StateLaunching || current.MergeRelease == nil ||
 		!current.MergeRelease.ClaimedAt.Equal(tr.MergeRelease.ClaimedAt) ||
 		!r.mergeReleaseClock.Now().Before(deadline) {
 		return current, nil
 	}
-	createCtx, cancel := context.WithDeadline(ctx, deadline)
+	createCtx, cancel := context.WithTimeout(claimCtx, mergeReleaseWriteTimeout)
 	defer cancel()
 	if createCtx.Err() != nil {
 		return current, nil
@@ -168,6 +173,25 @@ func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.Task
 	return r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
 		return true, run.Transition(taskrun.StateRunning)
 	})
+}
+
+func (r *Reconciler) readMergeReleaseClaim(ctx context.Context, id string, deadline time.Time) (*taskrun.TaskRun, error) {
+	var lastErr error
+	for ctx.Err() == nil && r.mergeReleaseClock.Now().Before(deadline) {
+		current, err := r.taskRunStore.Get(ctx, id)
+		if err == nil {
+			return current, nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+		case <-time.After(mergeReleaseClaimBackoff):
+		}
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("checking release claim before the submission deadline: %w", lastErr)
+	}
+	return nil, nil
 }
 
 func (r *Reconciler) buildMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun) (*batchv1.Job, error) {

@@ -394,31 +394,81 @@ func TestMergeReleaseSubmissionExpiresWhileClaimantPaused(t *testing.T) {
 	}
 }
 
-func TestMergeReleaseCreateCarriesClaimDeadline(t *testing.T) {
+func TestMergeReleaseCreateHasShortRequestTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		claimAge time.Duration
+	}{
+		{"fresh claim uses the request timeout", 0},
+		{"older claim uses the earlier submission deadline", 9*time.Minute - 3500*time.Millisecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			store := f.openStore()
+			r, poller, _, stop := f.start(store)
+			f.finishOriginJob(r, false)
+			require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+			stop()
+
+			claimTime := time.Now().Add(-tt.claimAge)
+			f.clock.SetTime(claimTime)
+			var deadline time.Time
+			var remaining time.Duration
+			client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+				assert.Equal(t, http.MethodPost, req.Method)
+				var ok bool
+				deadline, ok = req.Context().Deadline()
+				assert.True(t, ok)
+				remaining = time.Until(deadline)
+				return commandAPIResponse(http.StatusForbidden, "application/json",
+					`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`), nil
+			})
+			r.k8sClient = kubernetes.NewForConfigOrDie(&rest.Config{
+				Host: "https://kubernetes.example", Transport: client.Transport,
+			})
+			status := openReleaseRequest()
+			status.State, status.MergeSHA = "merged", releaseSHA
+			f.scm.set(status)
+			poller.Poll(f.ctx)
+
+			assert.Positive(t, remaining)
+			assert.LessOrEqual(t, remaining, 4*time.Second)
+			if tt.claimAge > 0 {
+				assert.True(t, deadline.Equal(claimTime.Add(9*time.Minute)))
+			}
+		})
+	}
+}
+
+func TestMergeReleaseRetriesTransientClaimRead(t *testing.T) {
 	f := newReleaseFixture(t)
-	store := f.openStore()
+	store := &transientMergeReleaseReadStore{TaskRunStore: f.openStore()}
 	r, poller, _, stop := f.start(store)
 	f.finishOriginJob(r, false)
 	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
 	stop()
-
-	var deadline time.Time
-	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
-		assert.Equal(t, http.MethodPost, req.Method)
-		deadline, _ = req.Context().Deadline()
-		return commandAPIResponse(http.StatusForbidden, "application/json",
-			`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`), nil
-	})
-	r.k8sClient = kubernetes.NewForConfigOrDie(&rest.Config{
-		Host: "https://kubernetes.example", Transport: client.Transport,
-	})
 	status := openReleaseRequest()
 	status.State, status.MergeSHA = "merged", releaseSHA
 	f.scm.set(status)
-	poller.Poll(f.ctx)
 
-	assert.True(t, deadline.Equal(f.clock.Now().Add(9*time.Minute)),
-		"expected the create deadline to be nine minutes from the claim")
+	poller.Poll(f.ctx)
+	assert.Equal(t, 2, store.releaseReads)
+	assert.Equal(t, 1, f.releaseCreateCount())
+}
+
+type transientMergeReleaseReadStore struct {
+	taskrun.TaskRunStore
+	releaseReads int
+}
+
+func (s *transientMergeReleaseReadStore) Get(ctx context.Context, id string) (*taskrun.TaskRun, error) {
+	if strings.HasPrefix(id, "release-") {
+		s.releaseReads++
+		if s.releaseReads == 1 {
+			return nil, errors.New("temporarily unavailable")
+		}
+	}
+	return s.TaskRunStore.Get(ctx, id)
 }
 
 type pausedMergeReleaseClaimStore struct {

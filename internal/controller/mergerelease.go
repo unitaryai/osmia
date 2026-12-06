@@ -24,6 +24,7 @@ import (
 const (
 	unknownMergeRelease      = "release state unknown: check by hand"
 	mergeReleaseClaimTimeout = 10 * time.Minute
+	mergeReleaseSubmitWindow = mergeReleaseClaimTimeout - time.Minute
 	// Bound external calls made while holding the TaskRun store's write lock.
 	mergeReleaseWriteTimeout = 4 * time.Second
 )
@@ -134,9 +135,22 @@ func (r *Reconciler) launchMergeRelease(ctx context.Context, origin *taskrun.Tas
 
 // submitMergeReleaseJob runs only for the controller that committed the claim.
 func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*taskrun.TaskRun, error) {
-	createCtx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
+	current, err := r.taskRunStore.Get(ctx, tr.ID)
+	if err != nil {
+		return nil, fmt.Errorf("checking release claim: %w", err)
+	}
+	deadline := tr.MergeRelease.ClaimedAt.Add(mergeReleaseSubmitWindow)
+	if current.State != taskrun.StateLaunching || current.MergeRelease == nil ||
+		!current.MergeRelease.ClaimedAt.Equal(tr.MergeRelease.ClaimedAt) ||
+		!r.mergeReleaseClock.Now().Before(deadline) {
+		return current, nil
+	}
+	createCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if createCtx.Err() != nil {
+		return current, nil
+	}
 	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(createCtx, job, metav1.CreateOptions{})
-	cancel()
 	if apierrors.IsAlreadyExists(err) {
 		return r.resolveMergeReleaseJob(ctx, tr)
 	}

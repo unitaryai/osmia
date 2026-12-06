@@ -934,7 +934,7 @@ The current successful command attempt must report an open or merged request in 
 
 A merge to the verified target can start one release Job per configured SCM instance, project, request number and merge SHA. The SCM instance identity includes the API base URL path, with trailing slashes removed. A merge to a different target closes the watch and posts the reason on the original ticket. The Job uses the command engine's image and secret references, the release argv above, and the usual task environment plus `OSMIA_MERGE_REQUEST_URL` and `OSMIA_MERGE_SHA`. It has zero retries and disables service-account token automount.
 
-Osmia adopts a Job it finds after an interrupted launch. A rejected Job fails immediately, and a Job still missing ten minutes after its launch was claimed needs manual investigation. Osmia durably queues a comment with the release key and outcome and leaves the ticket's state as it was. Comment delivery makes at most five attempts with exponential backoff.
+Osmia submits a release Job within nine minutes of claiming its launch and adopts a Job it finds after an interrupted launch. A rejected Job fails immediately, and a Job still missing ten minutes after its launch was claimed needs manual investigation. Osmia durably queues a comment with the release key and outcome and leaves the ticket's state as it was. Comment delivery makes at most five attempts with exponential backoff.
 
 Merge release works with `review_response` disabled and is incompatible with `shadow: true`. It uses the SQLite TaskRun store. Mount persistent storage at `/data` for the default database path, or configure a SQLite path on persistent storage. In Helm, set `persistence.enabled: true`.
 

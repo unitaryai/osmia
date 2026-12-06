@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +20,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	restfake "k8s.io/client-go/rest/fake"
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
@@ -321,6 +325,115 @@ func TestMergeReleaseCreatesJobWhenLaunchUpdateFails(t *testing.T) {
 	stop()
 	assert.Equal(t, 1, f.releaseCreateCount())
 	assert.Equal(t, job.UID, f.releaseJob().UID)
+}
+
+func TestMergeReleaseSubmissionExpiresWhileClaimantPaused(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		pause        time.Duration
+		state        taskrun.State
+		claimChanged bool
+	}{
+		{"submission deadline reached while still launching", 9 * time.Minute, taskrun.StateLaunching, false},
+		{"recovery marked the claim unknown", 10 * time.Minute, taskrun.StateFailed, false},
+		{"stored claim changed before the deadline", time.Minute, taskrun.StateLaunching, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			store := &pausedMergeReleaseClaimStore{
+				TaskRunStore: f.openStore(), inserted: make(chan string, 1), resume: make(chan struct{}),
+			}
+			r, poller, _, stop := f.start(store)
+			f.finishOriginJob(r, false)
+			require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+			stop()
+			status := openReleaseRequest()
+			status.State, status.MergeSHA = "merged", releaseSHA
+			f.scm.set(status)
+
+			pollDone := make(chan struct{})
+			go func() {
+				defer close(pollDone)
+				poller.Poll(f.ctx)
+			}()
+			var once sync.Once
+			resume := func() {
+				once.Do(func() { close(store.resume) })
+				<-pollDone
+			}
+			defer resume()
+			var id string
+			select {
+			case id = <-store.inserted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("release claim was not inserted")
+			}
+			f.waitForRun(store, id, taskrun.StateLaunching)
+			f.clock.Step(tt.pause)
+			if tt.claimChanged {
+				_, err := store.UpdateIfState(f.ctx, id, taskrun.StateLaunching, func(run *taskrun.TaskRun) (bool, error) {
+					run.MergeRelease.ClaimedAt = f.clock.Now()
+					return true, nil
+				})
+				require.NoError(t, err)
+			}
+			if tt.state == taskrun.StateFailed {
+				secondStore := f.openStore()
+				_, _, tickets, stopSecond := f.start(secondStore)
+				f.waitForComment(secondStore, id, 1, false)
+				stopSecond()
+				f.assertTicketComment(tickets, unknownMergeRelease)
+			}
+			f.waitForRun(store, id, tt.state)
+
+			resume()
+			assert.Zero(t, f.releaseCreateCount())
+			assert.Equal(t, 1, len(f.listJobs()))
+			f.waitForRun(store, id, tt.state)
+		})
+	}
+}
+
+func TestMergeReleaseCreateCarriesClaimDeadline(t *testing.T) {
+	f := newReleaseFixture(t)
+	store := f.openStore()
+	r, poller, _, stop := f.start(store)
+	f.finishOriginJob(r, false)
+	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+	stop()
+
+	var deadline time.Time
+	client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, http.MethodPost, req.Method)
+		deadline, _ = req.Context().Deadline()
+		return commandAPIResponse(http.StatusForbidden, "application/json",
+			`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`), nil
+	})
+	r.k8sClient = kubernetes.NewForConfigOrDie(&rest.Config{
+		Host: "https://kubernetes.example", Transport: client.Transport,
+	})
+	status := openReleaseRequest()
+	status.State, status.MergeSHA = "merged", releaseSHA
+	f.scm.set(status)
+	poller.Poll(f.ctx)
+
+	assert.True(t, deadline.Equal(f.clock.Now().Add(9*time.Minute)),
+		"expected the create deadline to be nine minutes from the claim")
+}
+
+type pausedMergeReleaseClaimStore struct {
+	taskrun.TaskRunStore
+	inserted chan string
+	resume   chan struct{}
+}
+
+func (s *pausedMergeReleaseClaimStore) SaveIfState(ctx context.Context, tr *taskrun.TaskRun, expected taskrun.State) (bool, error) {
+	saved, err := s.TaskRunStore.SaveIfState(ctx, tr, expected)
+	if err == nil && saved && expected == "" && tr.State == taskrun.StateLaunching && tr.MergeRelease != nil {
+		s.inserted <- tr.ID
+		<-s.resume
+	}
+	return saved, err
 }
 
 func TestMergeReleaseStartupSkipsDeliveredTerminalRuns(t *testing.T) {

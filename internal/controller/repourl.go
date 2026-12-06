@@ -171,6 +171,11 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 }
 
 func validateRepositoryURLForStorage(raw string) error {
+	scheme, _, _ := strings.Cut(strings.TrimSpace(raw), ":")
+	if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+		return nil
+	}
+
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.User != nil || (parsed.Host == "" && strings.Contains(raw, "@")) {
 		return fmt.Errorf("repository URL is malformed or contains userinfo")

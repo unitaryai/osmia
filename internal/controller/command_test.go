@@ -351,6 +351,8 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 	}{
 		{name: "unmapped immediate launch", repo: "https://gitlab.com/team/unmapped"},
 		{name: "invalid immediate launch", repo: "http://gitlab.com/team/repo"},
+		{name: "SCP-style repository is refused by the command engine", repo: "git@gitlab.com:team/repo", approved: true},
+		{name: "SSH repository is refused by the command engine", repo: "ssh://git@gitlab.com/team/repo", approved: true},
 		{name: "unmapped approved launch", repo: "https://gitlab.com/team/unmapped", approved: true},
 		{name: "unmapped approved launch after cache overwrite", repo: "https://gitlab.com/team/unmapped", approved: true, overwriteCache: true},
 	} {

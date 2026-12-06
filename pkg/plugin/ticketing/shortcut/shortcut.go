@@ -943,7 +943,7 @@ func repoURLFromLink(link string) string {
 	}
 
 	repoName := strings.TrimSuffix(parts[kept-1], ".git")
-	if repoName == "" || repoName == "." || repoName == ".." {
+	if repoName == "" || repoName == "." || repoName == ".." || strings.HasSuffix(repoName, ".git") {
 		return ""
 	}
 	escapedParts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(escapedPath, "/"), "/"), "/")

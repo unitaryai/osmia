@@ -500,6 +500,8 @@ func TestRepoURLFromLinks(t *testing.T) {
 			want:  "https://github.com/owner/repo",
 		},
 		{name: "trailing slash and .git removed", links: []string{"https://github.com/owner/repo.git/"}, want: "https://github.com/owner/repo"},
+		{name: "repeated .git suffix ignored", links: []string{"https://github.com/owner/repo.git.git/"}},
+		{name: "repeated .git suffix in GitLab project ignored", links: []string{"https://gitlab.com/org/repo.git%2Egit/-/merge_requests/12"}},
 		{name: "query and fragment dropped", links: []string{"https://gitlab.com/org/repo?tab=readme#top"}, want: "https://gitlab.com/org/repo"},
 		{name: "host alone is not a repository", links: []string{"https://github.com/owner"}, want: ""},
 		{name: "gitlab group without project is not a repository", links: []string{"https://gitlab.com/org"}, want: ""},

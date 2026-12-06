@@ -720,7 +720,7 @@ review:
 
 ## Review response
 
-When enabled, Osmia monitors merge requests it has opened for new review comments. Actionable comments (e.g. inline suggestions from CodeRabbit or human reviewers) trigger a follow-up job that addresses the feedback and pushes to the existing MR branch.
+When enabled, Osmia monitors merge requests it has opened for new review comments. Actionable comments (e.g. inline suggestions from CodeRabbit or human reviewers) trigger a follow-up job that uses the original engine to address the feedback and push to the existing MR branch.
 
 ```yaml
 review_response:
@@ -731,6 +731,7 @@ review_response:
   max_follow_up_jobs: 3           # Max batched follow-ups per PR
   reply_to_comments: true         # Post acknowledgement replies
   resolve_threads: true           # Resolve threads on completion (GitLab only)
+  bot_authors: ["coderabbit-ai"]   # Restrict comment triggers to these usernames
   fix_failed_pipelines: true      # Start a follow-up when the MR's pipeline fails
   ignore_summary_authors:         # Regex patterns for bot summary filtering
     - "^group_\\d+_bot_"          # GitLab group bot tokens
@@ -746,6 +747,7 @@ review_response:
 | `reply_to_comments` | bool | `true` | Post an acknowledgement reply to each actionable comment |
 | `resolve_threads` | bool | `false` | Resolve discussion threads on follow-up completion. Only supported on GitLab |
 | `llm_classifier` | bool | `false` | Use LLM-backed classification with rule-based fallback |
+| `bot_authors` | list | unset | When set, only comments from these usernames can trigger follow-ups. Matching is case-insensitive. An empty list disables comment-triggered follow-ups. |
 | `ignore_summary_authors` | list | `[]` | Regex patterns for author usernames whose non-inline comments (summaries, coverage reports) are ignored. Inline diff comments from these authors are still processed. Merged with built-in defaults (`osmia`, `dependabot`, `github-actions[bot]`, `copilot`, `gemini-code-assist`, `coderabbit-ai`) |
 | `fix_failed_pipelines` | bool | `false` | Start a follow-up job when the CI pipeline on a PR Osmia opened fails. See [Failed pipelines](#failed-pipelines) |
 

@@ -61,6 +61,8 @@ type ReviewResponseConfig struct {
 	// MinSeverity sets the minimum comment severity that triggers a follow-up.
 	// Must be one of "info", "warning", or "error". Default: "warning".
 	MinSeverity string `yaml:"min_severity"`
+	// BotAuthors restricts actionable review comments to these usernames when set.
+	BotAuthors []string `yaml:"bot_authors"`
 	// MaxFollowUpJobs is the maximum number of follow-up jobs per PR. Default: 3.
 	MaxFollowUpJobs int `yaml:"max_follow_up_jobs"`
 	// ReplyToComments causes Osmia to reply to actionable comments
@@ -340,10 +342,6 @@ func PromptEngineChain(names []string, available func(string) bool) []string {
 		}
 	}
 	return eligible
-}
-
-func (e EnginesConfig) enablesPromptEngine(name string) bool {
-	return e.configuredPromptEngine(name) != nil
 }
 
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {

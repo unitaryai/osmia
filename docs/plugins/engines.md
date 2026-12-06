@@ -914,7 +914,9 @@ Cline does not support a hooks system. Guard rails are appended directly to the 
 
 ### Command
 
-The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Review follow-ups and tournament judging require a prompt-driven engine.
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Tournament judging requires a prompt-driven engine.
+
+Review follow-ups run the same command with `OSMIA_FOLLOW_UP=true`, the MR URL in `OSMIA_PRIOR_MR_URL`, and its source branch in `OSMIA_BRANCH`. Read the review comments from the file at `OSMIA_REVIEW_COMMENTS_PATH`.
 
 The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. Use stdout for diagnostics too, so the tool writes them in order. Print the result line, then exit without writing anything else to stdout or stderr. Kubernetes combines both streams in the pod logs Osmia reads. A line after the result makes the run fail without an automatic relaunch. [Kubernetes logging](https://kubernetes.io/docs/concepts/cluster-administration/logging/).
 

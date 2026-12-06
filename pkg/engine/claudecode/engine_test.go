@@ -1040,7 +1040,7 @@ func TestBuildPrompt(t *testing.T) {
 			contains: []string{
 				"## Continuation",
 				"osmia/TICKET-99",
-				"git clone --branch osmia/TICKET-99 --depth=50 https://github.com/org/repo /workspace/repo",
+				"git clone --branch 'osmia/TICKET-99' --depth=50 https://github.com/org/repo /workspace/repo",
 				"git log --oneline -20",
 				"Do not redo work that is already committed.",
 			},
@@ -1099,6 +1099,17 @@ func TestBuildPrompt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildPrompt_ReviewFollowUpUsesPriorBranch(t *testing.T) {
+	task := priorMergeRequestTask()
+	task.PriorBranchName = "review/custom"
+	prompt, err := New().BuildPrompt(task)
+	require.NoError(t, err)
+	assert.NotContains(t, prompt, "osmia/"+task.TicketID)
+	assert.NotContains(t, prompt, "git checkout -b")
+	assert.Contains(t, prompt, "git push -- origin 'review/custom'")
+	assert.Contains(t, prompt, `"branch_name": "review/custom"`)
 }
 
 func TestBuildPrompt_NoContinuationSectionWhenSessionIDSet(t *testing.T) {

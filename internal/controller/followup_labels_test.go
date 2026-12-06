@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,13 +28,19 @@ func TestProcessFollowUpTaskCarriesParentLabels(t *testing.T) {
 	)
 	r.ticketCache["sc-1"] = ticketing.Ticket{ID: "sc-1", Labels: []string{"osmia-plugins:build", "lang:go"}}
 
+	const prURL = "https://github.com/example/repo/pull/7"
+	origin := succeeded("origin", prURL, time.Now())
+	origin.TicketID = "sc-1"
+	require.NoError(t, r.taskRunStore.Save(context.Background(), origin))
 	r.processFollowUpTask(context.Background(), reviewpoller.FollowUpRequest{
 		TicketID:      "sc-1",
 		OriginalTitle: "Add a widget",
 		RepoURL:       "https://github.com/example/repo",
-		PRURL:         "https://github.com/example/repo/pull/7",
+		PRURL:         prURL,
+		BranchName:    "feature/widget",
 	})
 
 	require.Equal(t, 1, eng.buildCalled)
+	assert.Equal(t, "feature/widget", eng.lastTask.PriorBranchName)
 	assert.Equal(t, []string{"osmia-plugins:build", "lang:go"}, eng.lastTask.Labels)
 }

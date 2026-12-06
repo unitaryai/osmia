@@ -47,7 +47,9 @@ func (c Config) Validate() error {
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	for name := range (engine.Task{}).Environment() {
+	reserved := (engine.Task{}).Environment()
+	maps.Copy(reserved, followUpEnvironment(engine.Task{}))
+	for name := range reserved {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}
@@ -83,6 +85,9 @@ func (*Engine) BuildPrompt(engine.Task) (string, error) { return "", nil }
 // BuildExecutionSpec combines the task environment with the configured container settings.
 func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig) (*engine.ExecutionSpec, error) {
 	env := task.Environment()
+	if task.ReviewCommentsPath != "" {
+		maps.Copy(env, followUpEnvironment(task))
+	}
 	maps.Copy(env, e.config.Env)
 
 	deadline := e.config.ActiveDeadlineSeconds
@@ -99,4 +104,14 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		ResourceLimits:        e.config.ResourceLimits,
 		ActiveDeadlineSeconds: deadline,
 	}, nil
+}
+
+func followUpEnvironment(task engine.Task) map[string]string {
+	// Kubernetes expands dollar references in literal environment values.
+	return map[string]string{
+		"OSMIA_BRANCH":               strings.ReplaceAll(task.PriorBranchName, "$", "$$"),
+		"OSMIA_FOLLOW_UP":            "true",
+		"OSMIA_PRIOR_MR_URL":         strings.ReplaceAll(task.PriorMergeRequestURL, "$", "$$"),
+		"OSMIA_REVIEW_COMMENTS_PATH": task.ReviewCommentsPath,
+	}
 }

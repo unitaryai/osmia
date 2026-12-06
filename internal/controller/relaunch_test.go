@@ -174,12 +174,13 @@ func (s *mergeRequestSaveRecorder) Save(ctx context.Context, tr *taskrun.TaskRun
 // attempt opened, so the review poller still watches it.
 func TestCompletedResultCarriesPriorWork(t *testing.T) {
 	tests := []struct {
-		name   string
-		result *engine.TaskResult
-		wantMR string
+		name       string
+		result     *engine.TaskResult
+		wantMR     string
+		wantBranch string
 	}{
-		{name: "no result", result: nil, wantMR: priorMR},
-		{name: "result without a merge request", result: &engine.TaskResult{Success: true}, wantMR: priorMR},
+		{name: "no result", result: nil, wantMR: priorMR, wantBranch: priorBranch},
+		{name: "result without a merge request", result: &engine.TaskResult{Success: true}, wantMR: priorMR, wantBranch: priorBranch},
 		{
 			name:   "result with its own merge request",
 			result: &engine.TaskResult{Success: true, MergeRequestURL: "https://gitlab.com/org/repo/-/merge_requests/8"},
@@ -198,7 +199,7 @@ func TestCompletedResultCarriesPriorWork(t *testing.T) {
 
 			assert.True(t, result.Success)
 			assert.Equal(t, tt.wantMR, result.MergeRequestURL)
-			assert.Equal(t, priorBranch, result.BranchName)
+			assert.Equal(t, tt.wantBranch, result.BranchName)
 		})
 	}
 }

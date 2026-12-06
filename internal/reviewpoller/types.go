@@ -100,6 +100,8 @@ type RestoredPR struct {
 type FollowUpRequest struct {
 	// PRURL is the HTML URL of the pull/merge request.
 	PRURL string
+	// BranchName is the source branch reported by the SCM backend.
+	BranchName string
 	// TicketID is the originating ticket identifier.
 	TicketID string
 	// OriginalTitle is the ticket title.

@@ -1133,7 +1133,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// earlier attempt is stored, and the review poller finds it after a
 	// restart.
 	result := completedResult(tr)
-	tr.Result = &result
+	recordCompletedResult(tr, &result)
 	r.mu.Unlock()
 
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -1306,7 +1306,7 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) {
-	// Derive a synthetic ticket for engine selection and job building.
+	// Give the follow-up its own ticket ID for job tracking.
 	ticket := ticketing.Ticket{
 		ID:          fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli()),
 		Title:       req.OriginalTitle + " [review follow-up]",
@@ -1315,15 +1315,13 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		TicketType:  "issue",
 	}
 
-	engineChain := config.PromptEngineChain(r.engineSelector.SelectEngines(ticket), r.hasEngine)
-	if len(engineChain) == 0 {
-		r.logger.WarnContext(ctx, "no eligible engine for review follow-up",
-			"ticket_id", req.TicketID,
-		)
+	engineName, branch, err := r.reviewOrigin(ctx, req)
+	if err != nil {
+		r.logger.WarnContext(ctx, "cannot launch review follow-up", "pr_url", req.PRURL, "error", err)
 		return
 	}
-	engineName := engineChain[0]
 	eng := r.engines[engineName]
+	engineChain := []string{engineName}
 
 	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
 	tr := taskrun.New(
@@ -1333,12 +1331,16 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		engineName,
 	)
 	tr.CurrentEngine = engineName
+	// The generic retry path cannot recreate the review inputs.
+	tr.MaxRetries = 0
 	tr.EngineAttempts = []string{engineName}
 	tagTaskRun(tr, usecase.NameTicketing)
 	tr.ParentTicketID = req.TicketID
 	tr.ReviewCommentID = strings.Join(req.ReplyCommentIDs, ",")
 	tr.ReviewThreadID = strings.Join(req.ThreadIDs, ",")
 	tr.ReviewPRURL = req.PRURL
+	tr.PriorBranchName = branch
+	tr.PriorMergeRequestURL = req.PRURL
 
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
 		r.logger.ErrorContext(ctx, "failed to save review follow-up task run",
@@ -1348,17 +1350,20 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	}
 
 	task := engine.Task{
-		ID:              ticket.ID,
-		TicketID:        req.TicketID,
-		TaskRunID:       tr.ID,
-		Title:           ticket.Title,
-		Description:     ticket.Description,
-		RepoURL:         ticket.RepoURL,
-		BranchPrefix:    r.branchPrefix(),
-		PriorBranchName: r.branchPrefix() + req.TicketID,
-		PriorMergeRequestURL: validatedMergeRequestURL(&engine.TaskResult{
-			MergeRequestURL: req.PRURL,
-		}),
+		ID:                   ticket.ID,
+		TicketID:             req.TicketID,
+		TaskRunID:            tr.ID,
+		Title:                ticket.Title,
+		Description:          ticket.Description,
+		RepoURL:              ticket.RepoURL,
+		BranchPrefix:         r.branchPrefix(),
+		PriorBranchName:      branch,
+		PriorMergeRequestURL: req.PRURL,
+	}
+	if engineName == command.Name {
+		task.ReviewCommentsPath = reviewCommentsPath
+	} else if engineName != "claude-code" {
+		task.Description += fmt.Sprintf("\n\nCheck out branch %q and push updates to that branch for the existing pull or merge request: %s.", branch, req.PRURL)
 	}
 	r.mu.RLock()
 	parentTicket, parentOK := r.ticketCache[req.TicketID]
@@ -1401,6 +1406,10 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 			"error", err,
 		)
 		return
+	}
+
+	if task.ReviewCommentsPath != "" {
+		mountReviewComments(job, req)
 	}
 
 	if r.k8sClient != nil {
@@ -2081,7 +2090,7 @@ func (r *Reconciler) resolvePreMergeApproval(ctx context.Context, tr *taskrun.Ta
 	// Set before the save, as in handleJobComplete, so a restored merge
 	// request is stored.
 	result := completedResult(tr)
-	tr.Result = &result
+	recordCompletedResult(tr, &result)
 	r.mu.Unlock()
 
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -2190,6 +2199,22 @@ func reportedFailureReason(result *engine.TaskResult) string {
 	return "agent reported failure: " + result.Summary
 }
 
+// recordAttemptResult retains the engine that reported the MR across relaunches.
+func recordAttemptResult(tr *taskrun.TaskRun, result *engine.TaskResult) {
+	tr.Result = result
+	if validatedMergeRequestURL(result) != "" {
+		tr.ResultEngine = tr.CurrentEngine
+	}
+}
+
+func recordCompletedResult(tr *taskrun.TaskRun, result *engine.TaskResult) {
+	if tr.ResultEngine == "" || validatedMergeRequestURL(tr.Result) != "" {
+		recordAttemptResult(tr, result)
+		return
+	}
+	tr.Result = result
+}
+
 // clearPreviousAttemptResult drops the result of the attempt a new Job
 // replaces. A retry, fallback or continuation starts after a failed or
 // unfinished attempt, and a new Job does not always produce a result of its
@@ -2217,11 +2242,11 @@ func completedResult(tr *taskrun.TaskRun) engine.TaskResult {
 	if tr.Result != nil {
 		result = *tr.Result
 	}
-	if result.BranchName == "" {
-		result.BranchName = tr.PriorBranchName
-	}
 	if result.MergeRequestURL == "" {
 		result.MergeRequestURL = tr.PriorMergeRequestURL
+	}
+	if result.BranchName == "" && result.MergeRequestURL == tr.PriorMergeRequestURL {
+		result.BranchName = tr.PriorBranchName
 	}
 	return result
 }
@@ -2610,7 +2635,7 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 					}
 					r.commandResults[tr.ID] = commandStreamResult{podUID: podUID, result: result}
 				} else {
-					tr.Result = result
+					recordAttemptResult(tr, result)
 				}
 			}
 			r.mu.Unlock()

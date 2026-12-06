@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ type Poller struct {
 	cfg        config.ReviewResponseConfig
 	logger     *slog.Logger
 
+	pollMu    sync.Mutex
 	mu        sync.Mutex
 	tracked   map[string]*TrackedPR // keyed by PR URL
 	followUps []FollowUpRequest
@@ -161,14 +163,17 @@ func (p *Poller) Start(ctx context.Context) {
 			p.logger.Info("review poller stopped")
 			return
 		case <-ticker.C:
-			p.poll(ctx)
+			p.PollOnce(ctx)
 		}
 	}
 }
 
-// poll inspects all tracked PRs once, classifying new comments and emitting
+// PollOnce inspects all tracked PRs once, classifying new comments and emitting
 // follow-up requests as needed.
-func (p *Poller) poll(ctx context.Context) {
+func (p *Poller) PollOnce(ctx context.Context) {
+	p.pollMu.Lock()
+	defer p.pollMu.Unlock()
+
 	p.mu.Lock()
 	// Snapshot the tracked map so we can release the lock during I/O.
 	snapshot := make(map[string]*TrackedPR, len(p.tracked))
@@ -240,6 +245,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 
 	req := FollowUpRequest{
 		PRURL:               pr.PRURL,
+		BranchName:          status.BranchName,
 		TicketID:            pr.TicketID,
 		OriginalTitle:       pr.OriginalTitle,
 		OriginalDescription: pr.OriginalDescription,
@@ -310,6 +316,13 @@ func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, pr
 		// MaxFollowUpJobs runs out. Applies to inline replies as well as
 		// top-level notes.
 		if self != "" && strings.EqualFold(comment.Author, self) {
+			p.markProcessed(pr, comment.ID)
+			continue
+		}
+
+		if p.cfg.BotAuthors != nil && !slices.ContainsFunc(p.cfg.BotAuthors, func(author string) bool {
+			return strings.EqualFold(comment.Author, author)
+		}) {
 			p.markProcessed(pr, comment.ID)
 			continue
 		}
@@ -529,6 +542,21 @@ func buildEnrichedDescription(originalDescription string, comments []ClassifiedC
 		sb.WriteString("\nPlease address all of the above review comments.")
 	}
 	return sb.String()
+}
+
+// FeedbackText returns review comment bodies and any failed pipeline details.
+func (req FollowUpRequest) FeedbackText() string {
+	var text strings.Builder
+	for i, comment := range req.Comments {
+		if i > 0 {
+			text.WriteString("\n\n")
+		}
+		text.WriteString(comment.Body)
+	}
+	if req.FailedPipeline != nil {
+		writeFailedPipeline(&text, req.FailedPipeline)
+	}
+	return text.String()
 }
 
 // writeReviewComments appends the review comments section.

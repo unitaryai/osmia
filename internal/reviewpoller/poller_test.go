@@ -547,3 +547,39 @@ func TestMeetsMinSeverity(t *testing.T) {
 		})
 	}
 }
+
+func TestPollOnceFiltersReviewAuthors(t *testing.T) {
+	human, bot := fakeComment("human"), fakeComment("bot")
+	human.Author, bot.Author = "alex", "review-bot"
+	for _, tt := range []struct {
+		name     string
+		authors  []string
+		comments []scm.ReviewComment
+		wantIDs  []string
+	}{
+		{name: "unset allows reviewers", comments: []scm.ReviewComment{human, bot}, wantIDs: []string{"human", "bot"}},
+		{name: "human alone cannot trigger follow-up", authors: []string{"review-bot"}, comments: []scm.ReviewComment{human}},
+		{name: "bot comments still trigger", authors: []string{"REVIEW-BOT"}, comments: []scm.ReviewComment{human, bot}, wantIDs: []string{"bot"}},
+		{name: "empty allows no authors", authors: []string{}, comments: []scm.ReviewComment{human, bot}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := baseCfg()
+			cfg.BotAuthors = tt.authors
+			backend := &fakeSCMBackend{comments: tt.comments}
+			p := New(cfg, requiresActionClassifier(), testLogger()).WithSCMBackend(backend)
+			p.Register("https://example.com/pr/1", "T-1", "Title", "Description", "https://example.com/repo")
+			p.PollOnce(context.Background())
+			requests := p.DrainFollowUps()
+			if tt.wantIDs == nil {
+				require.Empty(t, requests)
+				return
+			}
+			require.Len(t, requests, 1)
+			var ids []string
+			for _, c := range requests[0].Comments {
+				ids = append(ids, c.ID)
+			}
+			assert.Equal(t, tt.wantIDs, ids)
+		})
+	}
+}

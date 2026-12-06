@@ -1,0 +1,1 @@
+Review follow-ups reuse the original engine and merge request branch, including for command-engine runs. Set review_response.bot_authors to limit comment-triggered follow-ups to configured bot usernames.

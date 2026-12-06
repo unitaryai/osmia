@@ -34,7 +34,7 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 		review, competitive   bool
 		wantErrorField        string
 	}{
-		{name: "review without eligible engine", fallback: "codex", review: true, wantErrorField: "review_response"},
+		{name: "review with command engine only", review: true},
 		{name: "review with eligible fallback", fallback: "claude-code", review: true},
 		{name: "command judge", judge: "command", competitive: true, wantErrorField: "competitive_execution.judge_engine"},
 		{name: "judge without a decision stream", judge: "aider", competitive: true, wantErrorField: "competitive_execution.judge_engine"},

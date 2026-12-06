@@ -3,6 +3,7 @@
 package jobbuilder
 
 import (
+	"cmp"
 	"fmt"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -180,10 +181,7 @@ func buildSidecars(spec *engine.ExecutionSpec, volumes map[string]volumeBinding)
 		if sidecar.RunAsUser <= 0 {
 			return nil, fmt.Errorf("sidecar %q requires a positive run_as_user", sidecar.Name)
 		}
-		image := sidecar.Image
-		if image == "" {
-			image = spec.Image
-		}
+		image := cmp.Or(sidecar.Image, spec.Image)
 		var mounts []corev1.VolumeMount
 		for _, mount := range sidecar.VolumeMounts {
 			volume, ok := volumes[mount.Name]
@@ -271,7 +269,6 @@ type volumeBinding struct {
 	readOnly bool
 }
 
-// buildVolumes returns pod volumes, agent mounts and bindings for sidecar mounts.
 func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount, map[string]volumeBinding) {
 	if len(mounts) == 0 {
 		return nil, nil, nil
@@ -320,15 +317,14 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 		}
 
 		bindings[m.Name] = binding
-		if m.MountPath == "" {
-			continue
+		if m.MountPath != "" {
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      binding.name,
+				MountPath: m.MountPath,
+				ReadOnly:  m.ReadOnly || binding.readOnly,
+				SubPath:   m.SubPath,
+			})
 		}
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{
-			Name:      binding.name,
-			MountPath: m.MountPath,
-			ReadOnly:  m.ReadOnly || binding.readOnly,
-			SubPath:   m.SubPath,
-		})
 	}
 	return volumes, volumeMounts, bindings
 }

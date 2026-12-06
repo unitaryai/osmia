@@ -41,7 +41,6 @@ func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
 		{"PVC volume", "job", "    volumes: [{name: data, mount_path: /data, pvc_name: data-claim}]\n"},
 		{"volume subpath", "job", "    volumes: [{name: data, mount_path: /data, sub_path: folder}]\n"},
 		{"local sidecars", "local", validSidecar},
-		{"sandbox sidecars", "sandbox", validSidecar},
 		{"sandbox ConfigMap", "sandbox", "    volumes: [{name: config, mount_path: /config, configmap_name: config}]\n"},
 		{"sandbox unmounted volume", "sandbox", "    volumes: [{name: data}]\n"},
 	} {

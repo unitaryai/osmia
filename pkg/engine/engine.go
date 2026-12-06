@@ -37,14 +37,14 @@ type TaskResult struct {
 
 // Resources describes CPU and memory requirements.
 type Resources struct {
-	CPU    string `json:"cpu" yaml:"cpu"`
-	Memory string `json:"memory" yaml:"memory"`
+	CPU    string `json:"cpu"`
+	Memory string `json:"memory"`
 }
 
 // VolumeMount declares a pod volume and optionally mounts it into the agent.
 // The source is a PVC, ConfigMap or emptyDir in that order.
 type VolumeMount struct {
-	Name      string `json:"name" yaml:"name"`
+	Name      string `json:"name"`
 	MountPath string `json:"mount_path" yaml:"mount_path,omitempty"`
 	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
 	// SubPath mounts a single entry from the volume instead of the whole volume.

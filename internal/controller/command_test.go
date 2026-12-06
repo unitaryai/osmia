@@ -31,39 +31,35 @@ import (
 )
 
 const (
-	commandSuccessLog = `{"type":"result","success":true,"summary":"checked","branch_name":"tool/check","merge_request_url":"https://gitlab.com/team/repo/-/merge_requests/42"}`
+	commandMRURL      = "https://gitlab.com/team/repo/-/merge_requests/42"
+	commandSummary    = "bob fix (abcdef123456)"
+	commandSuccessLog = `{"type":"result","success":true,"summary":"` + commandSummary + `\n\n` + commandMRURL + `","branch_name":"tool/check","merge_request_url":"` + commandMRURL + `"}`
 	ownedCommandPod   = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Succeeded","containerStatuses":[{"name":"agent","state":{"terminated":{"startedAt":"2026-12-05T10:00:00Z"}}}]}}`
 )
 
 func TestCommandJobCompletion(t *testing.T) {
+	const reportedFailure = `{"type": "result", "success": false, "summary": "admission_refused"}`
 	tests := []struct {
-		name        string
-		log         string
-		wantFailure bool
-		wantReason  string
-		legacy      bool
-		jobFailed   bool
-		otherName   bool
-		noReader    bool
-		pods        string
-		wantRetry   bool
-		canFallback bool
+		name, log, pods, wantReason                                            string
+		legacy, jobFailed, follow, renamed, wantRetry, wantFailure, noFallback bool
 	}{
-		{name: "invalid result", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
-		{name: "command format under another engine name still requires the final line", log: commandSuccessLog + "\ncleanup diagnostic on stderr\n", wantFailure: true, otherName: true, canFallback: true},
-		{name: "reported failure permits fallback", log: `{"type":"result","success":false,"summary":"check failed"}`, wantRetry: true},
-		{name: "reported failure with non-zero exit", log: `{"type":"result","success":false,"summary":"check failed"}`, wantFailure: true, wantReason: "check failed", jobFailed: true},
-		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog, noReader: true},
-		{name: "replacement pod supersedes cached evicted pod result", log: commandSuccessLog, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
-		{name: "same job name with different owner cannot supply result", log: commandSuccessLog, noReader: true, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
-		{name: "two successful owned pods are ambiguous", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantFailure: true, canFallback: true},
-		{name: "crash-loop waiting status keeps the job failure", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantFailure: true, wantReason: "job exited", canFallback: true},
-		{name: "unknown termination keeps the job failure without fallback", jobFailed: true, noReader: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), wantFailure: true, wantReason: "job exited", canFallback: true, log: `{"type":"result","success":false,"summary":"unverified pod log"}`},
-		{name: "pre-start deadline allows fallback", jobFailed: true, noReader: true, pods: neverStartedCommandPod, wantRetry: true},
-		{name: "deadline before any pod exists allows fallback", jobFailed: true, noReader: true, pods: " ", wantRetry: true},
-		{name: "started command with unknown result fails without fallback", jobFailed: true, noReader: true, canFallback: true, wantFailure: true},
-		{name: "successful command in failed Job is never relaunched", jobFailed: true, log: commandSuccessLog, canFallback: true, wantFailure: true, wantReason: "job exited"},
-		{name: "legacy engine without result", legacy: true},
+		{name: "no result", wantFailure: true},
+		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
+		{name: "trailing diagnostic", log: commandSuccessLog + "\ncleanup diagnostic\n", follow: true, renamed: true, wantFailure: true},
+		{name: "reported failure preserves the tool summary", log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
+		{name: "reported failure permits fallback", log: reportedFailure, wantRetry: true},
+		{name: "reported failure with non-zero exit preserves the tool summary", jobFailed: true, log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
+		{name: "failed Job cannot succeed on a valid result", jobFailed: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog},
+		{name: "replacement pod supersedes cached result", log: commandSuccessLog, follow: true, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
+		{name: "another Job cannot supply result", log: commandSuccessLog, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
+		{name: "multiple successful pods make outcome unknown", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantFailure: true},
+		{name: "crash-loop waiting status blocks fallback", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantFailure: true, wantReason: "job exited"},
+		{name: "unknown termination blocks fallback", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), log: reportedFailure, wantFailure: true, wantReason: "job exited"},
+		{name: "pre-start deadline permits fallback", jobFailed: true, pods: neverStartedCommandPod, wantRetry: true},
+		{name: "deadline before any pod exists permits fallback", jobFailed: true, pods: " ", wantRetry: true},
+		{name: "started command with unknown result blocks fallback", jobFailed: true, wantFailure: true},
+		{name: "legacy engine can succeed without a result", legacy: true},
 	}
 
 	for _, tt := range tests {
@@ -74,7 +70,7 @@ func TestCommandJobCompletion(t *testing.T) {
 			if tt.legacy {
 				eng = &mockEngine{name: "claude-code"}
 			}
-			if tt.otherName {
+			if tt.renamed {
 				eng = renamedCommandEngine{commandEngine()}
 			}
 			var created int
@@ -104,7 +100,7 @@ func TestCommandJobCompletion(t *testing.T) {
 					}
 					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
 				default:
-					if (tt.wantRetry || tt.canFallback) && req.Method == http.MethodPost {
+					if req.Method == http.MethodPost {
 						created++
 						return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{"Content-Type": {"application/json"}}, Body: req.Body}, nil
 					}
@@ -120,11 +116,11 @@ func TestCommandJobCompletion(t *testing.T) {
 			tr.CurrentEngine, tr.JobName, tr.MaxRetries = eng.Name(), "tool-job", 0
 			require.NoError(t, tr.Transition(taskrun.StateRunning))
 			tr.EngineAttempts = []string{eng.Name()}
-			if tt.wantRetry || tt.canFallback {
+			if !tt.noFallback {
 				r.engineChains[tr.IdempotencyKey] = []string{eng.Name(), "codex"}
 			}
 
-			if !tt.noReader {
+			if tt.follow {
 				r.startStreamReader(ctx, tr)
 			}
 			r.checkJobStatus(ctx, tr)
@@ -151,9 +147,9 @@ func TestCommandJobCompletion(t *testing.T) {
 			assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
 			require.NotNil(t, tr.Result)
 			if !tt.legacy {
-				assert.Equal(t, "checked", tr.Result.Summary)
+				assert.Equal(t, commandSummary+"\n\n"+commandMRURL, tr.Result.Summary)
 				assert.Equal(t, "tool/check", tr.Result.BranchName)
-				assert.Equal(t, "https://gitlab.com/team/repo/-/merge_requests/42", tr.Result.MergeRequestURL)
+				assert.Equal(t, commandMRURL, tr.Result.MergeRequestURL)
 			}
 		})
 	}
@@ -227,7 +223,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 		snapshotFails int32
 		wantFailure   bool
 	}{
-		{name: "fallback follows command pod logs", fallback: true},
+		{name: "fallback follows command pod logs", fallback: true, snapshotFails: 10},
 		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
 	}
@@ -276,15 +272,15 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			tr := r.taskRuns["TICKET-1-1"]
 			require.NotNil(t, tr)
 			r.checkJobStatus(ctx, tr)
+			wantJobs := int32(1)
 			if tt.fallback {
+				wantJobs = 2
 				require.Equal(t, "command", tr.CurrentEngine)
 				r.checkJobStatus(ctx, tr)
-				assert.Equal(t, int32(2), jobs.Load())
-			} else {
-				assert.Equal(t, int32(1), jobs.Load())
 			}
 
 			assert.Equal(t, int32(1), follows.Load())
+			assert.Equal(t, wantJobs, jobs.Load())
 			if tt.wantFailure {
 				assert.Equal(t, taskrun.StateFailed, tr.State)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
@@ -294,7 +290,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			assert.Equal(t, taskrun.StateSucceeded, tr.State)
 			assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
 			require.NotNil(t, tr.Result)
-			assert.Equal(t, "checked", tr.Result.Summary)
+			assert.Equal(t, commandSummary+"\n\n"+commandMRURL, tr.Result.Summary)
 		})
 	}
 }
@@ -327,19 +323,17 @@ func TestReviewFollowUpUsesEligibleFallback(t *testing.T) {
 }
 
 func TestTournamentJudgeRefusesCommand(t *testing.T) {
-	ctx := context.Background()
 	cfg := testConfig()
-	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2, JudgeEngine: "command"}
+	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2, JudgeEngine: command.Name}
 	cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"aider"}
 	k8s := fake.NewSimpleClientset()
-	store := taskrun.NewMemoryStore()
-	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "aider"}),
-		WithEngine(&mockEngine{name: "codex"}), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"),
-		WithTicketing(newMockTicketing(nil)), WithTaskRunStore(store), WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
+	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: cfg.Engines.Default}),
+		WithEngine(&mockEngine{name: "aider"}), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithTicketing(newMockTicketing(nil)),
+		WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
 	defer r.stopEarly()
 
 	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Compare fixes", RepoURL: "https://gitlab.com/team/repo"}
-	require.Error(t, r.launchTournament(ctx, ticket))
+	require.ErrorContains(t, r.ProcessTicket(context.Background(), ticket), "no eligible judge engine")
 	assert.Empty(t, k8s.Actions())
 }
 

@@ -729,8 +729,6 @@ review_response:
   settling_minutes: 10            # Wait before first poll (for bots to finish)
   min_severity: "warning"         # Minimum severity to act on
   max_follow_up_jobs: 3           # Default review revisions per PR
-  max_follow_up_jobs_by_engine:
-    command: 2
   reply_to_comments: true         # Post acknowledgement replies
   resolve_threads: true           # Resolve threads on completion (GitLab only)
   bot_authors: ["coderabbit-ai"]   # Restrict comment triggers to these usernames
@@ -746,7 +744,6 @@ review_response:
 | `settling_minutes` | int | `0` | Minimum minutes to wait after a PR is registered before polling. Set this to give review bots time to finish posting, for example `10` for CodeRabbit, which typically takes 8-10 minutes |
 | `min_severity` | string | `"warning"` | Minimum comment severity that triggers a follow-up. One of `info`, `warning`, `error` |
 | `max_follow_up_jobs` | int | `3` | Default maximum number of comment-triggered revisions per PR |
-| `max_follow_up_jobs_by_engine` | map | unset | Positive revision limit per PR, keyed by the engine that opened it |
 | `reply_to_comments` | bool | `true` | Post an acknowledgement reply to each actionable comment |
 | `resolve_threads` | bool | `false` | Resolve discussion threads on follow-up completion. Only supported on GitLab |
 | `llm_classifier` | bool | `false` | Use LLM-backed classification with rule-based fallback |
@@ -776,7 +773,7 @@ For GitLab, group bot tokens use usernames like `group_123456_bot_abcdef...`. Ad
 
 The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. The store carries each PR’s revision budget, delivered feedback and budget notices across restarts. Older follow-ups without comment IDs or a pipeline ID are counted as revisions. PRs opened more than 30 days ago are not restored.
 
-This needs a persistent `taskrun_store` (for example `backend: sqlite`). With the default in-memory store there is nothing to rebuild from, and a restart forgets every watched PR.
+Use a shared SQLite `taskrun_store` when multiple controllers can dispatch revisions. SQLite claims the budget before Job creation. An unconfirmed submission whose Job has disappeared still spends its claim. With the default in-memory store, a restart forgets the watched PRs and their budgets.
 
 ### Failed pipelines
 

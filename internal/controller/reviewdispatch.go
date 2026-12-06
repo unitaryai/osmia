@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/unitaryai/osmia/internal/metrics"
@@ -15,7 +17,10 @@ import (
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
-const reviewBudgetNotice = "Osmia has used the automatic revision budget for this merge request. No further automatic revisions will run."
+const (
+	reviewLaunchTimeout       = 2 * time.Minute
+	reviewCreateRecoveryGrace = 30 * time.Second
+)
 
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
 	launched, retry, err := r.dispatchReviewFollowUp(ctx, req)
@@ -23,7 +28,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		r.logger.WarnContext(ctx, "cannot dispatch review follow-up", "pr_url", req.PRURL, "error", err)
 	}
 	if r.reviewPoller != nil {
-		r.reviewPoller.FinishFollowUp(req, launched, retry)
+		r.reviewPoller.FinishFollowUp(req, retry)
 	}
 	return launched
 }
@@ -32,68 +37,93 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 	if req.EngineName == "" || r.k8sClient == nil {
 		return false, false, fmt.Errorf("review follow-up requires a verified engine and Kubernetes client")
 	}
-	history, err := r.reviewHistory(ctx, req.PRURL)
+	backend, err := r.scmFor(req.PRURL)
 	if err != nil {
 		return false, true, err
 	}
-	if history.branch != "" && history.branch != req.BranchName {
-		return false, false, fmt.Errorf("merge request source branch differs from its previous follow-up")
-	}
-
-	backend, status, retry, err := r.recheckReviewSource(ctx, req)
+	status, retry, err := reviewSource(ctx, backend, req)
 	if err != nil || status == nil {
 		return false, retry, err
 	}
 
-	limit := r.reviewRevisionLimit(req.EngineName)
-	if history.revisions >= limit || history.exhausted != nil {
-		lastRevision := history.exhausted
-		if lastRevision == nil {
-			lastRevision = history.latestRevision
-		}
-		lastRevision = r.trackedReviewRun(lastRevision)
-		if !lastRevision.ReviewBudgetExhausted {
-			lastRevision.ReviewBudgetExhausted = true
-			if err := r.taskRunStore.Save(ctx, lastRevision); err != nil {
-				lastRevision.ReviewBudgetExhausted = false
-				return false, true, err
-			}
-		}
-		r.queueReviewBudgetNotice(lastRevision)
-		return false, false, nil
-	}
-	if r.reviewActive(req.PRURL) {
-		return false, true, nil
-	}
-
+	// Keep the original request for the poller's receipt. Only unclaimed feedback
+	// goes into this Job and gets acknowledged.
 	req.HeadSHA = status.HeadSHA
-	req.Comments = slices.DeleteFunc(slices.Clone(req.Comments), func(c reviewpoller.ClassifiedComment) bool {
-		return history.feedbackIDs[c.ID]
-	})
-	if req.FailedPipeline != nil && history.pipelineIDs[req.FailedPipeline.ID] {
-		req.FailedPipeline = nil
+	req, blocked, err := r.pendingReviewFeedback(ctx, req)
+	if err != nil || blocked {
+		return false, true, err
 	}
 	if len(req.Comments) == 0 && req.FailedPipeline == nil {
 		return false, false, nil
 	}
+
 	tr, job, err := r.buildReviewFollowUp(ctx, req)
 	if err != nil {
 		return false, false, err
 	}
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
+	tr.JobName = job.Name
+	tr.ReviewHeadSHA = req.HeadSHA
+	tr.EngineChain = []string{tr.CurrentEngine}
+	launchCtx, cancel := context.WithTimeout(ctx, reviewLaunchTimeout)
+	defer cancel()
+	deadline, _ := launchCtx.Deadline()
+	tr.ReviewLaunchDeadline = &deadline
+
+	limit := r.config.ReviewResponse.MaxFollowUpJobs
+	if limit <= 0 {
+		limit = 3
+	}
+	claim, err := r.taskRunStore.ClaimReview(ctx, tr, limit)
+	if errors.Is(err, taskrun.ErrReviewActive) || errors.Is(err, taskrun.ErrReviewFeedbackHandled) {
+		return false, true, nil
+	}
+	if err != nil {
 		return false, true, err
 	}
+	if claim.Exhausted != nil {
+		// Older runs may already have spent the budget under the current limit.
+		if !claim.Exhausted.ReviewBudgetExhausted {
+			claim.Exhausted.ReviewBudgetExhausted = true
+			if err := r.taskRunStore.Save(ctx, claim.Exhausted); err != nil {
+				return false, true, err
+			}
+		}
+		r.queueReviewBudgetNotice(claim.Exhausted)
+		return false, false, nil
+	}
 
-	tr.JobName = job.Name
-	tr.ReviewBudgetExhausted = len(req.Comments) > 0 && history.revisions+1 == limit
-	tr.EngineChain = []string{tr.CurrentEngine}
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		return false, true, fmt.Errorf("saving queued review follow-up: %w", err)
+	if err := r.prepareSession(launchCtx, tr.ID); err != nil {
+		return false, true, errors.Join(err, r.resolveReviewClaim(ctx, tr, false, true))
 	}
-	if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
-		return false, true, fmt.Errorf("creating review job: %w", err)
+	submitting, err := r.taskRunStore.BeginReviewSubmission(launchCtx, tr.ID)
+	if err != nil || !submitting {
+		return false, true, err
 	}
-	if err := r.adoptQueuedReview(ctx, tr); err != nil {
+	status, retry, err = reviewSource(launchCtx, backend, req)
+	if err != nil || status == nil {
+		releaseErr := r.resolveReviewClaim(ctx, tr, false, true)
+		return false, retry || releaseErr != nil, errors.Join(err, releaseErr)
+	}
+	if status.HeadSHA != tr.ReviewHeadSHA || launchCtx.Err() != nil {
+		return false, true, r.resolveReviewClaim(ctx, tr, false, true)
+	}
+
+	jobs := r.k8sClient.BatchV1().Jobs(r.namespace)
+	if _, err := jobs.Create(launchCtx, job, metav1.CreateOptions{}); err != nil {
+		if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
+			return false, true, errors.Join(err, r.resolveReviewClaim(ctx, tr, false, true))
+		}
+		exists, lookupErr := r.jobExists(ctx, tr.JobName)
+		if !exists {
+			// Absence is ambiguous after Create. Keep the claim until recovery
+			// can adopt the Job or retire the attempt without spending it again.
+			return false, true, errors.Join(err, lookupErr)
+		}
+	}
+	if r.reviewPoller != nil {
+		r.reviewPoller.FollowUpLaunched(req.PRURL)
+	}
+	if err := r.resolveReviewClaim(ctx, tr, true, false); err != nil {
 		return true, false, err
 	}
 	if r.reviewPoller != nil {
@@ -102,180 +132,125 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 	return true, false, nil
 }
 
-type reviewHistory struct {
-	branch         string
-	revisions      int
-	latestRevision *taskrun.TaskRun
-	exhausted      *taskrun.TaskRun
-	feedbackIDs    map[string]bool
-	pipelineIDs    map[string]bool
-}
-
-func (r *Reconciler) reviewHistory(ctx context.Context, prURL string) (reviewHistory, error) {
-	var history reviewHistory
+func (r *Reconciler) pendingReviewFeedback(ctx context.Context, req reviewpoller.FollowUpRequest) (reviewpoller.FollowUpRequest, bool, error) {
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		return history, fmt.Errorf("reading review history: %w", err)
+		return req, false, err
 	}
-	history.feedbackIDs = make(map[string]bool)
-	history.pipelineIDs = make(map[string]bool)
+	processed := make(map[string]bool)
 	for _, tr := range runs {
-		if tr.ReviewPRURL != prURL {
+		if tr.ReviewPRURL != req.PRURL || !tr.CountsAsReviewAttempt() {
 			continue
 		}
-		if tr.State == taskrun.StateQueued {
-			// A recorded Job name can recover a create whose response was lost.
-			if tr.JobName == "" {
-				continue
-			}
-			exists, err := r.jobExists(ctx, tr.JobName)
-			if err != nil {
-				return history, fmt.Errorf("checking previous review launch: %w", err)
-			}
-			if !exists {
-				continue
-			}
-			if err := r.adoptQueuedReview(ctx, tr); err != nil {
-				return history, err
-			}
-		}
-		if tr.PriorBranchName != "" {
-			if history.branch != "" && history.branch != tr.PriorBranchName {
-				return history, fmt.Errorf("previous review runs disagree on the source branch")
-			}
-			history.branch = tr.PriorBranchName
+		if !tr.IsTerminal() {
+			return req, true, nil
 		}
 		for _, id := range tr.ReviewFeedbackIDs {
-			history.feedbackIDs[id] = true
+			processed[id] = true
 		}
-		if tr.ReviewPipelineID != "" {
-			history.pipelineIDs[tr.ReviewPipelineID] = true
-		}
-		if tr.ReviewBudgetExhausted {
-			history.exhausted = tr
-		}
-		if tr.ReviewPipelineID == "" || len(tr.ReviewFeedbackIDs) > 0 {
-			history.revisions++
-			if last := history.latestRevision; last == nil || tr.CreatedAt.After(last.CreatedAt) ||
-				(tr.CreatedAt.Equal(last.CreatedAt) && tr.ID > last.ID) {
-				history.latestRevision = tr
-			}
+		if req.FailedPipeline != nil && req.FailedPipeline.ID == tr.ReviewPipelineID {
+			req.FailedPipeline = nil
 		}
 	}
-	return history, nil
+	req.Comments = slices.DeleteFunc(slices.Clone(req.Comments), func(c reviewpoller.ClassifiedComment) bool {
+		return processed[c.ID]
+	})
+	return req, false, nil
 }
 
-func (r *Reconciler) recheckReviewSource(ctx context.Context, req reviewpoller.FollowUpRequest) (scm.Backend, *scm.PullRequest, bool, error) {
-	backend, err := r.scmFor(req.PRURL)
-	if err != nil {
-		return nil, nil, true, err
-	}
+func reviewSource(ctx context.Context, backend scm.Backend, req reviewpoller.FollowUpRequest) (*scm.PullRequest, bool, error) {
 	status, err := backend.GetPullRequestStatus(ctx, req.PRURL)
 	if err != nil {
-		return nil, nil, true, fmt.Errorf("rechecking merge request: %w", err)
+		return nil, true, fmt.Errorf("rechecking merge request: %w", err)
 	}
 	if status.State != "open" {
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 	if status.BranchName == "" || status.SourceRepoURL == "" {
-		return nil, nil, true, fmt.Errorf("merge request source is unavailable at dispatch")
+		return nil, true, fmt.Errorf("merge request source is unavailable at dispatch")
 	}
 	if status.BranchName != req.BranchName || repositoryIdentity(status.SourceRepoURL) != repositoryIdentity(req.SourceRepoURL) {
-		return nil, nil, false, fmt.Errorf("merge request source changed before dispatch")
+		return nil, false, fmt.Errorf("merge request source changed before dispatch")
 	}
 	if req.EngineName == command.Name && status.HeadSHA == "" {
-		return nil, nil, true, fmt.Errorf("merge request head commit is unavailable at dispatch")
+		return nil, true, fmt.Errorf("merge request head commit is unavailable at dispatch")
 	}
-	return backend, status, false, nil
+	return status, false, nil
 }
 
-func (r *Reconciler) reviewActive(prURL string) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, tr := range r.taskRuns {
-		if tr.ReviewPRURL == prURL && !tr.IsTerminal() {
-			return true
-		}
+func (r *Reconciler) recoverReviewClaims(ctx context.Context) {
+	runs, err := r.taskRunStore.List(ctx)
+	if err != nil {
+		r.logger.WarnContext(ctx, "could not read pending review claims", "error", err)
+		return
 	}
-	return false
-}
-
-func (r *Reconciler) adoptQueuedReview(ctx context.Context, tr *taskrun.TaskRun) error {
-	if tracked := r.trackedReviewRun(tr); tracked != tr {
-		return r.taskRunStore.Save(ctx, tracked)
-	}
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		return err
-	}
-	err := r.taskRunStore.Save(ctx, tr)
-	if r.adoptTaskRun(tr) {
-		metrics.ActiveJobs.Inc()
-		metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
-		if r.engineEmitsStream(tr.CurrentEngine) {
-			r.startStreamReader(ctx, tr)
-		}
-	}
-	r.queueReviewBudgetNotice(tr)
-	return err
-}
-
-func (r *Reconciler) reviewRevisionLimit(engineName string) int {
-	cfg := r.config.ReviewResponse
-	if limit := cfg.MaxFollowUpJobsByEngine[engineName]; limit > 0 {
-		return limit
-	}
-	if cfg.MaxFollowUpJobs > 0 {
-		return cfg.MaxFollowUpJobs
-	}
-	return 3
-}
-
-func (r *Reconciler) queueReviewBudgetNotice(tr *taskrun.TaskRun) {
-	if tr.ReviewBudgetExhausted && (!tr.ReviewBudgetMRNotified || !tr.ReviewBudgetTicketNotified) {
-		r.reviewBudgetNotices[tr.ID] = tr
-	}
-}
-
-func (r *Reconciler) trackedReviewRun(tr *taskrun.TaskRun) *taskrun.TaskRun {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if tracked := r.taskRuns[tr.IdempotencyKey]; tracked != nil && tracked.ID == tr.ID {
-		return tracked
-	}
-	return tr
-}
-
-func (r *Reconciler) retryReviewBudgetNotices(ctx context.Context) {
-	for id, queued := range r.reviewBudgetNotices {
-		tr := r.trackedReviewRun(queued)
-		if err := r.notifyReviewBudget(ctx, tr); err != nil {
-			r.logger.WarnContext(ctx, "could not deliver revision budget notice", "task_run_id", id, "error", err)
+	for _, tr := range runs {
+		if tr.ReviewPRURL == "" || tr.State != taskrun.StateQueued || tr.JobName == "" {
 			continue
 		}
-		delete(r.reviewBudgetNotices, id)
+		if err := r.recoverReviewClaim(ctx, tr); err != nil {
+			r.logger.WarnContext(ctx, "could not recover review claim", "task_run_id", tr.ID, "error", err)
+		}
 	}
 }
 
-func (r *Reconciler) notifyReviewBudget(ctx context.Context, tr *taskrun.TaskRun) error {
-	var mrErr, ticketErr error
-	if !tr.ReviewBudgetMRNotified {
-		backend, err := r.scmFor(tr.ReviewPRURL)
-		if err == nil {
-			err = backend.ReplyToComment(ctx, tr.ReviewPRURL, "", "", reviewBudgetNotice)
-		}
-		if err != nil {
-			mrErr = fmt.Errorf("posting merge request revision budget notice: %w", err)
-		} else {
-			tr.ReviewBudgetMRNotified = true
+func (r *Reconciler) recoverReviewClaim(ctx context.Context, tr *taskrun.TaskRun) error {
+	exists, err := r.jobExists(ctx, tr.JobName)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return r.resolveReviewClaim(ctx, tr, true, false)
+	}
+	if tr.ReviewLaunchDeadline == nil {
+		return r.resolveReviewClaim(ctx, tr, false, false)
+	}
+	// Kubernetes can still finish a submission after the client's deadline.
+	if time.Now().Before(tr.ReviewLaunchDeadline.Add(reviewCreateRecoveryGrace)) {
+		return nil
+	}
+	current, err := r.taskRunStore.Get(ctx, tr.ID)
+	if err != nil {
+		return err
+	}
+	return r.resolveReviewClaim(ctx, current, false, !current.ReviewSubmissionStarted)
+}
+
+func (r *Reconciler) retireMissingReviewJob(ctx context.Context, tr *taskrun.TaskRun) error {
+	resolved, err := r.taskRunStore.ResolveReviewClaim(ctx, tr.ID, taskrun.StateRunning, taskrun.StateFailed, false)
+	if err != nil {
+		return err
+	}
+	if resolved != nil {
+		r.queueReviewBudgetNotice(resolved)
+	}
+	r.mu.Lock()
+	active := r.taskRuns[tr.IdempotencyKey]
+	if active != nil && active.State == taskrun.StateRunning {
+		_ = active.Transition(taskrun.StateFailed)
+		metrics.ActiveJobs.Dec()
+	}
+	r.mu.Unlock()
+	r.cancelStreamReader(tr.ID)
+	return nil
+}
+
+func (r *Reconciler) resolveReviewClaim(ctx context.Context, tr *taskrun.TaskRun, started, released bool) error {
+	state := taskrun.StateFailed
+	if started {
+		state = taskrun.StateRunning
+	}
+	resolved, err := r.taskRunStore.ResolveReviewClaim(ctx, tr.ID, taskrun.StateQueued, state, released)
+	if err != nil || resolved == nil {
+		return err
+	}
+	r.queueReviewBudgetNotice(resolved)
+	if started && r.adoptTaskRun(resolved) {
+		metrics.ActiveJobs.Inc()
+		metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
+		if r.engineEmitsStream(resolved.CurrentEngine) {
+			r.startStreamReader(ctx, resolved)
 		}
 	}
-	if !tr.ReviewBudgetTicketNotified && r.ticketing != nil {
-		err := r.ticketing.AddComment(ctx, tr.ParentTicketID, reviewBudgetNotice+"\n\n"+tr.ReviewPRURL)
-		if err != nil {
-			ticketErr = fmt.Errorf("posting ticket revision budget notice: %w", err)
-		} else {
-			tr.ReviewBudgetTicketNotified = true
-		}
-	}
-	return errors.Join(mrErr, ticketErr, r.taskRunStore.Save(ctx, tr))
+	return nil
 }

@@ -285,12 +285,6 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	for name, limit := range c.ReviewResponse.MaxFollowUpJobsByEngine {
-		if strings.TrimSpace(name) == "" || limit < 1 {
-			return fmt.Errorf("review_response.max_follow_up_jobs_by_engine requires an engine name and a positive limit, got %q: %d", name, limit)
-		}
-	}
-
 	for i, pat := range c.ReviewResponse.IgnoreSummaryAuthors {
 		if strings.TrimSpace(pat) == "" {
 			return fmt.Errorf("review_response.ignore_summary_authors[%d] must not be blank", i)

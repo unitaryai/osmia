@@ -65,8 +65,6 @@ type ReviewResponseConfig struct {
 	BotAuthors []string `yaml:"bot_authors"`
 	// MaxFollowUpJobs is the default per-PR revision budget. Default: 3.
 	MaxFollowUpJobs int `yaml:"max_follow_up_jobs"`
-	// MaxFollowUpJobsByEngine overrides the per-PR revision budget for the originating engine.
-	MaxFollowUpJobsByEngine map[string]int `yaml:"max_follow_up_jobs_by_engine,omitempty"`
 	// ReplyToComments causes Osmia to reply to actionable comments
 	// acknowledging that it is addressing them. Default: true.
 	ReplyToComments bool `yaml:"reply_to_comments"`

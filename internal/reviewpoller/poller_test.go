@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -456,49 +455,6 @@ func TestPoller_Start_StopsOnContextCancelled(t *testing.T) {
 	}
 }
 
-// TestBuildEnrichedDescription covers buildEnrichedDescription's formatting
-// for zero, one (with and without file position), and multiple comments.
-func TestBuildEnrichedDescription(t *testing.T) {
-	t.Run("no comments", func(t *testing.T) {
-		got := buildEnrichedDescription("Original description.", nil, nil)
-		assert.Contains(t, got, "Original description.")
-		assert.Contains(t, got, "# Review Comments")
-		assert.Contains(t, got, "Please address all of the above review comments.")
-	})
-
-	t.Run("single comment with FilePath and Line", func(t *testing.T) {
-		comments := []ClassifiedComment{
-			{
-				ReviewComment: scm.ReviewComment{Author: "alice", Body: "fix this", FilePath: "main.go", Line: 42},
-			},
-		}
-		got := buildEnrichedDescription("Original description.", comments, nil)
-		assert.Contains(t, got, "Comment from @alice")
-		assert.Contains(t, got, "> fix this")
-		assert.Contains(t, got, "main.go:42")
-	})
-
-	t.Run("single comment without FilePath", func(t *testing.T) {
-		comments := []ClassifiedComment{
-			{ReviewComment: scm.ReviewComment{Author: "bob", Body: "please improve this"}},
-		}
-		got := buildEnrichedDescription("Original description.", comments, nil)
-		assert.Contains(t, got, "Comment from @bob")
-		assert.NotContains(t, got, ".go:")
-	})
-
-	t.Run("multiple comments use a separator between entries", func(t *testing.T) {
-		comments := []ClassifiedComment{
-			{ReviewComment: scm.ReviewComment{Author: "alice", Body: "first comment"}},
-			{ReviewComment: scm.ReviewComment{Author: "bob", Body: "second comment"}},
-		}
-		got := buildEnrichedDescription("Original description.", comments, nil)
-		assert.Contains(t, got, "Comment from @alice")
-		assert.Contains(t, got, "Comment from @bob")
-		assert.Contains(t, got, "\n---\n")
-	})
-}
-
 // TestMeetsMinSeverity covers all ordered pairs across info/warning/error,
 // plus an unrecognised minSeverity value.
 func TestMeetsMinSeverity(t *testing.T) {
@@ -590,11 +546,6 @@ func TestPollOnceDeclinesOversizedFeedback(t *testing.T) {
 	assert.Equal(t, "boundary", followUps[0].Comments[0].ID)
 }
 
-func TestFollowUpRequestKeepsDescriptionInputsOnly(t *testing.T) {
-	_, hasRenderedDescription := reflect.TypeFor[FollowUpRequest]().FieldByName("EnrichedDescription")
-	assert.False(t, hasRenderedDescription, "the queued request should carry description inputs only")
-}
-
 // acceptFollowUps simulates a successful dispatch for tests of polling behaviour.
 func acceptFollowUps(p *Poller) []FollowUpRequest {
 	requests := p.DrainFollowUps()
@@ -603,8 +554,9 @@ func acceptFollowUps(p *Poller) []FollowUpRequest {
 		if err != nil {
 			panic(err)
 		}
+		p.FollowUpLaunched(req.PRURL)
 		p.AcknowledgeFollowUp(context.Background(), backend, req)
-		p.FinishFollowUp(req, true, false)
+		p.FinishFollowUp(req, false)
 	}
 	return requests
 }

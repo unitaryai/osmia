@@ -80,6 +80,14 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			continue
 		}
 
+		if tr.State == taskrun.StateQueued {
+			if err := r.recoverReviewClaim(ctx, tr); err != nil {
+				r.logger.WarnContext(ctx, "could not recover review claim", "task_run_id", tr.ID, "error", err)
+				counts.failed++
+			}
+			continue
+		}
+
 		exists, err := r.jobExists(ctx, tr.JobName)
 		switch {
 		case err != nil:
@@ -91,17 +99,13 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			counts.failed++
 			continue
 		case !exists:
-			counts.jobGone++
-			continue
-		}
-
-		if tr.State == taskrun.StateQueued {
-			if err := r.adoptQueuedReview(ctx, tr); err != nil {
-				r.logger.WarnContext(ctx, "could not save recovered review job", "task_run_id", tr.ID, "error", err)
-				counts.failed++
-				continue
+			if tr.ReviewPRURL != "" {
+				if err := r.retireMissingReviewJob(ctx, tr); err != nil {
+					r.logger.WarnContext(ctx, "could not retire missing review job", "task_run_id", tr.ID, "error", err)
+					counts.failed++
+				}
 			}
-			counts.restored++
+			counts.jobGone++
 			continue
 		}
 

@@ -602,6 +602,9 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	// to leave it there.
 	defer r.sweepOrphanedTaskSecrets(ctx)
 	defer r.retryReviewBudgetNotices(ctx)
+	if r.reviewPoller != nil {
+		r.recoverReviewClaims(ctx)
+	}
 
 	// Check concurrent job limit.
 	activeCount := r.activeJobCount()
@@ -632,7 +635,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	if r.reviewPoller != nil {
 		for _, req := range r.reviewPoller.DrainFollowUps() {
 			if activeCount >= maxConcurrent {
-				r.reviewPoller.FinishFollowUp(req, false, true)
+				r.reviewPoller.FinishFollowUp(req, true)
 				continue
 			}
 			if r.processFollowUpTask(ctx, req) {
@@ -956,6 +959,12 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 	}
 
 	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) && tr.ReviewPRURL != "" {
+		if err := r.retireMissingReviewJob(ctx, tr); err != nil {
+			r.logger.WarnContext(ctx, "could not retire missing review job", "task_run_id", tr.ID, "error", err)
+		}
+		return
+	}
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to get job status",
 			"job", jobName,

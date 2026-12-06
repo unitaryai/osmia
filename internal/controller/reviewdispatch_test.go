@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -20,44 +22,78 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
 func TestReconcilerReviewRevisionBudget(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		override map[string]int
-		limit    int
-	}{
-		{name: "defaults to three", limit: 3},
-		{name: "uses the originating engine override", override: map[string]int{"claude-code": 2, "codex": 1}, limit: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.ReviewResponseConfig{MaxFollowUpJobsByEngine: tc.override}
-			fixture := newReviewFixture(t, cfg)
-			for i := 1; i <= tc.limit+2; i++ {
-				fixture.feedback(fmt.Sprintf("fix issue %d", i))
-				fixture.pollAndReconcile()
-				jobs := fixture.jobs()
-				require.Len(t, jobs, min(i, tc.limit))
-				if i <= tc.limit {
-					for _, job := range jobs {
-						if len(job.Status.Conditions) == 0 {
-							fixture.complete(job)
-						}
-					}
-				}
-				if i < tc.limit {
-					assert.Empty(t, fixture.scm.notes)
-				}
-				if i == tc.limit {
-					fixture.restart(cfg)
-				}
+	const limit = 3
+	cfg := config.ReviewResponseConfig{}
+	f := newReviewFixture(t, cfg)
+	for i := 1; i <= limit+2; i++ {
+		f.feedback(fmt.Sprintf("fix issue %d", i))
+		f.pollAndReconcile()
+		jobs := f.jobs()
+		require.Len(t, jobs, min(i, limit))
+		for _, job := range jobs {
+			if len(job.Status.Conditions) == 0 {
+				f.complete(job)
 			}
-			assert.Equal(t, []string{reviewBudgetNotice}, fixture.scm.notes)
-			assert.Equal(t, 1, countBudgetNotices(fixture.ticketing.comments["T-1"]))
-		})
+		}
+		if i == limit {
+			f.restart(cfg)
+		}
 	}
+	assert.Len(t, f.scm.notes, 1)
+	assert.Equal(t, 1, countBudgetNotices(f.ticketing.comments["T-1"]))
+}
+
+func TestReconcilerClaimsLastRevisionAcrossSQLiteConnections(t *testing.T) {
+	cfg := config.ReviewResponseConfig{MaxFollowUpJobs: 1}
+	first := newReviewFixture(t, cfg)
+	path := filepath.Join(t.TempDir(), "revisions.db")
+	a, err := taskrun.NewSQLiteStore(first.ctx, path, testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = a.Close() })
+	b, err := taskrun.NewSQLiteStore(first.ctx, path, testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Close() })
+	origin, err := first.store.Get(first.ctx, "origin")
+	require.NoError(t, err)
+	require.NoError(t, a.Save(first.ctx, origin))
+	first.store = a
+	first.restart(cfg)
+	second := newReviewFixture(t, cfg)
+	second.store, second.client = b, first.client
+	second.restart(cfg)
+	first.feedback("fix the first issue")
+	second.feedback("fix the second issue")
+	second.scm.comments[0].ID = "other-comment"
+	first.poller.PollOnce(first.ctx)
+	second.poller.PollOnce(second.ctx)
+	firstRequest := first.poller.DrainFollowUps()[0]
+	secondRequest := second.poller.DrainFollowUps()[0]
+
+	preparing, resume := make(chan struct{}), make(chan struct{})
+	first.reconciler.sessionStore = reviewPreparation{prepare: func() {
+		close(preparing)
+		<-resume
+	}}
+	done := make(chan bool, 1)
+	go func() { done <- first.reconciler.processFollowUpTask(first.ctx, firstRequest) }()
+	select {
+	case <-preparing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first dispatch did not reach preparation")
+	}
+	launched := second.reconciler.processFollowUpTask(second.ctx, secondRequest)
+	close(resume)
+	require.True(t, <-done)
+	require.False(t, launched)
+	require.Len(t, first.jobs(), 1)
+	first.complete(first.jobs()[0])
+	second.pollAndReconcile()
+	require.Len(t, first.jobs(), 1)
 }
 
 func TestReconcilerSerialisesRevisionsAndKeepsFeedback(t *testing.T) {
@@ -84,7 +120,7 @@ func TestReconcilerSerialisesRevisionsAndKeepsFeedback(t *testing.T) {
 	assert.NotContains(t, fixture.engine.lastTask.Description, "fix the first issue")
 }
 
-func TestReconcilerRecoversRevisionAfterLostCreateResponse(t *testing.T) {
+func TestReconcilerAdoptsJobOnAlreadyExists(t *testing.T) {
 	fixture := newReviewFixture(t, config.ReviewResponseConfig{})
 	first := true
 	fixture.client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -96,13 +132,21 @@ func TestReconcilerRecoversRevisionAfterLostCreateResponse(t *testing.T) {
 		job := create.GetObject().(*batchv1.Job)
 		err := fixture.client.Tracker().Create(create.GetResource(), job.DeepCopy(), create.GetNamespace())
 		require.NoError(t, err)
-		return true, nil, errors.New("create response lost")
+		return true, nil, apierrors.NewAlreadyExists(create.GetResource().GroupResource(), job.Name)
 	})
 
 	fixture.feedback("fix the first issue")
 	fixture.pollAndReconcile()
 	jobs := fixture.jobs()
 	require.Len(t, jobs, 1)
+	runs, err := fixture.store.List(fixture.ctx)
+	require.NoError(t, err)
+	for _, tr := range runs {
+		if tr.ReviewPRURL != "" {
+			assert.Equal(t, taskrun.StateRunning, tr.State)
+			assert.Equal(t, jobs[0].Name, tr.JobName)
+		}
+	}
 	fixture.feedback("fix the next issue")
 	fixture.pollAndReconcile()
 	require.Len(t, fixture.jobs(), 1)
@@ -140,6 +184,89 @@ func TestReconcilerRechecksMergeRequestBeforeRevision(t *testing.T) {
 	}
 }
 
+func TestReconcilerRetainsSlotForAnUnconfirmedJobThatDisappeared(t *testing.T) {
+	cfg := config.ReviewResponseConfig{MaxFollowUpJobs: 1}
+	f := newReviewFixture(t, cfg)
+	f.client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		create := action.(k8stesting.CreateAction)
+		job := create.GetObject().(*batchv1.Job)
+		require.NoError(t, f.client.Tracker().Create(create.GetResource(), job, create.GetNamespace()))
+		require.NoError(t, f.client.Tracker().Delete(create.GetResource(), create.GetNamespace(), job.Name))
+		return true, nil, errors.New("create response lost")
+	})
+	f.feedback("fix the first issue")
+	f.pollAndReconcile()
+	runs, err := f.store.List(f.ctx)
+	require.NoError(t, err)
+	for _, tr := range runs {
+		if tr.ReviewPRURL != "" {
+			expired := time.Now().Add(-time.Minute)
+			tr.ReviewLaunchDeadline = &expired
+			require.NoError(t, f.store.Save(f.ctx, tr))
+		}
+	}
+	f.restart(cfg)
+	f.feedback("fix the next issue")
+	f.pollAndReconcile()
+	creates := 0
+	for _, action := range f.client.Actions() {
+		if action.Matches("create", "jobs") {
+			creates++
+		}
+	}
+	assert.Equal(t, 1, creates)
+	assert.Len(t, f.scm.notes, 1)
+}
+
+func TestReconcilerRecordsLaunchBeforeAcknowledging(t *testing.T) {
+	cfg := config.ReviewResponseConfig{FixFailedPipelines: true, ReplyToComments: true}
+	f := newReviewFixture(t, cfg)
+	f.feedback("fix the first issue")
+	f.scm.onReply = func() {
+		f.scm.pipeline = &scm.Pipeline{ID: "new-failure", Status: scm.PipelineFailed, FailedAt: time.Now()}
+		f.scm.onReply = nil
+	}
+	f.pollAndReconcile()
+	require.Len(t, f.jobs(), 1)
+	f.complete(f.jobs()[0])
+	f.pollAndReconcile()
+	require.Len(t, f.jobs(), 2)
+}
+
+type reviewPreparation struct {
+	engine.SessionStore
+	prepare func()
+}
+
+func (s reviewPreparation) Prepare(context.Context, string) error {
+	s.prepare()
+	return nil
+}
+
+func TestReconcilerRechecksReviewAfterPreparation(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		cfg := config.ReviewResponseConfig{MaxFollowUpJobs: 1}
+		f := newReviewFixture(t, cfg)
+		f.scm.status.HeadSHA = "first"
+		f.feedback("fix the issue")
+		f.reconciler.sessionStore = reviewPreparation{prepare: func() {
+			if closed {
+				f.scm.status.State = "closed"
+			} else {
+				f.scm.status.HeadSHA = "next"
+			}
+		}}
+		f.pollAndReconcile()
+		require.Len(t, f.jobs(), 0)
+		if !closed {
+			f.reconciler.sessionStore = nil
+			f.pollAndReconcile()
+			require.Len(t, f.jobs(), 1)
+			assert.Empty(t, f.engine.lastTask.ReviewHeadSHA)
+		}
+	}
+}
+
 func TestReconcilerLeavesRunningRevisionWhenMergeRequestCloses(t *testing.T) {
 	fixture := newReviewFixture(t, config.ReviewResponseConfig{})
 	fixture.feedback("fix the first issue")
@@ -173,7 +300,7 @@ func TestReconcilerFailedCIDoesNotSpendRevision(t *testing.T) {
 type reviewFixture struct {
 	t          *testing.T
 	ctx        context.Context
-	store      *taskrun.MemoryStore
+	store      taskrun.TaskRunStore
 	scm        *commandReviewSCM
 	client     *fake.Clientset
 	ticketing  *mockTicketing

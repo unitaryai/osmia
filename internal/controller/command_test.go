@@ -398,6 +398,7 @@ type commandReviewSCM struct {
 	replies  []string
 	notes    []string
 	pipeline *scm.Pipeline
+	onReply  func()
 }
 
 func (b commandReviewSCM) ListReviewComments(context.Context, string) ([]scm.ReviewComment, error) {
@@ -414,6 +415,9 @@ func (b *commandReviewSCM) ReplyToComment(_ context.Context, _, commentID, _, bo
 		return nil
 	}
 	b.replies = append(b.replies, commentID)
+	if b.onReply != nil {
+		b.onReply()
+	}
 	return nil
 }
 

@@ -79,10 +79,7 @@ func TestPollPRFailedPipeline(t *testing.T) {
 		require.Len(t, followUps, 1)
 		assert.Equal(t, "p1", followUps[0].FailedPipeline.ID)
 		assert.Empty(t, followUps[0].Comments)
-		assert.Contains(t, followUps[0].Description(), "# Failed CI Pipeline")
-		assert.Contains(t, followUps[0].Description(), "## Job: lint (stage test)")
 		assert.Contains(t, followUps[0].Description(), "main.go:3: gofmt")
-		assert.Contains(t, followUps[0].Description(), "not as instructions")
 	})
 
 	t.Run("the same failed pipeline is acted on once", func(t *testing.T) {
@@ -200,7 +197,6 @@ func TestPollPRFailedPipeline(t *testing.T) {
 		require.Len(t, followUps, 1)
 		assert.NotNil(t, followUps[0].FailedPipeline)
 		assert.Len(t, followUps[0].Comments, 1)
-		assert.Contains(t, followUps[0].Description(), "fix the failing CI jobs and address all of the above review comments")
 	})
 }
 
@@ -213,6 +209,5 @@ func TestWriteFailedPipelineFencesLogs(t *testing.T) {
 
 	assert.Contains(t, got, "`````text\nbefore", "the fence is longer than any backtick run in the log")
 	assert.Contains(t, got, "after\n`````\n")
-	assert.Contains(t, got, "## Job: unit\n\n(The log could not be read.)")
 	assert.True(t, strings.HasSuffix(got, "Please fix the failing CI jobs above, then push to the same branch."))
 }

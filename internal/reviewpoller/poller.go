@@ -155,7 +155,7 @@ func (p *Poller) DrainFollowUps() []FollowUpRequest {
 
 // FinishFollowUp releases the reservation and consumes feedback handed to a job
 // or permanently declined. A retry leaves the feedback eligible for the next poll.
-func (p *Poller) FinishFollowUp(req FollowUpRequest, launched, retry bool) {
+func (p *Poller) FinishFollowUp(req FollowUpRequest, retry bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pr := p.tracked[req.PRURL]
@@ -170,10 +170,16 @@ func (p *Poller) FinishFollowUp(req FollowUpRequest, launched, retry bool) {
 			pr.HandledPipelineID = req.FailedPipeline.ID
 		}
 	}
-	if launched {
+	pr.pending = false
+}
+
+// FollowUpLaunched records the launch before acknowledgements can block.
+func (p *Poller) FollowUpLaunched(prURL string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pr := p.tracked[prURL]; pr != nil {
 		pr.LastFollowUpAt = time.Now()
 	}
-	pr.pending = false
 }
 
 // AcknowledgeFollowUp replies to the comments delivered to a job.
@@ -557,9 +563,7 @@ func buildEnrichedDescription(originalDescription string, comments []ClassifiedC
 	if pipeline != nil {
 		writeFailedPipeline(&sb, pipeline)
 	}
-	// A request always has comments or a pipeline; with neither, keep the
-	// comments heading so the description still reads as a review follow-up.
-	if len(comments) > 0 || pipeline == nil {
+	if len(comments) > 0 {
 		writeReviewComments(&sb, comments)
 	}
 

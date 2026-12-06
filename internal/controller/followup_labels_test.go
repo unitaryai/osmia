@@ -56,11 +56,12 @@ func TestReviewFollowUpKeepsOriginalProfileLabelsAfterRecovery(t *testing.T) {
 	poller.PollOnce(ctx)
 	requests := poller.DrainFollowUps()
 	require.Len(t, requests, 1)
-	assert.Equal(t, wantLabels, eng.lastTask.Labels, "preflight uses the original profile without a ticket cache")
+	assert.Equal(t, wantLabels, requests[0].Labels)
+	assert.Zero(t, eng.buildCalled)
 
 	recovered.ticketCache[ticket.ID] = ticket
 	recovered.processFollowUpTask(ctx, requests[0])
-	require.Equal(t, 2, eng.buildCalled)
+	require.Equal(t, 1, eng.buildCalled)
 	assert.Equal(t, "feature/widget", eng.lastTask.PriorBranchName)
 	assert.Equal(t, wantLabels, eng.lastTask.Labels, "dispatch uses the verified profile after the cache changes")
 }

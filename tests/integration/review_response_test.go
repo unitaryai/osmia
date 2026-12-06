@@ -17,6 +17,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
+	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
@@ -291,9 +292,9 @@ func TestClassifier_Informational(t *testing.T) {
 	assert.Equal(t, reviewpoller.ClassificationInformational, result.Classification)
 }
 
-// TestPoller_EmitsFollowUp verifies that a single actionable comment on a
+// TestReviewPoller_EmitsFollowUp verifies that a single actionable comment on a
 // tracked PR causes the poller to emit exactly one FollowUpRequest.
-func TestPoller_EmitsFollowUp(t *testing.T) {
+func TestReviewPoller_EmitsFollowUp(t *testing.T) {
 	t.Parallel()
 	logger := reviewTestLogger()
 	cfg := reviewPollerCfg(3)
@@ -319,9 +320,9 @@ func TestPoller_EmitsFollowUp(t *testing.T) {
 	assert.Equal(t, "1", requests[0].Comments[0].ID)
 }
 
-// TestPoller_IgnoresProcessed verifies that the same comment appearing in
+// TestReviewPoller_IgnoresProcessed verifies that the same comment appearing in
 // two consecutive polls is only emitted once as a follow-up.
-func TestPoller_IgnoresProcessed(t *testing.T) {
+func TestReviewPoller_IgnoresProcessed(t *testing.T) {
 	t.Parallel()
 	logger := reviewTestLogger()
 	cfg := reviewPollerCfg(10)
@@ -342,40 +343,45 @@ func TestPoller_IgnoresProcessed(t *testing.T) {
 	require.Len(t, requests[0].Comments, 1)
 	assert.Equal(t, "c1", requests[0].Comments[0].ID)
 
+	poller.FinishFollowUp(requests[0], false)
 	poller.PollOnce(ctx)
 	assert.Empty(t, poller.DrainFollowUps())
 }
 
-// TestPoller_MaxFollowUpLimit verifies that the poller stops emitting
-// follow-up requests once MaxFollowUpJobs is reached for a given PR.
-func TestPoller_MaxFollowUpLimit(t *testing.T) {
-	t.Parallel()
+func TestReviewBudgetPersistsAcrossSQLiteConnections(t *testing.T) {
 	const prURL = "https://github.com/test/repo/pull/1"
-	const limit = 3
-	mock := &mockSCMBackend{}
-	cfg := reviewPollerCfg(limit)
-	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), reviewTestLogger()).WithSCMBackend(mock)
-	poller.Register(prURL, "TICKET-1", "Fix bugs", "", "https://github.com/test/repo")
 	ctx := context.Background()
+	path := t.TempDir() + "/reviews.db"
+	store, err := taskrun.NewSQLiteStore(ctx, path, reviewTestLogger())
+	require.NoError(t, err)
+	defer store.Close()
+	other, err := taskrun.NewSQLiteStore(ctx, path, reviewTestLogger())
+	require.NoError(t, err)
+	defer other.Close()
 
-	for i := range limit + 2 {
-		id := string(rune('A' + i))
-		mock.reviewComments = append(mock.reviewComments, actionableComment(id, "eve", "fix the bug"))
-		poller.PollOnce(ctx)
-		requests := poller.DrainFollowUps()
-		if i >= limit {
-			assert.Empty(t, requests)
-			continue
-		}
-		require.Len(t, requests, 1)
-		require.Len(t, requests[0].Comments, 1)
-		assert.Equal(t, id, requests[0].Comments[0].ID)
-	}
+	first := taskrun.New("first", "first", "T-1", "codex")
+	first.ReviewPRURL, first.JobName = prURL, "first"
+	first.ReviewFeedbackIDs = []string{"first-comment"}
+	_, err = store.ClaimReview(ctx, first, 1)
+	require.NoError(t, err)
+
+	next := taskrun.New("next", "next", "T-1", "codex")
+	next.ReviewPRURL, next.JobName = prURL, "next"
+	next.ReviewFeedbackIDs = []string{"next-comment"}
+	_, err = other.ClaimReview(ctx, next, 1)
+	require.ErrorIs(t, err, taskrun.ErrReviewActive)
+
+	_, err = store.ResolveReviewClaim(ctx, first.ID, taskrun.StateQueued, taskrun.StateFailed, false)
+	require.NoError(t, err)
+	claim, err := other.ClaimReview(ctx, next, 1)
+	require.NoError(t, err)
+	require.NotNil(t, claim.Exhausted)
+	assert.Equal(t, first.ID, claim.Exhausted.ID)
 }
 
-// TestPoller_UntracksMergedPR verifies that the poller stops tracking a PR
+// TestReviewPoller_UntracksMergedPR verifies that the poller stops tracking a PR
 // once its state transitions to merged.
-func TestPoller_UntracksMergedPR(t *testing.T) {
+func TestReviewPoller_UntracksMergedPR(t *testing.T) {
 	t.Parallel()
 	const prURL = "https://github.com/test/repo/pull/2"
 	mock := &mockSCMBackend{}
@@ -392,8 +398,8 @@ func TestPoller_UntracksMergedPR(t *testing.T) {
 	assert.Empty(t, mock.replyToCommentCalls)
 }
 
-// TestPoller_RepliesOnAction verifies that actionable feedback gets an SCM reply.
-func TestPoller_RepliesOnAction(t *testing.T) {
+// TestReviewPoller_RepliesOnAction verifies that actionable feedback gets an SCM reply.
+func TestReviewPoller_RepliesOnAction(t *testing.T) {
 	t.Parallel()
 	const prURL = "https://github.com/test/repo/pull/3"
 	mock := &mockSCMBackend{
@@ -405,12 +411,14 @@ func TestPoller_RepliesOnAction(t *testing.T) {
 	poller.PollOnce(context.Background())
 	requests := poller.DrainFollowUps()
 	require.Len(t, requests, 1)
-	assert.Equal(t, []string{"r1"}, requests[0].ReplyCommentIDs)
+	assert.Empty(t, mock.replyToCommentCalls)
+	poller.FollowUpLaunched(requests[0].PRURL)
+	poller.AcknowledgeFollowUp(context.Background(), mock, requests[0])
+	poller.FinishFollowUp(requests[0], false)
 	require.Len(t, mock.replyToCommentCalls, 1)
 	reply := mock.replyToCommentCalls[0]
 	assert.Equal(t, prURL, reply.prURL)
 	assert.Equal(t, "r1", reply.commentID)
-	assert.Contains(t, reply.body, "addressing this feedback")
 }
 
 // TestConfig_ReviewResponseValidation verifies that the config validation

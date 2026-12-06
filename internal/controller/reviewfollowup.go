@@ -37,9 +37,6 @@ func (r *Reconciler) validateReviewFollowUp(ctx context.Context, req *reviewpoll
 			errors.Is(err, errReviewStoreUnavailable), err
 	}
 
-	if _, _, err := r.buildReviewFollowUp(ctx, verified); err != nil {
-		return false, err
-	}
 	*req = verified
 	return false, nil
 }

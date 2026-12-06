@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	_ "modernc.org/sqlite" // Pure Go SQLite driver.
@@ -43,7 +44,11 @@ type SQLiteStore struct {
 // runs auto-migration to ensure the task_runs table exists. Use ":memory:"
 // for an in-memory database (useful for tests).
 func NewSQLiteStore(ctx context.Context, path string, logger *slog.Logger) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite", path)
+	dsn := url.URL{Scheme: "file", Path: path, OmitHost: true, RawQuery: "_txlock=immediate"}
+	if path == ":memory:" {
+		dsn.Path, dsn.Opaque = "", ":memory:"
+	}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("opening sqlite database: %w", err)
 	}
@@ -83,6 +88,7 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		createTaskRunsIdempotencyIdx,
 		createTaskRunsTicketIdx,
 		createTaskRunsStateIdx,
+		createReviewNoticesTable,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -94,6 +100,13 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 
 // Save persists a TaskRun by upserting its row, keyed by ID.
 func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
+	return saveTaskRun(ctx, s.db, tr)
+}
+
+func saveTaskRun(ctx context.Context, executor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, tr *TaskRun,
+) error {
 	if tr == nil {
 		return fmt.Errorf("cannot save nil task run")
 	}
@@ -103,7 +116,7 @@ func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
 		return fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
 	}
 
-	_, err = s.db.ExecContext(ctx,
+	_, err = executor.ExecContext(ctx,
 		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET

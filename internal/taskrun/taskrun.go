@@ -141,6 +141,16 @@ type TaskRun struct {
 	ReviewFeedbackIDs []string `json:"review_feedback_ids,omitempty"`
 	// ReviewPipelineID identifies any failed pipeline delivered with the run.
 	ReviewPipelineID string `json:"review_pipeline_id,omitempty"`
+	// ReviewHeadSHA pins the claim to the merge request's source commit.
+	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
+	// ReviewSubmissionStarted marks a claim that may have reached Kubernetes.
+	ReviewSubmissionStarted bool `json:"review_submission_started,omitempty"`
+	// ReviewLaunchDeadline bounds a revision claim's Kubernetes submission.
+	ReviewLaunchDeadline *time.Time `json:"review_launch_deadline,omitempty"`
+	// ReviewLaunchedAt is when Osmia confirmed Kubernetes accepted the Job.
+	ReviewLaunchedAt *time.Time `json:"review_launched_at,omitempty"`
+	// ReviewClaimReleased marks a claim abandoned before any Job could start.
+	ReviewClaimReleased bool `json:"review_claim_released,omitempty"`
 	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
 	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
 	// ReviewBudgetMRNotified and ReviewBudgetTicketNotified record successful budget notices.

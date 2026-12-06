@@ -91,7 +91,7 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 
 	for _, tr := range runs {
 		if tr.ReviewPRURL != "" {
-			if tr.State == taskrun.StateQueued {
+			if tr.State == taskrun.StateQueued || tr.ReviewClaimReleased {
 				continue
 			}
 			prURL := tr.ReviewPRURL
@@ -139,6 +139,9 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 		}
 		if last := lastFollowUp[prURL]; last != nil {
 			pr.LastFollowUpAt = last.CreatedAt
+			if last.ReviewLaunchedAt != nil {
+				pr.LastFollowUpAt = *last.ReviewLaunchedAt
+			}
 			pr.HandledPipelineID = last.ReviewPipelineID
 		}
 		restored = append(restored, pr)

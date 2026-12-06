@@ -15,6 +15,18 @@ type TaskRunStore interface {
 	// Save persists a TaskRun, creating or updating it by ID.
 	Save(ctx context.Context, tr *TaskRun) error
 
+	// ClaimReview atomically checks the MR's active run and budget and saves the claim.
+	ClaimReview(ctx context.Context, run *TaskRun, limit int) (ReviewClaim, error)
+
+	// BeginReviewSubmission records that an unresolved claim may reach Kubernetes.
+	BeginReviewSubmission(ctx context.Context, id string) (bool, error)
+
+	// ResolveReviewClaim changes the state of a review claim if it still matches from.
+	ResolveReviewClaim(ctx context.Context, id string, from, state State, released bool) (*TaskRun, error)
+
+	// DeliverReviewNotice persists pending and delivered states around a post.
+	DeliverReviewNotice(ctx context.Context, prURL, destination string, delivered bool, post func(context.Context) error) error
+
 	// Get retrieves a TaskRun by its unique ID. Returns an error if the
 	// TaskRun does not exist.
 	Get(ctx context.Context, id string) (*TaskRun, error)
@@ -28,14 +40,17 @@ type TaskRunStore interface {
 
 // MemoryStore is a thread-safe in-memory implementation of TaskRunStore.
 type MemoryStore struct {
-	mu    sync.RWMutex
-	store map[string]*TaskRun
+	mu       sync.RWMutex
+	store    map[string]*TaskRun
+	noticeMu sync.Mutex
+	notices  map[[2]string]bool
 }
 
 // NewMemoryStore creates a new MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		store: make(map[string]*TaskRun),
+		store:   make(map[string]*TaskRun),
+		notices: make(map[[2]string]bool),
 	}
 }
 

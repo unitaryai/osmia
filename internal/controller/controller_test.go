@@ -475,6 +475,10 @@ func TestHandleJobComplete(t *testing.T) {
 	assert.Contains(t, tb.markedComplete, "TICKET-1")
 }
 
+// TestHandleJobComplete_AgentReportedFailure reproduces a run seen on
+// sc-49526: the agent could not clone the repository, reported success
+// false and exited cleanly, and the ticket was moved to the completed state
+// as though the work were done.
 func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
 	tb := newMockTicketing(nil)
 	notifier := &spyNotifier{}

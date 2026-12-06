@@ -21,6 +21,7 @@ const defaultApprovalCleanupTimeout = 30 * time.Second
 func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
 	if !r.failWaitingTaskRunLocked(ctx, tr) {
+		// The approval was resolved after the watchdog check; keep that result.
 		r.mu.Unlock()
 		return
 	}

@@ -2969,6 +2969,8 @@ func (r *Reconciler) runNotifyStart(ctx context.Context, ticket ticketing.Ticket
 	return threadRef
 }
 
+// markTicketFailed marks the ticket failed, giving up after the cleanup
+// timeout.
 func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason string) error {
 	if r.ticketing == nil {
 		return nil

@@ -2969,7 +2969,6 @@ func (r *Reconciler) runNotifyStart(ctx context.Context, ticket ticketing.Ticket
 	return threadRef
 }
 
-// markTicketFailed uses the same reason for the ticket and each notification channel.
 func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason string) error {
 	if r.ticketing == nil {
 		return nil
@@ -2983,13 +2982,12 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason stri
 	}
 
 	r.mu.RLock()
-	ticket, ok := r.ticketCache[ticketID]
+	ticket := r.ticketCache[ticketID]
 	r.mu.RUnlock()
-	if !ok {
-		ticket = ticketing.Ticket{ID: ticketID}
-	}
+	ticket.ID = ticketID
 
 	message := fmt.Sprintf("❌ *Osmia failed:* %s\n\n*Reason:* %s", ticketID, reason)
+	// A caller's expired deadline must not suppress failure notifications.
 	for _, n := range r.notifiers {
 		notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		err := n.Notify(notifyCtx, message, ticket, "")

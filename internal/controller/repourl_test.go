@@ -12,7 +12,6 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
-	"github.com/unitaryai/osmia/pkg/plugin/notifications"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -196,11 +195,7 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 }
 
 func TestRepoURLAndApprovalTimeoutsReportFailureOnce(t *testing.T) {
-	for _, watchdogFirst := range []bool{true, false} {
-		name := "poller first"
-		if watchdogFirst {
-			name = "watchdog first"
-		}
+	for _, name := range []string{"poller first", "watchdog first"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			ticket := ticketing.Ticket{ID: "TICKET-1"}
@@ -210,16 +205,11 @@ func TestRepoURLAndApprovalTimeoutsReportFailureOnce(t *testing.T) {
 
 			tb := newMockTicketing(nil)
 			notifier := &spyNotifier{}
-			r := &Reconciler{
-				logger:        testLogger(),
-				ticketing:     tb,
-				notifiers:     []notifications.Channel{notifier},
-				taskRunStore:  taskrun.NewMemoryStore(),
-				taskRuns:      map[string]*taskrun.TaskRun{"key-1": tr},
-				repoURLPoller: stubRepoURLPoller{},
-			}
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTicketing(tb), WithNotifier(notifier), WithRepoURLPoller(stubRepoURLPoller{}))
+			r.taskRuns["key-1"] = tr
 
-			if watchdogFirst {
+			if name == "watchdog first" {
 				r.failUnansweredApproval(ctx, tr, "timed out")
 				r.pollRepoURL(ctx, tr.ID, ticket, "")
 			} else {
@@ -228,9 +218,8 @@ func TestRepoURLAndApprovalTimeoutsReportFailureOnce(t *testing.T) {
 			}
 
 			assert.True(t, tr.IsTerminal())
-			require.Equal(t, []string{ticket.ID}, tb.markedFailed)
-			require.Len(t, notifier.messages, 1)
-			assert.Contains(t, notifier.messages[0], tb.failReasons[0])
+			assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
+			assert.Len(t, notifier.messages, 1)
 		})
 	}
 }

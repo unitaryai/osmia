@@ -20,17 +20,10 @@ const defaultApprovalCleanupTimeout = 30 * time.Second
 // It uses up the retry budget so there is no retry, and frees the concurrency slot.
 func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
-	if tr.State != taskrun.StateNeedsHuman {
-		// The approval was resolved after the watchdog check; keep that result.
+	if !r.failWaitingTaskRunLocked(ctx, tr) {
 		r.mu.Unlock()
 		return
 	}
-	if err := tr.Transition(taskrun.StateFailed); err != nil {
-		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to fail unanswered approval", "task_run_id", tr.ID, "error", err)
-		return
-	}
-	tr.RetryCount = tr.MaxRetries
 	gateType := tr.ApprovalGateType
 	threadRef := tr.NotificationThreadRef
 	r.mu.Unlock()
@@ -54,6 +47,19 @@ func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.Tas
 		"task_run_id", tr.ID,
 		"gate_type", gateType,
 	)
+}
+
+// failWaitingTaskRunLocked lets only the first caller report the failure.
+func (r *Reconciler) failWaitingTaskRunLocked(ctx context.Context, tr *taskrun.TaskRun) bool {
+	if tr.State != taskrun.StateNeedsHuman {
+		return false
+	}
+	if err := tr.Transition(taskrun.StateFailed); err != nil {
+		r.logger.ErrorContext(ctx, "failed to fail waiting task run", "task_run_id", tr.ID, "error", err)
+		return false
+	}
+	tr.RetryCount = tr.MaxRetries
+	return true
 }
 
 // cancelPendingApproval withdraws the approval request, giving up after the

@@ -158,15 +158,8 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 	}
 }
 
-// failRepoURLTaskRun marks the ticket and the TaskRun held at the
-// missing_repo_url gate as failed, and persists the TaskRun so the failure
-// survives a restart.
-//
-// The failure is final: no job ran, and retrying cannot produce a repository
-// URL or make a rejected one allowed. Exhausting the retry budget makes the
-// TaskRun terminal. Otherwise IsTerminal reports it as retryable, so
-// activeJobCount counts it against MaxConcurrentJobs although no job exists,
-// and enough of them stop the controller polling for new tickets.
+// failRepoURLTaskRun releases the concurrency slot held by a run whose repo URL
+// is missing or disallowed.
 func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason string) {
 	r.mu.Lock()
 	var target *taskrun.TaskRun
@@ -176,16 +169,10 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason s
 			break
 		}
 	}
-	if target == nil || target.State != taskrun.StateNeedsHuman {
+	if target == nil || !r.failWaitingTaskRunLocked(ctx, target) {
 		r.mu.Unlock()
 		return
 	}
-	if err := target.Transition(taskrun.StateFailed); err != nil {
-		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to fail repo URL task run", "task_run_id", taskRunID, "error", err)
-		return
-	}
-	target.RetryCount = target.MaxRetries
 	r.mu.Unlock()
 
 	if r.taskRunStore != nil {

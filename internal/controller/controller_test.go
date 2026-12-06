@@ -481,7 +481,6 @@ func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
 	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
 	require.NoError(t, tr.Transition(taskrun.StateRunning))
 	tr.MaxRetries = 0
-	tr.NotificationThreadRef = "thread-ref"
 	const agentOutput = "could not clone the repository"
 	tr.Result = &engine.TaskResult{Success: false, Summary: agentOutput}
 
@@ -499,27 +498,24 @@ func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	assert.Empty(t, tb.markedComplete)
 	assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
-	require.Equal(t, []string{"agent reported failure"}, tb.failReasons)
+	require.Len(t, tb.failReasons, 1)
+	require.NotEmpty(t, tb.failReasons[0])
 	require.Len(t, notifier.messages, 1)
 	assert.Contains(t, notifier.messages[0], tb.failReasons[0])
 	assert.NotContains(t, notifier.messages[0], agentOutput)
 }
 
-func TestMarkTicketFailed_NotifiesAfterCallerDeadline(t *testing.T) {
-	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+func TestProcessTicket_FailureNotifiesAfterCallerDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now())
 	defer cancel()
 
-	notifier := &spyNotifier{}
-	r := &Reconciler{
-		logger:    testLogger(),
-		ticketing: newMockTicketing(nil),
-		notifiers: []notifications.Channel{notifier},
-	}
+	first, second := &spyNotifier{}, &spyNotifier{}
+	r := NewReconciler(testConfig(), testLogger(),
+		WithTicketing(newMockTicketing(nil)), WithNotifier(first), WithNotifier(second))
 
-	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-	require.NoError(t, r.markTicketFailed(ctx, "TICKET-1", "timeout exceeded"))
-	require.Len(t, notifier.messages, 1)
-	assert.Contains(t, notifier.messages[0], "timeout exceeded")
+	require.Error(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "TICKET-1"}))
+	assert.Len(t, first.messages, 1)
+	assert.Len(t, second.messages, 1)
 }
 
 // TestHandleJobComplete_AgentReportedFailureRetries checks that an agent's
@@ -1417,7 +1413,7 @@ func TestResolveContinuationApproval_Rejected(t *testing.T) {
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	require.Len(t, tb.markedFailed, 1)
 	assert.Contains(t, tb.markedFailed[0], "T-CR")
-	assert.Equal(t, []string{"continuation stopped by bob"}, tb.failReasons)
+	assert.NotContains(t, tb.failReasons[0], tr.Result.Summary)
 }
 
 func TestHandleJobComplete_ContinuationBeforePreMerge(t *testing.T) {

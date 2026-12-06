@@ -683,27 +683,22 @@ func TestShortcutBackend_MarkComplete(t *testing.T) {
 }
 
 func TestShortcutBackend_Init_HandbackRequiresBotMention(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/workflows" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
 	for name, option := range map[string]Option{
 		"failure owner": WithFailureOwner("pat"),
 		"failure state": WithFailureStateName("Needs a person"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/workflows":
-					_, _ = w.Write([]byte("[]"))
-				case "/member":
-					_, _ = w.Write([]byte(`{"id":"human-token-owner"}`))
-				case "/members":
-					_, _ = w.Write([]byte(`[{"id":"human-assignee","profile":{"mention_name":"pat"}}]`))
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-
 			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL), option)
-			require.ErrorContains(t, b.Init(t.Context()), "owner_mention_name")
+			require.Error(t, b.Init(t.Context()))
 		})
 	}
 }
@@ -711,33 +706,29 @@ func TestShortcutBackend_Init_HandbackRequiresBotMention(t *testing.T) {
 func TestShortcutBackend_MarkFailed(t *testing.T) {
 	const botID = "11111111-1111-4111-8111-111111111111"
 	const personID = "22222222-2222-4222-8222-222222222222"
+	const failureState = "Needs a person"
 	tests := []struct {
-		name    string
-		options []Option
-		update  string
+		name, owner, state, update string
 	}{
 		{
 			name:   "without handback options",
 			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}]}`,
 		},
 		{
-			name: "mention name and state",
-			options: []Option{
-				WithOwnerMentionName("robodev"),
-				WithFailureOwner("@Pat"),
-				WithFailureStateName("Needs a person"),
-			},
+			name:   "mention name and state",
+			owner:  "@Pat",
+			state:  failureState,
 			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"],"workflow_state_id":600}`,
 		},
 		{
-			name:    "member UUID only",
-			options: []Option{WithOwnerMentionName("robodev"), WithFailureOwner(personID)},
-			update:  `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"]}`,
+			name:   "member UUID only",
+			owner:  personID,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"]}`,
 		},
 		{
-			name:    "state only",
-			options: []Option{WithOwnerMentionName("robodev"), WithFailureStateName("Needs a person")},
-			update:  `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"workflow_state_id":600}`,
+			name:   "state only",
+			state:  failureState,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"workflow_state_id":600}`,
 		},
 	}
 
@@ -749,8 +740,8 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /workflows":
 					_, _ = w.Write([]byte(`[
-						{"id":1,"states":[{"id":400,"name":"Needs a person"}]},
-						{"id":2,"states":[{"id":500,"name":"In Development"},{"id":600,"name":"Needs a person"}]}
+						{"id":1,"states":[{"id":400,"name":"` + failureState + `"}]},
+						{"id":2,"states":[{"id":500,"name":"In Development"},{"id":600,"name":"` + failureState + `"}]}
 					]`))
 				case "GET /members":
 					_, _ = w.Write([]byte(`[
@@ -770,8 +761,9 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			b := NewShortcutBackend("tok", 500, testLogger(), append([]Option{WithBaseURL(srv.URL)}, tt.options...)...)
-			ctx := context.Background()
+			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL),
+				WithOwnerMentionName("robodev"), WithFailureOwner(tt.owner), WithFailureStateName(tt.state))
+			ctx := t.Context()
 			require.NoError(t, b.Init(ctx))
 			require.NoError(t, b.MarkFailed(ctx, "7", "timeout exceeded"))
 

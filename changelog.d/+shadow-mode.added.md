@@ -1,1 +1,1 @@
-Add shadow mode for running agents on real tickets while leaving the ticketing system untouched. SQLite prevents duplicate shadow runs after restarts and keeps agent results for comparison.
+Add shadow mode for running agents on real tickets while leaving the ticketing system untouched. SQLite prevents duplicate shadow runs after restarts and keeps agent results for comparison. A ticket that fails before its run starts (for example, with no repository URL) is recorded once and skipped on later polls.

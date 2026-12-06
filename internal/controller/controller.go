@@ -760,7 +760,9 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 				r.ticketCache[ticket.ID] = ticket
 				r.mu.Unlock()
 			}
-		} else if !shadow && r.repoURLPoller != nil {
+		} else if shadow {
+			return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("no repository URL found in ticket"))
+		} else if r.repoURLPoller != nil {
 			// Start async Slack polling; ProcessTicket returns immediately.
 			// Need engine chain for resumption after the URL arrives.
 			engineChain := r.engineSelector.SelectEngines(ticket)
@@ -783,6 +785,9 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 
 	// Validate guard rails.
 	if err := r.validateGuardRails(ticket); err != nil {
+		if shadow {
+			return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("guard rail violation: %w", err))
+		}
 		r.logger.WarnContext(ctx, "ticket rejected by guard rails",
 			"ticket_id", ticket.ID,
 			"reason", err,
@@ -793,13 +798,13 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	// Select engines using the configured selector (returns ordered fallback chain).
 	engineChain := r.engineSelector.SelectEngines(ticket)
 	if len(engineChain) == 0 {
-		return fmt.Errorf("no registered engines available for ticket %q", ticket.ID)
+		return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("no registered engines available for ticket %q", ticket.ID))
 	}
 
 	engineName := engineChain[0]
 	eng, ok := r.engines[engineName]
 	if !ok {
-		return fmt.Errorf("engine %q not registered", engineName)
+		return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("engine %q not registered", engineName))
 	}
 
 	// Predict cost and auto-reject tasks whose estimate exceeds the budget.
@@ -813,6 +818,9 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		if scoreErr == nil {
 			pred, predErr := r.estimatorPredictor.Predict(ctx, *score, engineName)
 			if predErr == nil && r.estimatorPredictor.ShouldAutoReject(pred) {
+				if shadow {
+					return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("predicted cost exceeds configured maximum"))
+				}
 				r.logger.WarnContext(ctx, "auto-rejecting task: predicted cost exceeds threshold",
 					"ticket_id", ticket.ID,
 					"predicted_cost_high_usd", pred.EstimatedCostHigh,
@@ -1000,6 +1008,9 @@ func (r *Reconciler) validateGuardRails(ticket ticketing.Ticket) error {
 			}
 		}
 		if !matched {
+			if r.config.Shadow {
+				return fmt.Errorf("repository not in allowed list")
+			}
 			return fmt.Errorf("repository %q not in allowed list", ticket.RepoURL)
 		}
 	}

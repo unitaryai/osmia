@@ -141,7 +141,9 @@ func newShadowTaskRun(id string, ticket ticketing.Ticket, engineName string) (*t
 	tr.Shadow = true
 	tr.MaxRetries = 0
 	tr.CurrentEngine = engineName
-	tr.EngineAttempts = []string{engineName}
+	if engineName != "" {
+		tr.EngineAttempts = []string{engineName}
+	}
 	tr.TicketTitle, tr.TicketDescription, tr.RepoURL = ticket.Title, ticket.Description, ticket.RepoURL
 	tr.TicketURL = ticket.ExternalURL
 	tagTaskRun(tr, usecase.NameTicketing)
@@ -149,6 +151,29 @@ func newShadowTaskRun(id string, ticket ticketing.Ticket, engineName string) (*t
 		return nil, err
 	}
 	return tr, nil
+}
+
+func recordIntakeFailure(ctx context.Context, store shadowStore, id string, ticket ticketing.Ticket, failure error) error {
+	if store == nil {
+		return failure
+	}
+	tr, err := newShadowTaskRun(id, ticket, "")
+	if err != nil {
+		return errors.Join(failure, err)
+	}
+	if err := tr.Transition(taskrun.StateFailed); err != nil {
+		return errors.Join(failure, err)
+	}
+	tr.Result = &engine.TaskResult{Summary: failure.Error()}
+	created, err := store.Create(ctx, tr)
+	if err != nil {
+		return fmt.Errorf("recording shadow intake failure (%w): %w", failure, err)
+	}
+	if !created {
+		return nil
+	}
+	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
+	return failure
 }
 
 func ticketCacheKey(tr *taskrun.TaskRun) string {

@@ -73,6 +73,42 @@ func TestShadowTicketOutcome(t *testing.T) {
 	}
 }
 
+func TestShadowIntakeFailureIsReserved(t *testing.T) {
+	ctx := t.Context()
+	ticket := ticketing.Ticket{ID: "42", Title: "Check logs"}
+	backend := &namedShadowTicketing{mockTicketing: newMockTicketing(nil), workspace: "first-workspace"}
+	store := newShadowTestStore(t)
+	k8s := fake.NewSimpleClientset()
+	r := newShadowTestReconciler(backend, store, k8s)
+
+	firstErr := r.ProcessTicket(ctx, ticket)
+	require.ErrorContains(t, firstErr, "no repository URL")
+	restarted := newShadowTestReconciler(backend, store, k8s)
+	require.NoError(t, restarted.ProcessTicket(ctx, ticket))
+
+	runs, err := store.ListByTicketID(ctx, ticket.ID)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	run := runs[0]
+	assert.True(t, run.Shadow)
+	assert.Equal(t, taskrun.StateFailed, run.State)
+	assert.True(t, run.IsTerminal())
+	require.NotNil(t, run.Result)
+	assert.Equal(t, firstErr.Error(), run.Result.Summary)
+	assert.Empty(t, run.JobName)
+
+	backend.workspace = "second-workspace"
+	ticket.RepoURL = "https://github.com/org/repo"
+	require.NoError(t, restarted.ProcessTicket(ctx, ticket))
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	assert.Empty(t, backend.markedProgress)
+	assert.Empty(t, backend.markedComplete)
+	assert.Empty(t, backend.markedFailed)
+	assert.Empty(t, backend.comments)
+}
+
 func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
 	ctx := t.Context()
 	ticket := ticketing.Ticket{ID: "T-1", Title: "Review logging", RepoURL: "https://github.com/org/repo"}

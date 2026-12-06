@@ -11,8 +11,10 @@ import (
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
@@ -111,8 +113,8 @@ func (r *Reconciler) newMergeReleaseClaim(origin *taskrun.TaskRun, key string) (
 	tr.CurrentEngine, tr.MaxRetries = command.Name, 0
 	tr.RepoURL = origin.RepoURL
 	tr.MergeRelease = &taskrun.MergeRelease{
-		RequestURL: origin.VerifiedMergeRequest.URL, SHA: origin.ObservedMerge.SHA, OriginID: origin.ID,
-		Request: origin.VerifiedMergeRequest, MergedAt: &origin.ObservedMerge.MergedAt, JobFinalizerPending: true,
+		SHA: origin.ObservedMerge.SHA, OriginID: origin.ID,
+		Request: *origin.VerifiedMergeRequest, MergedAt: origin.ObservedMerge.MergedAt, JobFinalizerPending: true,
 	}
 	tr.JobName = k8sname.Label("osmia-", tr.ID)
 	tr.MergeRelease.ClaimedAt = r.mergeReleaseClock.Now()
@@ -221,7 +223,7 @@ func (r *Reconciler) buildMergeReleaseJob(ctx context.Context, tr *taskrun.TaskR
 	if err != nil {
 		return nil, err
 	}
-	spec.Env[command.MergeRequestURLEnv] = tr.MergeRelease.RequestURL
+	spec.Env[command.MergeRequestURLEnv] = tr.MergeRelease.Request.URL
 	spec.Env[command.MergeSHAEnv] = tr.MergeRelease.SHA
 	job, err := r.jobBuilder.Build(tr.ID, command.Name, spec)
 	if err != nil {
@@ -280,13 +282,6 @@ func (r *Reconciler) releaseMergeJobFinalizer(ctx context.Context, run *taskrun.
 	}
 }
 
-func releaseClaimTime(run *taskrun.TaskRun) time.Time {
-	if !run.MergeRelease.ClaimedAt.IsZero() {
-		return run.MergeRelease.ClaimedAt
-	}
-	return run.CreatedAt
-}
-
 func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, bool, error) {
 	if r.k8sClient == nil {
 		return nil, false, fmt.Errorf("no kubernetes client for merge release")
@@ -296,10 +291,7 @@ func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.Tas
 	resolved, err := r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
 		ctx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
 		defer cancel()
-		if run.JobName == "" {
-			run.JobName = k8sname.Label("osmia-", run.ID)
-		}
-		expired := !r.mergeReleaseClock.Now().Before(releaseClaimTime(run).Add(mergeReleaseClaimTimeout))
+		expired := !r.mergeReleaseClock.Now().Before(run.MergeRelease.ClaimedAt.Add(mergeReleaseClaimTimeout))
 		jobs := r.k8sClient.BatchV1().Jobs(r.namespace)
 		job, err := jobs.Get(ctx, run.JobName, metav1.GetOptions{})
 		if err == nil && job != nil && job.Labels[jobbuilder.LabelTaskRunID] == run.ID {
@@ -312,9 +304,15 @@ func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.Tas
 		if err != nil && !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("resolving release job: %w", err)
 		}
-		if run.State == taskrun.StateLaunching && apierrors.IsNotFound(err) {
-			missingExpired = expired
-			return false, nil
+		if apierrors.IsNotFound(err) && (run.State == taskrun.StateRunning || expired) {
+			active, err := r.releaseHasActivePods(ctx, run.ID)
+			if err != nil || active {
+				return false, err
+			}
+			if run.State == taskrun.StateLaunching {
+				missingExpired = true
+				return false, nil
+			}
 		}
 		if run.State == taskrun.StateRunning || expired {
 			return failMergeReleaseLaunch(run, unknownMergeRelease)
@@ -325,6 +323,20 @@ func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.Tas
 		r.releaseMergeJobFinalizer(ctx, resolved, confirmed)
 	}
 	return resolved, missingExpired, err
+}
+
+func (r *Reconciler) releaseHasActivePods(ctx context.Context, runID string) (bool, error) {
+	selector := labels.Set{jobbuilder.LabelTaskRunID: runID}.String()
+	pods, err := r.k8sClient.CoreV1().Pods(r.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		return false, fmt.Errorf("listing pods for missing release job: %w", err)
+	}
+	for _, pod := range pods.Items {
+		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func definitiveCreateStatus(err error) int32 {
@@ -339,11 +351,6 @@ func definitiveCreateStatus(err error) int32 {
 }
 
 func failMergeReleaseLaunch(run *taskrun.TaskRun, summary string) (bool, error) {
-	if run.State == taskrun.StateQueued {
-		if err := run.Transition(taskrun.StateLaunching); err != nil {
-			return false, err
-		}
-	}
 	run.Result = &engine.TaskResult{Summary: summary}
 	queueMergeReleaseComment(run, run.IdempotencyKey, summary)
 	return true, run.Transition(taskrun.StateFailed)
@@ -353,7 +360,7 @@ func (r *Reconciler) restoreMergeRelease(ctx context.Context, run *taskrun.TaskR
 	var err error
 	var missingExpired bool
 	switch run.State {
-	case taskrun.StateQueued, taskrun.StateLaunching, taskrun.StateRunning:
+	case taskrun.StateLaunching, taskrun.StateRunning:
 		run, missingExpired, err = r.resolveMergeReleaseJob(ctx, run)
 	}
 	if err != nil {

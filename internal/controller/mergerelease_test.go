@@ -13,7 +13,6 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
-	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
@@ -230,22 +229,6 @@ func TestMergeRelease(t *testing.T) {
 			assert.Equal(t, 1, f.releaseCreateCount())
 		})
 	}
-}
-
-func TestMergeReleaseRecoveryDoesNotCreateQueuedJob(t *testing.T) {
-	f := newReleaseFixture(t)
-	store := f.openStore()
-	run := taskrun.New("release-queued", releaseTestKey, "T-1", command.Name)
-	run.MaxRetries = 0
-	run.MergeRelease = &taskrun.MergeRelease{RequestURL: releaseRequest, SHA: releaseSHA, ClaimedAt: f.clock.Now()}
-	require.NoError(t, store.Save(f.ctx, run))
-
-	f.clock.Step(10 * time.Minute)
-	_, _, tb, stop := f.start(store)
-	f.waitForRun(store, run.ID, taskrun.StateFailed)
-	stop()
-	f.assertTicketComment(tb, "release state unknown: check by hand")
-	assert.Zero(t, f.releaseCreateCount())
 }
 
 func TestMergeReleaseDeduplicatesRequestURLSpellings(t *testing.T) {

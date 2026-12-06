@@ -134,7 +134,7 @@ func (m *MemoryStore) ListMergeReleaseWork(_ context.Context) ([]*TaskRun, error
 	for _, tr := range m.store {
 		if tr.CommentPending != "" || tr.MergeVerificationURL != "" ||
 			(tr.MergeReleaseWatch == MergeReleasePending && tr.ObservedMerge != nil) ||
-			(tr.MergeRelease != nil && (tr.State == StateQueued || tr.State == StateLaunching || tr.State == StateRunning || tr.MergeRelease.JobFinalizerPending)) {
+			(tr.MergeRelease != nil && (tr.State == StateLaunching || tr.State == StateRunning || tr.MergeRelease.JobFinalizerPending)) {
 			result = append(result, tr)
 		}
 	}

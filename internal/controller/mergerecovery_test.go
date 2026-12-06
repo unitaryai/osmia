@@ -242,9 +242,8 @@ func TestMergeReleaseCommentDelivery(t *testing.T) {
 			var logs bytes.Buffer
 			f.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
 			store := f.openStore()
-			run := taskrun.New("release-comment", releaseTestKey, "T-1", command.Name)
+			run := taskrun.New("comment-origin", releaseTestKey, "T-1", command.Name)
 			run.State, run.MaxRetries = taskrun.StateSucceeded, 0
-			run.MergeRelease = &taskrun.MergeRelease{RequestURL: releaseRequest, SHA: releaseSHA}
 			queueMergeReleaseComment(run, releaseTestKey, "released")
 			require.NoError(t, store.Save(f.ctx, run))
 			wrapped := &interruptedMergeReleaseStore{TaskRunStore: store}

@@ -193,13 +193,12 @@ type TaskRun struct {
 
 // MergeRelease is the SCM identity of a release TaskRun.
 type MergeRelease struct {
-	RequestURL          string                `json:"request_url"`
-	SHA                 string                `json:"sha"`
-	OriginID            string                `json:"origin_id,omitempty"`
-	ClaimedAt           time.Time             `json:"claimed_at"`
-	Request             *VerifiedMergeRequest `json:"request,omitempty"`
-	MergedAt            *time.Time            `json:"merged_at,omitempty"`
-	JobFinalizerPending bool                  `json:"job_finalizer_pending,omitempty"`
+	SHA                 string               `json:"sha"`
+	OriginID            string               `json:"origin_id"`
+	ClaimedAt           time.Time            `json:"claimed_at"`
+	Request             VerifiedMergeRequest `json:"request"`
+	MergedAt            time.Time            `json:"merged_at"`
+	JobFinalizerPending bool                 `json:"job_finalizer_pending"`
 }
 
 // VerifiedMergeRequest is the identity and target of a request watched for release.

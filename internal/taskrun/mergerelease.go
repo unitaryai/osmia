@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -31,17 +30,19 @@ func (request VerifiedMergeRequest) Destination() MergeReleaseDestination {
 // It returns updated runs and, optionally, a new release claim.
 type MergeReleaseTrainUpdate func(runs []*TaskRun) (updates []*TaskRun, claim *TaskRun, err error)
 
-func (d MergeReleaseDestination) projectKey() string {
-	return fmt.Sprintf("%s/%s/%d/!", d.Backend, d.Instance, d.ProjectID)
-}
-
 // UpdateMergeReleaseTrain atomically updates a destination in the memory store.
 func (m *MemoryStore) UpdateMergeReleaseTrain(_ context.Context, destination MergeReleaseDestination, update MergeReleaseTrainUpdate) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var runs []*TaskRun
 	for _, run := range m.store {
-		if belongsToMergeReleaseTrain(run, destination, m.store) {
+		if run.MergeRelease != nil && !run.MergeRelease.hasDestination() {
+			return fmt.Errorf("unreadable release %q has no destination", run.ID)
+		}
+		if belongsToMergeReleaseTrain(run, destination) {
+			if run.MergeRelease != nil && !readableRelease(run, run.ID, run.State) {
+				return fmt.Errorf("unreadable release %q blocks destination %q", run.ID, destination.TargetBranch)
+			}
 			snapshot := *run
 			runs = append(runs, &snapshot)
 		}
@@ -62,18 +63,11 @@ func (m *MemoryStore) UpdateMergeReleaseTrain(_ context.Context, destination Mer
 	return nil
 }
 
-func belongsToMergeReleaseTrain(run *TaskRun, destination MergeReleaseDestination, store map[string]*TaskRun) bool {
-	if run.MergeRelease == nil {
-		return run.VerifiedMergeRequest != nil && run.VerifiedMergeRequest.Destination() == destination
+func belongsToMergeReleaseTrain(run *TaskRun, destination MergeReleaseDestination) bool {
+	if run.MergeRelease != nil {
+		return run.MergeRelease.Request.Destination() == destination
 	}
-	if request := run.MergeRelease.Request; request != nil {
-		return request.Destination() == destination
-	}
-	if origin := store[run.MergeRelease.OriginID]; origin != nil && origin.VerifiedMergeRequest != nil {
-		return origin.VerifiedMergeRequest.Destination() == destination
-	}
-	// Older claims without a recoverable target must be visible to the whole project.
-	return strings.HasPrefix(run.IdempotencyKey, destination.projectKey())
+	return run.VerifiedMergeRequest != nil && run.VerifiedMergeRequest.Destination() == destination
 }
 
 // UpdateMergeReleaseTrain serialises selection and writes across SQLite handles.
@@ -83,31 +77,28 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `WITH origins AS (
-		SELECT id, content_json FROM task_runs
-		WHERE json_extract(content_json, '$.verified_merge_request.backend') = ?
-		  AND json_extract(content_json, '$.verified_merge_request.instance') = ?
-		  AND json_extract(content_json, '$.verified_merge_request.project_id') = ?
-		  AND json_extract(content_json, '$.verified_merge_request.target_branch') = ?
-	)
-	SELECT id, content_json, 0, '' FROM origins
+	// A release with no valid destination cannot be scoped safely.
+	rows, err := tx.QueryContext(ctx, `SELECT id, content_json, 0, '' FROM task_runs
+	WHERE json_extract(content_json, '$.verified_merge_request.backend') = ?1
+	  AND json_extract(content_json, '$.verified_merge_request.instance') = ?2
+	  AND json_extract(content_json, '$.verified_merge_request.project_id') = ?3
+	  AND json_extract(content_json, '$.verified_merge_request.target_branch') = ?4
 	UNION ALL
-	SELECT runs.id, runs.content_json, 1, runs.state FROM task_runs runs
-	LEFT JOIN task_runs origin ON origin.id = json_extract(runs.content_json, '$.merge_release.origin_id')
-	WHERE (json_extract(runs.content_json, '$.merge_release') IS NOT NULL OR runs.id LIKE 'release-%') AND (
-		(json_extract(runs.content_json, '$.merge_release.request.backend') = ?
-		 AND json_extract(runs.content_json, '$.merge_release.request.instance') = ?
-		 AND json_extract(runs.content_json, '$.merge_release.request.project_id') = ?
-		 AND json_extract(runs.content_json, '$.merge_release.request.target_branch') = ?)
-		OR origin.id IN (SELECT id FROM origins)
-		OR (substr(runs.idempotency_key, 1, length(?)) = ? AND COALESCE(
-			CASE WHEN json_type(runs.content_json, '$.merge_release.request.target_branch') = 'text'
-				THEN json_extract(runs.content_json, '$.merge_release.request.target_branch') END,
-			json_extract(origin.content_json, '$.verified_merge_request.target_branch'), ?
-		) = ?)
-	)`, destination.Backend, destination.Instance, destination.ProjectID, destination.TargetBranch,
-		destination.Backend, destination.Instance, destination.ProjectID, destination.TargetBranch,
-		destination.projectKey(), destination.projectKey(), destination.TargetBranch, destination.TargetBranch)
+	SELECT id, content_json, 1, state FROM task_runs
+	WHERE (json_extract(content_json, '$.merge_release') IS NOT NULL OR id LIKE 'release-%') AND (
+		(json_extract(content_json, '$.merge_release.request.backend') = ?1
+		 AND json_extract(content_json, '$.merge_release.request.instance') = ?2
+		 AND json_extract(content_json, '$.merge_release.request.project_id') = ?3
+		 AND json_extract(content_json, '$.merge_release.request.target_branch') = ?4)
+		OR json_type(content_json, '$.merge_release.request.backend') IS NOT 'text'
+		OR json_type(content_json, '$.merge_release.request.instance') IS NOT 'text'
+		OR json_type(content_json, '$.merge_release.request.project_id') IS NOT 'integer'
+		OR json_type(content_json, '$.merge_release.request.target_branch') IS NOT 'text'
+		OR json_extract(content_json, '$.merge_release.request.backend') = ''
+		OR json_extract(content_json, '$.merge_release.request.instance') = ''
+		OR json_extract(content_json, '$.merge_release.request.project_id') <= 0
+		OR json_extract(content_json, '$.merge_release.request.target_branch') = ''
+	)`, destination.Backend, destination.Instance, destination.ProjectID, destination.TargetBranch)
 	if err != nil {
 		return fmt.Errorf("reading merge release train: %w", err)
 	}
@@ -128,9 +119,6 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 				return fmt.Errorf("unreadable release %q blocks destination %q", id, destination.TargetBranch)
 			}
 			s.logger.WarnContext(ctx, "unreadable merge release origin", "task_run_id", id)
-			continue
-		}
-		if release && run.MergeRelease.Request != nil && run.MergeRelease.Request.Destination() != destination {
 			continue
 		}
 		runs = append(runs, &run)
@@ -162,6 +150,32 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 }
 
 func readableRelease(run *TaskRun, id string, state State) bool {
-	return run.MergeRelease != nil && run.ID == id && run.State == state &&
-		(run.State == StateQueued || run.State == StateLaunching || run.State == StateRunning || run.IsTerminal())
+	return run.MergeRelease != nil && run.MergeRelease.hasDestination() && !run.MergeRelease.MergedAt.IsZero() &&
+		run.ID == id && run.State == state && (run.State == StateLaunching || run.State == StateRunning || run.IsTerminal())
+}
+
+func (release MergeRelease) hasDestination() bool {
+	request := release.Request
+	return request.Backend != "" && request.Instance != "" && request.ProjectID > 0 && request.TargetBranch != ""
+}
+
+// UnmarshalJSON rejects release rows without durable claim metadata.
+func (release *MergeRelease) UnmarshalJSON(data []byte) error {
+	type fields MergeRelease
+	var decoded fields
+	wire := struct {
+		*fields
+		JobFinalizerPending *bool `json:"job_finalizer_pending"`
+	}{fields: &decoded}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	value := MergeRelease(decoded)
+	if !value.hasDestination() || value.MergedAt.IsZero() || value.ClaimedAt.IsZero() ||
+		value.Request.URL == "" || value.Request.Number <= 0 || value.SHA == "" || wire.JobFinalizerPending == nil {
+		return fmt.Errorf("merge release row is missing claim metadata")
+	}
+	value.JobFinalizerPending = *wire.JobFinalizerPending
+	*release = value
+	return nil
 }

@@ -217,40 +217,23 @@ func TestMergeReleaseTrainAdvancesAfterRestart(t *testing.T) {
 }
 
 func TestMergeReleaseTrainClosesLateOlderMerge(t *testing.T) {
-	for _, variant := range []struct {
-		name           string
-		needsMergeTime bool
-	}{
-		{name: "persisted merge time"},
-		{name: "release from before the train", needsMergeTime: true},
-	} {
-		t.Run(variant.name, func(t *testing.T) {
-			f := newReleaseFixture(t)
-			f.resultLog = `{"type":"result","success":true,"summary":"released"}`
-			store := f.openStore()
-			r, poller, _, stop := f.start(store)
-			newer := f.watchTrainOrigin(r, poller, 42, 12, "main")
-			older := f.watchTrainOrigin(r, poller, 43, 12, "main")
-			f.mergeTrainRequest(poller, &newer, releaseAttemptFinish.Add(time.Minute))
-			active := f.waitForTrainJob(store, newer, taskrun.StateRunning)
-			completeReleaseTestJob(t, f.kube, active, "release-pod", releaseAttemptFinish)
-			released := f.waitForRun(store, active.Labels[jobbuilder.LabelTaskRunID], taskrun.StateSucceeded)
-			stop()
-			if variant.needsMergeTime {
-				_, err := store.UpdateIfState(f.ctx, released.MergeRelease.OriginID, taskrun.StateSucceeded, func(origin *taskrun.TaskRun) (bool, error) {
-					origin.ObservedMerge = nil
-					return true, nil
-				})
-				require.NoError(t, err)
-			}
-			_, poller, _, _ = f.start(f.openStore())
+	f := newReleaseFixture(t)
+	f.resultLog = `{"type":"result","success":true,"summary":"released"}`
+	store := f.openStore()
+	r, poller, _, stop := f.start(store)
+	newer := f.watchTrainOrigin(r, poller, 42, 12, "main")
+	older := f.watchTrainOrigin(r, poller, 43, 12, "main")
+	f.mergeTrainRequest(poller, &newer, releaseAttemptFinish.Add(time.Minute))
+	active := f.waitForTrainJob(store, newer, taskrun.StateRunning)
+	completeReleaseTestJob(t, f.kube, active, "release-pod", releaseAttemptFinish)
+	f.waitForRun(store, active.Labels[jobbuilder.LabelTaskRunID], taskrun.StateSucceeded)
+	stop()
+	_, poller, _, _ = f.start(f.openStore())
 
-			f.mergeTrainRequest(poller, &older, releaseAttemptFinish)
-			f.assertTrainComment(older, newer, "already contains")
-			assert.False(t, poller.IsTracked(older.URL))
-			assert.Equal(t, 1, f.releaseCreateCount())
-		})
-	}
+	f.mergeTrainRequest(poller, &older, releaseAttemptFinish)
+	f.assertTrainComment(older, newer, "already contains")
+	assert.False(t, poller.IsTracked(older.URL))
+	assert.Equal(t, 1, f.releaseCreateCount())
 }
 
 func (f *releaseFixture) watchTrainOrigin(r *Reconciler, poller *reviewpoller.Poller, number int, project int64, target string) scm.PullRequest {

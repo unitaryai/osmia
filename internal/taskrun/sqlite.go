@@ -32,7 +32,7 @@ const createTaskRunsStateIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_state O
 
 const mergeReleaseWork = `json_extract(content_json, '$.comment_pending') <> ''
 	OR json_extract(content_json, '$.merge_verification_url') <> ''
-	OR (state IN ('Queued', 'Launching') AND json_extract(content_json, '$.merge_release') IS NOT NULL)`
+	OR (state = 'Launching' AND json_extract(content_json, '$.merge_release') IS NOT NULL)`
 
 const createTaskRunsMergeReleaseWorkIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_merge_release_work ON task_runs(id) WHERE ` + mergeReleaseWork
 

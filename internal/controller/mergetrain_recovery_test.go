@@ -20,7 +20,6 @@ import (
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
-	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
 func TestReleaseTrainRecoversClaimBeforeCreate(t *testing.T) {
@@ -165,36 +164,6 @@ func TestReleaseTrainRecoversLateRunningRows(t *testing.T) {
 			assert.Equal(t, 2, f.releaseCreateCount())
 		})
 	}
-}
-
-func TestReleaseTrainRemembersDeletedHistoricalMerge(t *testing.T) {
-	f := newReleaseFixture(t)
-	f.resultLog = `{"type":"result","success":true,"summary":"released"}`
-	store := f.openStore()
-	r, poller, _, stop := f.start(store)
-	first := f.watchTrainOrigin(r, poller, 42, 12, "main")
-	next := f.watchTrainOrigin(r, poller, 43, 12, "main")
-	f.mergeTrainRequest(poller, &first, releaseAttemptFinish)
-	job := f.waitForTrainJob(store, first, taskrun.StateRunning)
-	completeReleaseTestJob(t, f.kube, job, "release-pod", releaseAttemptFinish)
-	release := f.waitForRun(store, job.Labels[jobbuilder.LabelTaskRunID], taskrun.StateSucceeded)
-	stop()
-	f.mutateTrainRow("UPDATE task_runs SET content_json = json_remove(content_json, '$.observed_merge') WHERE id = ?", release.MergeRelease.OriginID)
-	f.mutateTrainRow("UPDATE task_runs SET content_json = json_remove(content_json, '$.merge_release.request', '$.merge_release.merged_at') WHERE id = ?", release.ID)
-	f.scm.mu.Lock()
-	f.scm.requestErrors = map[string]error{first.URL: &scm.HTTPStatusError{StatusCode: 404}}
-	f.scm.mu.Unlock()
-
-	f.mergeTrainRequest(poller, &next, releaseAttemptFinish.Add(-time.Minute))
-	f.waitForTrainJob(store, next, taskrun.StateRunning)
-	legacy, err := store.Get(f.ctx, release.ID)
-	require.NoError(t, err)
-	require.NotNil(t, legacy.MergeRelease.MergedAt)
-	assert.True(t, legacy.MergeRelease.MergedAt.IsZero())
-	before := f.scm.lookups.Load()
-	_, _, _, stop = f.start(f.openStore())
-	stop()
-	assert.Equal(t, before, f.scm.lookups.Load())
 }
 
 func TestReleaseTrainPersistsValidMergeAlongsideRejectedObservation(t *testing.T) {

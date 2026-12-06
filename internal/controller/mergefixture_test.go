@@ -310,22 +310,26 @@ func (t *releaseTestTicketing) PollReadyTickets(ctx context.Context) ([]ticketin
 
 type mergeReleaseSCM struct {
 	scm.Backend
-	mu            sync.Mutex
-	status        scm.PullRequest
-	requests      map[string]scm.PullRequest
-	requestErrors map[string]error
-	comments      map[string][]string
-	noteError     error
-	acceptNote    bool
-	err           error
-	baseURL       string
-	echoURL       bool
-	lookups       atomic.Int32
+	mu              sync.Mutex
+	status          scm.PullRequest
+	requests        map[string]scm.PullRequest
+	comments        map[string][]string
+	otherNotes      []scm.ReviewComment
+	beforeListNotes func(context.Context)
+	beforePostNote  func(context.Context)
+	noteError       error
+	acceptNote      bool
+	err             error
+	baseURL         string
+	echoURL         bool
+	lookups         atomic.Int32
 }
 
 func (*mergeReleaseSCM) Name() string { return "gitlab" }
 
 func (s *mergeReleaseSCM) BaseURL() string { return s.baseURL }
+
+func (*mergeReleaseSCM) AuthenticatedUser(context.Context) (string, error) { return "osmia-scm", nil }
 
 func (s *mergeReleaseSCM) set(status scm.PullRequest) {
 	s.mu.Lock()
@@ -350,9 +354,12 @@ func (s *mergeReleaseSCM) setRequest(request scm.PullRequest) {
 	s.requests[request.URL] = request
 }
 
-func (s *mergeReleaseSCM) ReplyToComment(_ context.Context, requestURL, _, _, body string) error {
+func (s *mergeReleaseSCM) ReplyToComment(ctx context.Context, requestURL, _, _, body string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.beforePostNote != nil {
+		s.beforePostNote(ctx)
+	}
 	if s.noteError != nil && !s.acceptNote {
 		return s.noteError
 	}
@@ -363,15 +370,18 @@ func (s *mergeReleaseSCM) ReplyToComment(_ context.Context, requestURL, _, _, bo
 	return s.noteError
 }
 
-func (s *mergeReleaseSCM) ListReviewComments(_ context.Context, requestURL string) ([]scm.ReviewComment, error) {
+func (s *mergeReleaseSCM) ListReviewComments(ctx context.Context, requestURL string) ([]scm.ReviewComment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.beforeListNotes != nil {
+		s.beforeListNotes(ctx)
+	}
 	if s.noteError != nil && !s.acceptNote {
 		return nil, s.noteError
 	}
-	var notes []scm.ReviewComment
+	notes := append([]scm.ReviewComment(nil), s.otherNotes...)
 	for _, body := range s.comments[requestURL] {
-		notes = append(notes, scm.ReviewComment{Body: body})
+		notes = append(notes, scm.ReviewComment{Author: "osmia-scm", Body: body})
 	}
 	return notes, nil
 }
@@ -382,9 +392,6 @@ func (s *mergeReleaseSCM) GetPullRequestStatus(_ context.Context, requestURL str
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return nil, s.err
-	}
-	if err := s.requestErrors[requestURL]; err != nil {
-		return nil, err
 	}
 	if request, ok := s.requests[requestURL]; ok {
 		return &request, nil

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
 const maxMergeReleaseCommentAttempts = 5
@@ -22,6 +23,10 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 	if run.CommentPending == "" || (!run.CommentOnMergeRequest && r.ticketing == nil) {
 		return
 	}
+	if run.CommentOnMergeRequest && run.VerifiedMergeRequest == nil {
+		r.logger.WarnContext(ctx, "skipping release comment without verified merge request", "task_run_id", run.ID)
+		return
+	}
 	now := r.mergeReleaseClock.Now()
 	if run.CommentNextAttemptAt != nil && now.Before(*run.CommentNextAttemptAt) {
 		return
@@ -32,6 +37,10 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 		if stored.CommentPending == "" || (stored.CommentNextAttemptAt != nil && now.Before(*stored.CommentNextAttemptAt)) {
 			return false, nil
 		}
+		if stored.CommentOnMergeRequest && stored.VerifiedMergeRequest == nil {
+			r.logger.WarnContext(ctx, "skipping release comment without verified merge request", "task_run_id", stored.ID)
+			return false, nil
+		}
 		if !stored.CommentOnMergeRequest && stored.CommentAttempts >= maxMergeReleaseCommentAttempts {
 			stored.CommentPending = ""
 			exhausted = true
@@ -40,6 +49,7 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 		base := max(time.Duration(r.mergeReleasePollInterval.Load()), mergeReleaseWriteTimeout)
 		delay := base << min(stored.CommentAttempts, maxMergeReleaseCommentAttempts)
 		if stored.CommentOnMergeRequest {
+			base = max(base, 3*mergeReleaseWriteTimeout)
 			delay = min(time.Hour, min(time.Hour, base)<<min(stored.CommentAttempts, 10))
 		} else if stored.CommentAttempts+1 == maxMergeReleaseCommentAttempts {
 			delay = base
@@ -63,9 +73,7 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 }
 
 func (r *Reconciler) postMergeReleaseComment(ctx context.Context, pending *taskrun.TaskRun) {
-	postCtx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
-	err := r.sendMergeReleaseComment(postCtx, pending)
-	cancel()
+	err := r.sendMergeReleaseComment(ctx, pending)
 	if err != nil && (pending.CommentOnMergeRequest || pending.CommentAttempts < maxMergeReleaseCommentAttempts) {
 		r.logger.WarnContext(ctx, "posting merge release comment failed", "release_key", pending.CommentReleaseKey,
 			"attempt", pending.CommentAttempts)
@@ -92,24 +100,43 @@ func (r *Reconciler) postMergeReleaseComment(ctx context.Context, pending *taskr
 
 func (r *Reconciler) sendMergeReleaseComment(ctx context.Context, pending *taskrun.TaskRun) error {
 	if !pending.CommentOnMergeRequest {
-		return r.ticketing.AddComment(ctx, pending.TicketID, pending.CommentPending)
+		postCtx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
+		defer cancel()
+		return r.ticketing.AddComment(postCtx, pending.TicketID, pending.CommentPending)
 	}
 	request := pending.VerifiedMergeRequest
 	backend, err := r.verifiedReleaseBackend(request)
 	if err != nil {
 		return err
 	}
+	provider, ok := backend.(scm.IdentityProvider)
+	if !ok {
+		return fmt.Errorf("scm cannot identify the release comment author")
+	}
+	identityCtx, cancelIdentity := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
+	author, err := provider.AuthenticatedUser(identityCtx)
+	cancelIdentity()
+	if err != nil {
+		return err
+	}
+	if author == "" {
+		return fmt.Errorf("scm returned an empty release comment author")
+	}
 	marker := fmt.Sprintf("<!-- osmia-release:%x -->", sha256.Sum256([]byte(pending.CommentReleaseKey)))
-	notes, err := backend.ListReviewComments(ctx, request.URL)
+	listCtx, cancelList := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
+	notes, err := backend.ListReviewComments(listCtx, request.URL)
+	cancelList()
 	if err != nil {
 		return err
 	}
 	for _, note := range notes {
-		if slices.Contains(strings.Split(note.Body, "\n"), marker) {
+		if note.Author == author && slices.Contains(strings.Split(note.Body, "\n"), marker) {
 			return nil
 		}
 	}
-	return backend.ReplyToComment(ctx, request.URL, "", "", pending.CommentPending+"\n\n"+marker)
+	postCtx, cancelPost := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
+	defer cancelPost()
+	return backend.ReplyToComment(postCtx, request.URL, "", "", pending.CommentPending+"\n\n"+marker)
 }
 
 func (r *Reconciler) logMergeReleaseCommentExhausted(ctx context.Context, run *taskrun.TaskRun) {
@@ -139,7 +166,7 @@ func (r *Reconciler) pollMergeReleaseWork(ctx context.Context) {
 			err = r.retryMergeReleaseVerification(ctx, run)
 		case run.MergeRelease != nil:
 			err = r.restoreMergeRelease(ctx, run)
-		case r.config.MergeRelease.Enabled && run.MergeReleaseWatch == taskrun.MergeReleasePending && run.ObservedMerge != nil:
+		case r.config.MergeRelease.Enabled && run.MergeReleaseWatch == taskrun.MergeReleasePending && run.ObservedMerge != nil && run.VerifiedMergeRequest != nil:
 			destination := run.VerifiedMergeRequest.Destination()
 			if !trains[destination] {
 				trains[destination] = true

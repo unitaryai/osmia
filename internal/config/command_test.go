@@ -16,6 +16,7 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"missing block", "  default: command\n"},
 		{"invalid image", "  command:\n    image: https://example.com/tool\n    command: [tool]\n"},
 		{"missing executable", "  command:\n    image: tool:v1\n"},
+		{"invalid service account", validCommand + "    service_account_name: Tool_Agent\n"},
 		{"literal task identity override", validCommand + "    env: {OSMIA_TASK_ID: override}\n"},
 		{"secret task identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n"},
 	} {

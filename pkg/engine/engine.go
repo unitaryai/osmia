@@ -165,7 +165,7 @@ type ExecutionSpec struct {
 	ResourceLimits        Resources               `json:"resource_limits"`
 	Volumes               []VolumeMount           `json:"volumes"`
 	ActiveDeadlineSeconds int                     `json:"active_deadline_seconds"`
-	// ServiceAccountName selects the Kubernetes service account for the Job's pod.
+	// ServiceAccountName overrides the namespace default on Kubernetes.
 	ServiceAccountName string `json:"service_account_name,omitempty"`
 }
 

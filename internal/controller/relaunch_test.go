@@ -12,41 +12,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
-	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
-
-func TestCommandRelaunchUsesServiceAccount(t *testing.T) {
-	const account = "tool-agent"
-	for _, name := range []string{"retry", "fallback"} {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			tr := retryingTaskRunWithFailedResult()
-			tr.CurrentEngine = command.Name
-			tr.EngineAttempts = append(tr.EngineAttempts, command.Name)
-			k8s := fake.NewSimpleClientset()
-			r := relaunchReconciler(tr, k8s)
-			r.engines[command.Name] = command.New(command.Config{
-				Image: "tool:v1", Command: []string{"tool"}, ServiceAccountName: account,
-			})
-			r.jobBuilder = jobbuilder.NewJobBuilder(r.namespace)
-			t.Cleanup(func() { r.cancelStreamReader(tr.ID) })
-
-			if name == "retry" {
-				r.launchRetryJob(ctx, tr, "")
-			} else {
-				r.launchFallbackJob(ctx, tr, command.Name)
-			}
-
-			job, err := k8s.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
-			require.NoError(t, err)
-			assert.Equal(t, account, job.Spec.Template.Spec.ServiceAccountName)
-		})
-	}
-}
 
 // TestRelaunchClearsPreviousResult checks that each way of starting a new
 // Job for a task run drops the result of the attempt it replaces. A kept

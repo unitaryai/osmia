@@ -17,13 +17,9 @@ import (
 
 func TestJobServiceAccount(t *testing.T) {
 	const commandConfig = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
-	for _, tt := range []struct {
-		name, account string
-		invalid       bool
-	}{
+	for _, tt := range []struct{ name, account string }{
 		{name: "named", account: "tool-agent.workload"},
 		{name: "unset"},
-		{name: "invalid", account: "Tool_Agent", invalid: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			yaml := commandConfig
@@ -33,10 +29,6 @@ func TestJobServiceAccount(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
 			cfg, err := config.Load(path)
-			if tt.invalid {
-				require.ErrorContains(t, err, "engines.command: service_account_name")
-				return
-			}
 			require.NoError(t, err)
 
 			spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{})

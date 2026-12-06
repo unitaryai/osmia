@@ -1535,13 +1535,6 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		}
 		r.mu.Unlock()
 
-		if err := r.taskRunStore.Save(ctx, tr); err != nil {
-			r.logger.ErrorContext(ctx, "failed to save task run to store",
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-		}
-
 		r.logger.InfoContext(ctx, "falling back to next engine",
 			"from", previousEngine,
 			"to", nextEngine,
@@ -1589,13 +1582,6 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 				return
 			}
 			r.mu.Unlock()
-
-			if err := r.taskRunStore.Save(ctx, tr); err != nil {
-				r.logger.ErrorContext(ctx, "failed to save task run to store",
-					"task_run_id", tr.ID,
-					"error", err,
-				)
-			}
 
 			r.logger.InfoContext(ctx, "retrying task run",
 				"task_run_id", tr.ID,
@@ -1666,6 +1652,7 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	// run is not terminal, and it would block new triggers for its ticket
 	// and count as an active job.
 	tr.RetryCount = tr.MaxRetries
+	tr.PendingJobName = ""
 	r.mu.Unlock()
 
 	r.finishFailedRun(ctx, tr, attempt+" could not be started")
@@ -1780,35 +1767,22 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	if r.k8sClient != nil {
-		_, err = r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-		if err != nil {
-			r.logger.ErrorContext(ctx, "failed to create fallback k8s job",
-				"engine", engineName,
-				"task_run", tr.ID,
-				"error", err,
-			)
-			r.deleteUnrecordedJob(ctx, tr, job.Name)
-			return
-		}
+	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to create fallback k8s job",
+			"engine", engineName,
+			"task_run", tr.ID,
+			"error", err,
+		)
+		return
 	}
 
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		r.mu.Unlock()
+	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
 		r.logger.ErrorContext(ctx, "failed to transition task run to running after fallback",
 			"task_run", tr.ID,
 			"error", err,
 		)
 		return
 	}
-	tr.JobName = job.Name
-	clearPreviousAttemptResult(tr)
-	r.mu.Unlock()
-
-	// Persist the new state and Job name. Without this the store kept the
-	// Retrying state and the previous Job, so a controller restart could not
-	// find the fallback Job to re-adopt.
 	r.saveTaskRunOrLog(ctx, tr)
 
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
@@ -1819,6 +1793,37 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		"job", job.Name,
 		"task_run_id", tr.ID,
 	)
+}
+
+// createRelaunchJob records the replacement's name before creating it so
+// startup recovery can find the Job if the Running state never gets saved.
+func (r *Reconciler) createRelaunchJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
+	r.mu.Lock()
+	tr.PendingJobName = job.Name
+	r.mu.Unlock()
+	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		return fmt.Errorf("saving replacement job name: %w", err)
+	}
+	if r.k8sClient == nil {
+		return nil
+	}
+	if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
+		r.deleteUnrecordedJob(ctx, tr, job.Name)
+		return err
+	}
+	return nil
+}
+
+func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := tr.Transition(taskrun.StateRunning); err != nil {
+		return err
+	}
+	tr.JobName = jobName
+	tr.PendingJobName = ""
+	clearPreviousAttemptResult(tr)
+	return nil
 }
 
 // activeJobCount returns the number of currently active (non-terminal) TaskRuns.
@@ -3250,31 +3255,22 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	if r.k8sClient != nil {
-		_, err = r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-		if err != nil {
-			r.logger.ErrorContext(ctx, "failed to create retry k8s job",
-				"engine", tr.CurrentEngine,
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-			r.deleteUnrecordedJob(ctx, tr, job.Name)
-			return
-		}
+	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to create retry k8s job",
+			"engine", tr.CurrentEngine,
+			"task_run_id", tr.ID,
+			"error", err,
+		)
+		return
 	}
 
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		r.mu.Unlock()
+	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
 		r.logger.ErrorContext(ctx, "failed to transition task run to running after retry",
 			"task_run_id", tr.ID,
 			"error", err,
 		)
 		return
 	}
-	tr.JobName = job.Name
-	clearPreviousAttemptResult(tr)
-	r.mu.Unlock()
 
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
 		fmt.Sprintf("\U0001F504 *Retrying:* %s", task.Title))

@@ -71,6 +71,8 @@ type TaskRun struct {
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 	Result      *engine.TaskResult `json:"result,omitempty"`
+	// PendingJobName identifies the replacement Job while the run is Retrying.
+	PendingJobName string `json:"pending_job_name,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,

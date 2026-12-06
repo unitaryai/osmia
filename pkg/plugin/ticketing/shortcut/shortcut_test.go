@@ -3,12 +3,14 @@ package shortcut
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +34,31 @@ func TestShortcutBackend_Name(t *testing.T) {
 func TestShortcutBackend_InterfaceVersion(t *testing.T) {
 	b := NewShortcutBackend("tok", 500, testLogger())
 	assert.Equal(t, ticketing.InterfaceVersion, b.InterfaceVersion())
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestShortcutBackend_ReadyTicketDeadline(t *testing.T) {
+	var deadline time.Time
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, _ = r.Context().Deadline()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"id":42,"workflow_state_id":500}`)),
+		}, nil
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithHTTPClient(client))
+
+	started := time.Now()
+	ticket, err := backend.ReadyTicket(context.Background(), 42)
+	finished := time.Now()
+
+	require.NoError(t, err)
+	require.NotNil(t, ticket)
+	assert.False(t, deadline.Before(started.Add(10*time.Second)))
+	assert.False(t, deadline.After(finished.Add(10*time.Second)))
 }
 
 // --- Init: workflow state resolution ---
@@ -849,7 +876,7 @@ var twoWorkflowFixture = []scWorkflow{
 }
 
 func TestShortcutBackend_Init_MultipleWorkflowMappings(t *testing.T) {
-	// Init should resolve the triggerStateID for each mapping independently.
+	// Init should resolve the trigger state IDs for each mapping independently.
 	srv := httptest.NewServer(workflowsHandler(t, twoWorkflowFixture))
 	defer srv.Close()
 
@@ -961,7 +988,7 @@ func TestShortcutBackend_PollReadyTickets_DeduplicatesOverlap(t *testing.T) {
 
 func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 	// When two mappings are configured, MarkInProgress should select the
-	// mapping whose triggerStateID matches the story's current state and
+	// mapping whose trigger state IDs include the story's current state and
 	// transition to that mapping's InProgressState — not the other one.
 	//
 	// The story is currently in state 202 ("Ready for Dev B"), so mapping 2
@@ -980,7 +1007,7 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&statePayload)
 			w.WriteHeader(http.StatusOK)
 		default:
-			w.WriteHeader(http.StatusOK)
+			workflowsHandler(t, twoWorkflowFixture)(w, r)
 		}
 	}))
 	defer srv.Close()
@@ -989,13 +1016,13 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 		WithBaseURL(srv.URL),
 		WithHTTPClient(srv.Client()),
 		WithWorkflowMappings([]WorkflowMapping{
-			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A", triggerStateID: 201},
-			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B", triggerStateID: 202},
+			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A"},
+			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B"},
 		}),
 	)
-	b.workflows = twoWorkflowFixture // pre-populate cache (skips Init)
-
-	require.NoError(t, b.MarkInProgress(context.Background(), "55"))
+	ctx := context.Background()
+	require.NoError(t, b.Init(ctx))
+	require.NoError(t, b.MarkInProgress(ctx, "55"))
 
 	// The state transition must use "In Dev B" (ID 302), not "In Dev A" (ID 301).
 	assert.Equal(t, int64(302), statePayload["workflow_state_id"],

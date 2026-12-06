@@ -19,6 +19,7 @@ import (
 // ShortcutBackend resolves webhook stories against the polling configuration.
 type ShortcutBackend interface {
 	IsTriggerState(id int64) bool
+	// ReadyTicket returns a nil ticket for a missing or ineligible story.
 	ReadyTicket(ctx context.Context, storyID int) (*ticketing.Ticket, error)
 }
 
@@ -86,18 +87,12 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extract tickets from story_update actions, optionally filtering to only
-	// those where the workflow state transitioned to the configured target.
 	var tickets []ticketing.Ticket
 	for _, action := range payload.Actions {
 		if action.EntityType != "story" || action.Action != "update" {
 			continue
 		}
 
-		// If a target state ID is configured, only forward events where the
-		// workflow state changed to that specific state. This prevents every
-		// unrelated story edit (description change, comment, etc.) from
-		// reaching the controller.
 		if s.shortcutBackend != nil {
 			if action.Changes.WorkflowState == nil ||
 				!s.shortcutBackend.IsTriggerState(int64(action.Changes.WorkflowState.New)) {
@@ -114,11 +109,6 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if s.shortcutTargetStateID != 0 && (action.Changes.WorkflowState == nil ||
-			action.Changes.WorkflowState.New != int(s.shortcutTargetStateID)) {
-			continue
-		}
-
 		ticket := ticketing.Ticket{
 			ID:          strconv.Itoa(action.ID),
 			Title:       action.Name,
@@ -134,9 +124,7 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(tickets) == 0 {
-		s.logger.Debug("no relevant story updates in shortcut webhook",
-			slog.Int64("target_state_id", s.shortcutTargetStateID),
-		)
+		s.logger.Debug("no relevant story updates in shortcut webhook")
 		w.WriteHeader(http.StatusOK)
 		return
 	}

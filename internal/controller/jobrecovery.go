@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"sort"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -204,11 +205,17 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 	return nil
 }
 
+// recoveredStatusUpdateTimeout bounds one status update so a stalled ticket
+// backend cannot hold up startup recovery or the Job poll.
+var recoveredStatusUpdateTimeout = 10 * time.Second
+
 // tryMarkRecoveredStoryInProgress reports whether the update has settled.
 func (r *Reconciler) tryMarkRecoveredStoryInProgress(ctx context.Context, ticketID string) bool {
 	if r.ticketing == nil {
 		return true
 	}
+	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+	defer cancel()
 	err := r.ticketing.MarkInProgress(ctx, ticketID)
 	if err == nil {
 		return true

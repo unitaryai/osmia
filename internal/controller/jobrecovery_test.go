@@ -832,3 +832,42 @@ func TestRecoveryAdoptsJobWhenStoryProgressFails(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryFinishesWhenStoryProgressStalls(t *testing.T) {
+	previous := recoveredStatusUpdateTimeout
+	recoveredStatusUpdateTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { recoveredStatusUpdateTimeout = previous })
+
+	ctx := t.Context()
+	tr := runningRun("tr-stall", "k-stall", "", time.Now())
+	tr.State = taskrun.StateQueued
+	tr.Claimed = true
+	tr.PendingJobName = "job-stall"
+	store := taskrun.NewMemoryStore()
+	require.NoError(t, store.Save(ctx, tr))
+	client := fake.NewSimpleClientset(agentJob(tr.PendingJobName))
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/stories/"+tr.TicketID+"/labels" {
+			select {
+			case <-req.Context().Done():
+			case <-release:
+			}
+			return
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer server.Close()
+	defer close(release)
+	backend := shortcut.NewShortcutBackend("test-token", 1, testLogger(), shortcut.WithBaseURL(server.URL))
+
+	startupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+		WithK8sClient(client), WithNamespace(recoveryNamespace), WithStartupReady(cancel))
+	require.ErrorIs(t, r.Run(startupCtx, time.Hour), context.Canceled, "a stalled status update must not hold startup")
+	got, ok := r.GetTaskRun(tr.IdempotencyKey)
+	require.True(t, ok)
+	assert.Equal(t, taskrun.StateRunning, got.State)
+	assert.True(t, got.PendingMarkInProgress)
+}

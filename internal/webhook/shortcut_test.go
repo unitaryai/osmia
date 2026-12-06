@@ -47,7 +47,7 @@ func TestHandleShortcutDispatchesEligibleFullStory(t *testing.T) {
 	backend := shortcut.NewShortcutBackend("test-token", 500, testLogger(),
 		shortcut.WithBaseURL(api.URL),
 		shortcut.WithHTTPClient(api.Client()),
-		shortcut.WithRequiredLabels([]string{"ready"}),
+		shortcut.WithLabels([]string{"ready"}),
 	)
 
 	mock := &mockEventHandler{}

@@ -100,8 +100,8 @@ type ShortcutBackend struct {
 	workflowMappings    []WorkflowMapping // multi-workflow support; synthesised from legacy fields by Init
 	ownerMentionName    string            // mention name (e.g. "osmia"); resolved to ownerMemberID by Init
 	ownerMemberID       string            // resolved Shortcut member UUID for owner filtering
+	labels              []string
 	excludeLabels       []string
-	requiredLabels      []string
 	completedStateName  string       // if set, MarkComplete moves stories here instead of the first done-type state
 	workflows           []scWorkflow // cached at Init; used for per-story state lookups
 }
@@ -184,18 +184,19 @@ func WithOwnerMentionName(name string) Option {
 	}
 }
 
+// WithLabels sets the labels a story must all carry to be picked up. Each is
+// added to the search query and checked again on every story returned.
+func WithLabels(labels []string) Option {
+	return func(b *ShortcutBackend) {
+		b.labels = labels
+	}
+}
+
 // WithExcludeLabels overrides the default client-side label exclusion list.
 // Stories carrying any of these labels are filtered out after fetching.
 func WithExcludeLabels(labels []string) Option {
 	return func(b *ShortcutBackend) {
 		b.excludeLabels = labels
-	}
-}
-
-// WithRequiredLabels requires stories to carry every configured label.
-func WithRequiredLabels(labels []string) Option {
-	return func(b *ShortcutBackend) {
-		b.requiredLabels = labels
 	}
 }
 
@@ -440,6 +441,9 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 	if b.ownerMentionName != "" {
 		query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
 	}
+	for _, l := range b.labels {
+		query += fmt.Sprintf(` label:"%s"`, l)
+	}
 
 	body, err := b.doGet(ctx, b.baseURL+"/search/stories?query="+url.QueryEscape(query))
 	if err != nil {
@@ -522,7 +526,7 @@ func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Tic
 
 	var tickets []ticketing.Ticket
 	for _, story := range allStories {
-		if ticket := b.ticketWithEligibleLabels(story); ticket != nil {
+		if ticket := b.eligibleTicket(story); ticket != nil {
 			tickets = append(tickets, *ticket)
 		}
 	}
@@ -538,25 +542,19 @@ func (b *ShortcutBackend) ReadyTicket(ctx context.Context, storyID int) (*ticket
 	if err != nil {
 		return nil, err
 	}
-	if !b.IsTriggerState(story.WorkflowStateID) ||
-		(b.ownerMemberID != "" && !slices.Contains(story.OwnerIDs, b.ownerMemberID)) {
-		return nil, nil
-	}
-	return b.ticketWithEligibleLabels(story), nil
+	return b.eligibleTicket(story), nil
 }
 
-func (b *ShortcutBackend) ticketWithEligibleLabels(story scStory) *ticketing.Ticket {
+func (b *ShortcutBackend) eligibleTicket(story scStory) *ticketing.Ticket {
+	if !b.IsTriggerState(story.WorkflowStateID) ||
+		(b.ownerMemberID != "" && !slices.Contains(story.OwnerIDs, b.ownerMemberID)) ||
+		!hasAllLabels(story.Labels, b.labels) || hasExcludedLabel(story.Labels, b.excludeLabels) {
+		return nil
+	}
+
 	labels := make([]string, 0, len(story.Labels))
 	for _, label := range story.Labels {
-		if slices.Contains(b.excludeLabels, label.Name) {
-			return nil
-		}
 		labels = append(labels, label.Name)
-	}
-	for _, label := range b.requiredLabels {
-		if !slices.Contains(labels, label) {
-			return nil
-		}
 	}
 	return &ticketing.Ticket{
 		ID:          strconv.Itoa(story.ID),
@@ -567,6 +565,26 @@ func (b *ShortcutBackend) ticketWithEligibleLabels(story scStory) *ticketing.Tic
 		ExternalURL: story.AppURL,
 		RepoURL:     repoURLFromLinks(story.ExternalLinks),
 	}
+}
+
+func hasExcludedLabel(storyLabels []scLabel, excluded []string) bool {
+	for _, label := range storyLabels {
+		if slices.Contains(excluded, label.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAllLabels returns true if the story carries every one of the required
+// labels, compared exactly.
+func hasAllLabels(storyLabels []scLabel, required []string) bool {
+	for _, want := range required {
+		if !slices.ContainsFunc(storyLabels, func(l scLabel) bool { return l.Name == want }) {
+			return false
+		}
+	}
+	return true
 }
 
 // storyWorkflow fetches the story and returns the workflow it currently belongs

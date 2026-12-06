@@ -919,7 +919,8 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0)
 	for _, tr := range r.taskRuns {
-		if (tr.State == taskrun.StateRunning && tr.JobName != "") || tr.PendingJobName != "" {
+		if (tr.State == taskrun.StateRunning && tr.JobName != "") || tr.PendingJobName != "" ||
+			(tr.PendingMarkInProgress && !tr.IsTerminal()) {
 			running = append(running, tr)
 		}
 	}
@@ -928,12 +929,16 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	for _, tr := range running {
 		r.mu.RLock()
 		pending := tr.PendingJobName
+		checkJob := tr.State == taskrun.StateRunning
 		r.mu.RUnlock()
 		if pending != "" {
 			r.checkUnconfirmedJob(ctx, tr, pending)
 			continue
 		}
-		r.checkJobStatus(ctx, tr)
+		if checkJob {
+			r.checkJobStatus(ctx, tr)
+		}
+		r.retryMarkInProgress(ctx, tr)
 	}
 }
 

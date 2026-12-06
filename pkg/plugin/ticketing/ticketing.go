@@ -6,6 +6,7 @@ package ticketing
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
@@ -14,6 +15,13 @@ import (
 // InterfaceVersion is the current version of the TicketingBackend interface.
 // Bumped on breaking changes to the contract.
 const InterfaceVersion = 1
+
+// HTTPStatusError reports an unsuccessful HTTP response from a ticket backend.
+type HTTPStatusError int
+
+func (e HTTPStatusError) Error() string {
+	return fmt.Sprintf("unexpected status %d", int(e))
+}
 
 // Ticket represents a unit of work retrieved from a ticketing backend.
 type Ticket struct {
@@ -43,7 +51,7 @@ type Backend interface {
 	PollReadyTickets(ctx context.Context) ([]Ticket, error)
 
 	// MarkInProgress updates a ticket's state to indicate that an agent
-	// is actively working on it.
+	// is actively working on it. HTTP backends return HTTPStatusError for a 404.
 	MarkInProgress(ctx context.Context, ticketID string) error
 
 	// MarkComplete updates a ticket's state to indicate successful completion

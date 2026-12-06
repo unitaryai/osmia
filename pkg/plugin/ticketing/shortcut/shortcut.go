@@ -867,7 +867,7 @@ func (b *ShortcutBackend) doGet(ctx context.Context, url string) ([]byte, error)
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, ticketing.HTTPStatusError(resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -898,7 +898,7 @@ func (b *ShortcutBackend) doPost(ctx context.Context, url string, payload any) (
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, ticketing.HTTPStatusError(resp.StatusCode)
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
@@ -929,7 +929,7 @@ func (b *ShortcutBackend) doPut(ctx context.Context, url string, payload any) er
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return ticketing.HTTPStatusError(resp.StatusCode)
 	}
 	return nil
 }

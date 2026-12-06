@@ -465,7 +465,7 @@ func (b *LinearBackend) doGraphQL(ctx context.Context, query string, variables m
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, ticketing.HTTPStatusError(resp.StatusCode)
 	}
 
 	respBody, err := io.ReadAll(resp.Body)

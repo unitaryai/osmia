@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +26,7 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
 
 const recoveryNamespace = "osmia"
@@ -753,4 +758,77 @@ func TestRecoveryRetriesStoryProgressAfterInterruptedAdoption(t *testing.T) {
 	assert.Equal(t, []string{tr.TicketID, tr.TicketID}, backend.markedProgress)
 	require.True(t, restart().restoreRunningJobs(ctx))
 	assert.Len(t, backend.markedProgress, 2, "a confirmed run does not repeat the progress update")
+}
+
+func TestRecoveryAdoptsJobWhenStoryProgressFails(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		statuses     []int
+		finishJob    bool
+		wantAttempts int32
+	}{
+		{name: "retry after restart", statuses: []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable}, wantAttempts: 3},
+		{name: "story deleted at recovery", statuses: []int{http.StatusNotFound}, wantAttempts: 1},
+		{name: "story deleted before retry", statuses: []int{http.StatusServiceUnavailable, http.StatusNotFound}, wantAttempts: 2},
+		{name: "job finished", statuses: []int{http.StatusServiceUnavailable}, finishJob: true, wantAttempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tr := runningRun("tr-live", "k-live", "", time.Now())
+			tr.State = taskrun.StateQueued
+			tr.Claimed = true
+			tr.PendingJobName = "job-live"
+			store := taskrun.NewMemoryStore()
+			require.NoError(t, store.Save(ctx, tr))
+			job := agentJob(tr.PendingJobName)
+			client := fake.NewSimpleClientset(job)
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/stories/"+tr.TicketID+"/labels" {
+					if attempt := int(attempts.Add(1)); attempt <= len(tc.statuses) {
+						w.WriteHeader(tc.statuses[attempt-1])
+					}
+				}
+				fmt.Fprint(w, "{}")
+			}))
+			defer server.Close()
+			backend := shortcut.NewShortcutBackend("test-token", 1, testLogger(), shortcut.WithBaseURL(server.URL))
+			restart := func(options ...ReconcilerOption) *Reconciler {
+				return NewReconciler(testConfig(), testLogger(), append([]ReconcilerOption{
+					WithTaskRunStore(store), WithTicketing(backend), WithK8sClient(client), WithNamespace(recoveryNamespace),
+				}, options...)...)
+			}
+
+			startupCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			r := restart(WithStartupReady(cancel))
+			require.ErrorIs(t, r.Run(startupCtx, time.Hour), context.Canceled, "startup recovery should signal readiness")
+			got, ok := r.GetTaskRun(tr.IdempotencyKey)
+			require.True(t, ok)
+			assert.Equal(t, taskrun.StateRunning, got.State)
+			assert.Equal(t, job.Name, got.JobName)
+			assert.Empty(t, got.PendingJobName)
+			assert.EqualValues(t, 1, attempts.Load())
+
+			r = restart()
+			require.True(t, r.restoreRunningJobs(ctx))
+			assert.EqualValues(t, 1, attempts.Load())
+			if tc.finishJob {
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+				_, err := client.BatchV1().Jobs(recoveryNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			require.True(t, r.tick(ctx, true))
+			if tc.finishJob {
+				saved, err := store.Get(ctx, tr.ID)
+				require.NoError(t, err)
+				require.True(t, saved.IsTerminal())
+			}
+			require.True(t, r.tick(ctx, true))
+			r = restart()
+			require.True(t, r.restoreRunningJobs(ctx))
+			require.True(t, r.tick(ctx, true))
+			assert.Equal(t, tc.wantAttempts, attempts.Load())
+		})
+	}
 }

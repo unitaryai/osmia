@@ -75,6 +75,8 @@ type TaskRun struct {
 	Result      *engine.TaskResult `json:"result,omitempty"`
 	// PendingJobName identifies a submitted Job whose launch is not yet confirmed.
 	PendingJobName string `json:"pending_job_name,omitempty"`
+	// PendingMarkInProgress records a ticket update still due after adopting a Job.
+	PendingMarkInProgress bool `json:"pending_mark_in_progress,omitempty"`
 	// JobCreateDeadline anchors the wait for an unconfirmed Job.
 	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
 	// JobCreateAttemptedAt is the timestamp stored by controllers before deadlines were recorded.

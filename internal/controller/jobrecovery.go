@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sort"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -178,12 +180,7 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 		return r.markRelaunchRunning(tr, job.Name)
 	}
 
-	if unconfirmedInitialStory(tr) {
-		// Keep the persisted pending record until the ticket update succeeds.
-		if err := r.markStoryInProgress(ctx, tr.TicketID); err != nil {
-			return err
-		}
-	}
+	progressPending := unconfirmedInitialStory(tr) && !r.tryMarkRecoveredStoryInProgress(ctx, tr.TicketID)
 
 	r.mu.Lock()
 	if tr.State != taskrun.StateRunning {
@@ -196,6 +193,7 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 	needsSecretOwner := tr.PendingJobName != ""
 	tr.JobName = job.Name
 	tr.ClearPendingJob()
+	tr.PendingMarkInProgress = tr.PendingMarkInProgress || progressPending
 	r.mu.Unlock()
 
 	if needsSecretOwner {
@@ -204,6 +202,45 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 		}
 	}
 	return nil
+}
+
+// tryMarkRecoveredStoryInProgress reports whether the update has settled.
+func (r *Reconciler) tryMarkRecoveredStoryInProgress(ctx context.Context, ticketID string) bool {
+	if r.ticketing == nil {
+		return true
+	}
+	err := r.ticketing.MarkInProgress(ctx, ticketID)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
+		r.logger.WarnContext(ctx, "ticket not found while marking recovered run in progress", "ticket_id", ticketID, "error", err)
+		return true
+	}
+	r.logger.WarnContext(ctx, "will retry marking recovered run in progress", "ticket_id", ticketID, "error", err)
+	return false
+}
+
+func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRun) {
+	r.mu.RLock()
+	retry := tr.PendingMarkInProgress && !tr.IsTerminal()
+	r.mu.RUnlock()
+	if !retry || !r.tryMarkRecoveredStoryInProgress(ctx, tr.TicketID) {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if tr.IsTerminal() {
+		return
+	}
+	saved := *tr
+	saved.PendingMarkInProgress = false
+	if err := r.taskRunStore.Save(ctx, &saved); err != nil {
+		r.logger.ErrorContext(ctx, "failed to save ticket progress update", "task_run_id", tr.ID, "error", err)
+		return
+	}
+	tr.PendingMarkInProgress = false
 }
 
 func (r *Reconciler) recoverApproval(ctx context.Context, tr *taskrun.TaskRun) error {

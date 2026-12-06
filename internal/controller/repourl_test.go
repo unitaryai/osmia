@@ -160,12 +160,19 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 			wantState: taskrun.StateFailed,
 			wantJobs:  0,
 		},
+		{
+			name:      "userinfo in a scheme-relative URL is refused",
+			slackURL:  "//example-user@github.com/org/repo",
+			wantState: taskrun.StateFailed,
+			wantJobs:  0,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testConfig()
 			cfg.GuardRails.AllowedRepos = []string{
+				"//example-user@github.com/org/*",
 				"git@github.com:org/*",
 				"https://example-user@github.com/org/*",
 				"https://github.com/org/*",

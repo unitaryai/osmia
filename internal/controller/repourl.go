@@ -170,14 +170,22 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 	}
 }
 
+// validateRepositoryURLForStorage refuses URLs whose userinfo would be a
+// credential; SSH and SCP-style addresses keep their user name.
 func validateRepositoryURLForStorage(raw string) error {
 	scheme, _, _ := strings.Cut(strings.TrimSpace(raw), ":")
-	if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+	isHTTP := strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		if isHTTP {
+			return fmt.Errorf("repository URL is malformed or contains userinfo")
+		}
 		return nil
 	}
-
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.User != nil || (parsed.Host == "" && strings.Contains(raw, "@")) {
+	if parsed.User != nil && !strings.EqualFold(parsed.Scheme, "ssh") {
+		return fmt.Errorf("repository URL is malformed or contains userinfo")
+	}
+	if isHTTP && parsed.Host == "" && strings.Contains(raw, "@") {
 		return fmt.Errorf("repository URL is malformed or contains userinfo")
 	}
 	return nil

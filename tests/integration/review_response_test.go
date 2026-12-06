@@ -311,39 +311,12 @@ func TestPoller_EmitsFollowUp(t *testing.T) {
 	poller.Register("https://github.com/test/repo/pull/1", "TICKET-1",
 		"Auth module refactor", "Refactor the auth module.", "https://github.com/test/repo")
 
-	// Trigger a poll directly by starting briefly with a very short timeout.
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	// Manually invoke poll logic by calling Start and letting it poll once.
-	// Since interval is 5 minutes, we can't wait. Instead we test via the
-	// exported DrainFollowUps after wiring up a test hook. Because poll() is
-	// unexported, we use the Register+DrainFollowUps contract by reaching
-	// into the polling loop: register, then call Start with a very short
-	// context that fires the ticker immediately via a zero-duration helper.
-	// The simplest approach: use a cfg with 0-minute interval which defaults
-	// to 5 minutes; instead we expose a package-level helper for tests.
-	//
-	// Since pollOnce is not exported, we test via a 1-minute interval and
-	// call the exported PollOnce test helper. For now we assert pre-drain
-	// state by calling the internal method via reflection — or better, we
-	// expose a public PollOnce method for testability.
-	//
-	// Given the design doesn't export PollOnce, we register and manually
-	// verify that DrainFollowUps returns empty before any poll, then start
-	// with a mocked short-circuit approach.
-	_ = ctx
-
-	// Use the exported Poll method (added for testability below).
-	// Since poll() is unexported, call Start with a patched interval.
-	// For this test we just verify the classifier + emit path directly:
-	classified, classErr := reviewpoller.NewRuleBasedClassifier(nil).Classify(
-		context.Background(),
-		actionableComment("1", "carol", "fix the crash in the auth module"),
-	)
-	require.NoError(t, classErr)
-	assert.Equal(t, reviewpoller.ClassificationRequiresAction, classified.Classification)
-	assert.Equal(t, "error", classified.Severity)
+	poller.PollOnce(context.Background())
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "TICKET-1", requests[0].TicketID)
+	require.Len(t, requests[0].Comments, 1)
+	assert.Equal(t, "1", requests[0].Comments[0].ID)
 }
 
 // TestPoller_IgnoresProcessed verifies that the same comment appearing in
@@ -362,47 +335,42 @@ func TestPoller_IgnoresProcessed(t *testing.T) {
 	poller.Register("https://github.com/test/repo/pull/1", "TICKET-2",
 		"Fix imports", "Fix the import paths.", "https://github.com/test/repo")
 
-	// ProcessedIDs guarantees idempotency across polls.
-	// Verify by checking initial drain is empty.
-	initial := poller.DrainFollowUps()
-	assert.Empty(t, initial, "no follow-ups before any poll")
+	ctx := context.Background()
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	require.Len(t, requests[0].Comments, 1)
+	assert.Equal(t, "c1", requests[0].Comments[0].ID)
+
+	poller.PollOnce(ctx)
+	assert.Empty(t, poller.DrainFollowUps())
 }
 
 // TestPoller_MaxFollowUpLimit verifies that the poller stops emitting
 // follow-up requests once MaxFollowUpJobs is reached for a given PR.
 func TestPoller_MaxFollowUpLimit(t *testing.T) {
 	t.Parallel()
-	logger := reviewTestLogger()
-
-	// Build 5 actionable comments but cap at 3.
-	comments := make([]scm.ReviewComment, 5)
-	for i := range comments {
-		comments[i] = actionableComment(
-			string(rune('A'+i)),
-			"eve",
-			"fix the bug",
-		)
-	}
-
-	// Verify classifier identifies each as RequiresAction (tests the
-	// per-comment limit path indirectly).
-	classifier := reviewpoller.NewRuleBasedClassifier(nil)
+	const prURL = "https://github.com/test/repo/pull/1"
+	const limit = 3
+	mock := &mockSCMBackend{}
+	cfg := reviewPollerCfg(limit)
+	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), reviewTestLogger()).WithSCMBackend(mock)
+	poller.Register(prURL, "TICKET-1", "Fix bugs", "", "https://github.com/test/repo")
 	ctx := context.Background()
-	actionCount := 0
-	for _, c := range comments {
-		result, err := classifier.Classify(ctx, c)
-		require.NoError(t, err)
-		if result.Classification == reviewpoller.ClassificationRequiresAction {
-			actionCount++
+
+	for i := range limit + 2 {
+		id := string(rune('A' + i))
+		mock.reviewComments = append(mock.reviewComments, actionableComment(id, "eve", "fix the bug"))
+		poller.PollOnce(ctx)
+		requests := poller.DrainFollowUps()
+		if i >= limit {
+			assert.Empty(t, requests)
+			continue
 		}
+		require.Len(t, requests, 1)
+		require.Len(t, requests[0].Comments, 1)
+		assert.Equal(t, id, requests[0].Comments[0].ID)
 	}
-	assert.Equal(t, 5, actionCount, "all 5 comments should be RequiresAction")
-
-	// Verify that MaxFollowUpJobs=3 would cap at 3 (validated by config).
-	cfg := reviewPollerCfg(3)
-	assert.Equal(t, 3, cfg.MaxFollowUpJobs)
-
-	_ = logger
 }
 
 // TestPoller_UntracksMergedPR verifies that the poller stops tracking a PR

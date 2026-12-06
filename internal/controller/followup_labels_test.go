@@ -11,6 +11,8 @@ import (
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
+	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -31,6 +33,7 @@ func TestProcessFollowUpTaskCarriesParentLabels(t *testing.T) {
 	const prURL = "https://github.com/example/repo/pull/7"
 	origin := succeeded("origin", prURL, time.Now())
 	origin.TicketID = "sc-1"
+	origin.RepoURL = "https://github.com/example/repo"
 	require.NoError(t, r.taskRunStore.Save(context.Background(), origin))
 	r.processFollowUpTask(context.Background(), reviewpoller.FollowUpRequest{
 		TicketID:      "sc-1",
@@ -38,9 +41,72 @@ func TestProcessFollowUpTaskCarriesParentLabels(t *testing.T) {
 		RepoURL:       "https://github.com/example/repo",
 		PRURL:         prURL,
 		BranchName:    "feature/widget",
+		SourceRepoURL: origin.RepoURL,
 	})
 
 	require.Equal(t, 1, eng.buildCalled)
 	assert.Equal(t, "feature/widget", eng.lastTask.PriorBranchName)
 	assert.Equal(t, []string{"osmia-plugins:build", "lang:go"}, eng.lastTask.Labels)
+}
+
+func TestReviewFollowUpDeclinesUnverifiedOrigin(t *testing.T) {
+	const repo = "https://gitlab.com/team/repo"
+	const mr = repo + "/-/merge_requests/7"
+	for _, tt := range []struct {
+		name, branch, sourceRepo, ticketRepo string
+		attempts                             []string
+	}{
+		{name: "SCM omits branch", sourceRepo: repo},
+		{name: "SCM omits source repository", branch: "actual"},
+		{name: "source is a fork", branch: "actual", sourceRepo: "https://gitlab.com/fork/repo"},
+		{name: "source differs from the ticket repository", branch: "actual", sourceRepo: repo, ticketRepo: "https://gitlab.com/other/repo"},
+		{name: "legacy run switched engines", branch: "actual", sourceRepo: repo, attempts: []string{"codex", "claude-code"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := taskrun.NewMemoryStore()
+			origin := succeeded("origin", mr, time.Now())
+			origin.RepoURL, origin.Result.BranchName = repo, "stored"
+			if tt.ticketRepo != "" {
+				origin.RepoURL = tt.ticketRepo
+			}
+			origin.EngineAttempts = tt.attempts
+			require.NoError(t, store.Save(ctx, origin))
+			k8s := fake.NewSimpleClientset()
+			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(&recordingEngine{name: "claude-code"}),
+				WithK8sClient(k8s), WithJobBuilder(&mockJobBuilder{}), WithNamespace("test-ns"))
+			defer r.stopEarly()
+
+			r.processFollowUpTask(ctx, reviewpoller.FollowUpRequest{
+				PRURL: mr, TicketID: origin.TicketID,
+				RepoURL: origin.RepoURL, BranchName: tt.branch, SourceRepoURL: tt.sourceRepo,
+			})
+			assert.Empty(t, k8s.Actions())
+			runs, err := store.List(ctx)
+			require.NoError(t, err)
+			require.Len(t, runs, 1, "declined follow-ups must not create a pending run")
+		})
+	}
+}
+
+func TestResultEngineKeepsFirstReporterForEachMR(t *testing.T) {
+	const firstMR = "https://gitlab.com/team/repo/-/merge_requests/7"
+	const secondMR = "https://gitlab.com/team/repo/-/merge_requests/8"
+	tr := taskrun.New("origin", "key", "ticket", "claude-code")
+	for _, step := range []struct{ engineName, mrURL, wantEngine string }{
+		{"claude-code", firstMR, "claude-code"},
+		{"codex", firstMR, "claude-code"},
+		{"codex", secondMR, "codex"},
+		{"aider", firstMR, "claude-code"},
+	} {
+		tr.CurrentEngine = step.engineName
+		recordAttemptResult(tr, &engine.TaskResult{MergeRequestURL: step.mrURL})
+		assert.Equal(t, step.wantEngine, tr.ResultEngine)
+		clearPreviousAttemptResult(tr)
+	}
+
+	recordAttemptResult(tr, &engine.TaskResult{MergeRequestURL: secondMR})
+	recordAttemptResult(tr, &engine.TaskResult{Success: true})
+	assert.Equal(t, firstMR, completedResult(tr).MergeRequestURL)
+	assert.Equal(t, "claude-code", tr.ResultEngine, "a result without an MR inherits the previous MR's provenance")
 }

@@ -181,6 +181,7 @@ func (e *ClineEngine) BuildExecutionSpec(task engine.Task, config engine.EngineC
 	spec := &engine.ExecutionSpec{
 		Image:                 image,
 		Command:               command,
+		LiteralCommand:        true,
 		Env:                   env,
 		SecretEnv:             secretEnv,
 		ResourceRequests:      config.ResourceRequests,

@@ -317,7 +317,7 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	const (
 		repoURL = "https://gitlab.com/team/repo"
 		mrURL   = repoURL + "/-/merge_requests/42"
-		branch  = "tool/check"
+		branch  = "scm/review-branch"
 		body    = "Please fix the error handling.\nInclude the original error."
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -330,12 +330,12 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	origin.CurrentEngine = "codex"
 	origin.ResultEngine = command.Name
 	origin.RepoURL = repoURL
-	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: branch}
+	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: "stale/result-branch"}
 	require.NoError(t, origin.Transition(taskrun.StateRunning))
 	require.NoError(t, origin.Transition(taskrun.StateSucceeded))
 	require.NoError(t, store.Save(ctx, origin))
 
-	backend := commandReviewSCM{comments: []scm.ReviewComment{{
+	backend := commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: repoURL}, comments: []scm.ReviewComment{{
 		ID: "comment-1", Author: "review-bot", FilePath: "main.go", Line: 3, Body: body, Created: time.Now(),
 	}}}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(&backend)
@@ -390,14 +390,15 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 type commandReviewSCM struct {
 	scm.Backend
 	comments []scm.ReviewComment
+	status   scm.PullRequest
 }
 
 func (b commandReviewSCM) ListReviewComments(context.Context, string) ([]scm.ReviewComment, error) {
 	return b.comments, nil
 }
 
-func (commandReviewSCM) GetPullRequestStatus(context.Context, string) (*scm.PullRequest, error) {
-	return &scm.PullRequest{State: "open", BranchName: "different-from-result"}, nil
+func (b commandReviewSCM) GetPullRequestStatus(context.Context, string) (*scm.PullRequest, error) {
+	return &b.status, nil
 }
 
 func TestTournamentJudgeRefusesCommand(t *testing.T) {

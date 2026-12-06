@@ -1133,7 +1133,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// earlier attempt is stored, and the review poller finds it after a
 	// restart.
 	result := completedResult(tr)
-	recordCompletedResult(tr, &result)
+	tr.Result = &result
 	r.mu.Unlock()
 
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -1311,15 +1311,16 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		ID:          fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli()),
 		Title:       req.OriginalTitle + " [review follow-up]",
 		Description: req.EnrichedDescription,
-		RepoURL:     req.RepoURL,
+		RepoURL:     req.SourceRepoURL,
 		TicketType:  "issue",
 	}
 
-	engineName, branch, err := r.reviewOrigin(ctx, req)
+	engineName, err := r.reviewOrigin(ctx, req)
 	if err != nil {
 		r.logger.WarnContext(ctx, "cannot launch review follow-up", "pr_url", req.PRURL, "error", err)
 		return
 	}
+	branch := req.BranchName
 	eng := r.engines[engineName]
 	engineChain := []string{engineName}
 
@@ -2090,7 +2091,7 @@ func (r *Reconciler) resolvePreMergeApproval(ctx context.Context, tr *taskrun.Ta
 	// Set before the save, as in handleJobComplete, so a restored merge
 	// request is stored.
 	result := completedResult(tr)
-	recordCompletedResult(tr, &result)
+	tr.Result = &result
 	r.mu.Unlock()
 
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -2199,20 +2200,27 @@ func reportedFailureReason(result *engine.TaskResult) string {
 	return "agent reported failure: " + result.Summary
 }
 
-// recordAttemptResult retains the engine that reported the MR across relaunches.
+// recordAttemptResult retains the first engine that reported each merge request.
 func recordAttemptResult(tr *taskrun.TaskRun, result *engine.TaskResult) {
+	if previousMR := priorMergeRequestURL(tr); previousMR != "" {
+		rememberMergeRequestEngine(tr, previousMR, tr.ResultEngine)
+	}
 	tr.Result = result
-	if validatedMergeRequestURL(result) != "" {
-		tr.ResultEngine = tr.CurrentEngine
+	tr.ResultEngine = ""
+	if mrURL := priorMergeRequestURL(tr); mrURL != "" {
+		tr.ResultEngine = rememberMergeRequestEngine(tr, mrURL, tr.CurrentEngine)
 	}
 }
 
-func recordCompletedResult(tr *taskrun.TaskRun, result *engine.TaskResult) {
-	if tr.ResultEngine == "" || validatedMergeRequestURL(tr.Result) != "" {
-		recordAttemptResult(tr, result)
-		return
+func rememberMergeRequestEngine(tr *taskrun.TaskRun, mrURL, engineName string) string {
+	if firstEngine, exists := tr.MergeRequestEngines[mrURL]; exists {
+		return firstEngine
 	}
-	tr.Result = result
+	if tr.MergeRequestEngines == nil {
+		tr.MergeRequestEngines = make(map[string]string)
+	}
+	tr.MergeRequestEngines[mrURL] = engineName
+	return engineName
 }
 
 // clearPreviousAttemptResult drops the result of the attempt a new Job

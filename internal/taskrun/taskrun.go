@@ -73,6 +73,8 @@ type TaskRun struct {
 	Result      *engine.TaskResult `json:"result,omitempty"`
 	// ResultEngine is the engine that reported the merge request retained on this run.
 	ResultEngine string `json:"result_engine,omitempty"`
+	// MergeRequestEngines retains the first reporter for each MR across attempts.
+	MergeRequestEngines map[string]string `json:"merge_request_engines,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -582,4 +583,27 @@ func TestPollOnceFiltersReviewAuthors(t *testing.T) {
 			assert.Equal(t, tt.wantIDs, ids)
 		})
 	}
+}
+
+func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
+	ctx := context.Background()
+	cfg := baseCfg()
+	cfg.MaxFollowUpJobs = 1
+	large := fakeComment("large")
+	large.Body = strings.Repeat("é", 100*1024) + "x"
+	backend := &fakeSCMBackend{comments: []scm.ReviewComment{large}}
+	p := New(cfg, requiresActionClassifier(), testLogger()).WithSCMBackend(backend)
+	p.Register("https://example.com/pr/1", "T-1", "Title", "Description", "https://example.com/repo")
+
+	p.PollOnce(ctx)
+	assert.True(t, len(p.DrainFollowUps()) == 0, "oversized feedback must not emit a follow-up")
+
+	boundary := fakeComment("boundary")
+	boundary.Body = strings.Repeat("é", 100*1024)
+	backend.comments = []scm.ReviewComment{boundary}
+	p.PollOnce(ctx)
+	followUps := p.DrainFollowUps()
+	require.Len(t, followUps, 1, "the oversized batch must not spend the follow-up slot")
+	require.Len(t, followUps[0].Comments, 1)
+	assert.Equal(t, "boundary", followUps[0].Comments[0].ID)
 }

@@ -100,8 +100,11 @@ type ghPR struct {
 
 // ghHead is the head/base branch info from a PR response.
 type ghHead struct {
-	Ref string `json:"ref"`
-	SHA string `json:"sha"`
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo struct {
+		HTMLURL string `json:"html_url"`
+	} `json:"repo"`
 }
 
 // CreateBranch creates a new branch in the repository from the specified
@@ -424,14 +427,15 @@ func prFromGH(pr ghPR) *scm.PullRequest {
 		state = "merged"
 	}
 	return &scm.PullRequest{
-		ID:          strconv.Itoa(pr.Number),
-		Number:      pr.Number,
-		Title:       pr.Title,
-		Description: pr.Body,
-		URL:         pr.HTMLURL,
-		BranchName:  pr.Head.Ref,
-		BaseBranch:  pr.Base.Ref,
-		State:       state,
+		ID:            strconv.Itoa(pr.Number),
+		Number:        pr.Number,
+		Title:         pr.Title,
+		Description:   pr.Body,
+		URL:           pr.HTMLURL,
+		BranchName:    pr.Head.Ref,
+		SourceRepoURL: pr.Head.Repo.HTMLURL,
+		BaseBranch:    pr.Base.Ref,
+		State:         state,
 	}
 }
 

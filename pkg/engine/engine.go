@@ -153,9 +153,11 @@ type SecretKeyRef struct {
 // ExecutionSpec is an engine-agnostic description of what to run.
 // The core JobBuilder translates this into a K8s Job (or Docker run, etc).
 type ExecutionSpec struct {
-	Image   string            `json:"image"`
-	Command []string          `json:"command"`
-	Env     map[string]string `json:"env"`
+	Image   string   `json:"image"`
+	Command []string `json:"command"`
+	// LiteralCommand preserves dollar expressions in Kubernetes command arguments.
+	LiteralCommand bool              `json:"literal_command,omitempty"`
+	Env            map[string]string `json:"env"`
 	// SecretEnv maps env var names to Kubernetes Secret names. The entire
 	// named secret is mounted via envFrom (all keys become env vars). Use
 	// SecretKeyRefs when the secret key name differs from the env var name.

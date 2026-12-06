@@ -155,6 +155,7 @@ func (e *OpenCodeEngine) BuildExecutionSpec(task engine.Task, config engine.Engi
 	spec := &engine.ExecutionSpec{
 		Image:                 image,
 		Command:               command,
+		LiteralCommand:        true,
 		Env:                   env,
 		SecretEnv:             secretEnv,
 		ResourceRequests:      config.ResourceRequests,

@@ -747,7 +747,7 @@ review_response:
 | `reply_to_comments` | bool | `true` | Post an acknowledgement reply to each actionable comment |
 | `resolve_threads` | bool | `false` | Resolve discussion threads on follow-up completion. Only supported on GitLab |
 | `llm_classifier` | bool | `false` | Use LLM-backed classification with rule-based fallback |
-| `bot_authors` | list | unset | When set, only comments from these usernames can trigger follow-ups. Matching is case-insensitive. An empty list disables comment-triggered follow-ups. |
+| `bot_authors` | list | unset | When set, only comments from these usernames can trigger follow-ups. Matching is case-insensitive. An empty list disables comment-triggered follow-ups. The allowlist uses the original author of an edited comment, and edits after processing are ignored. |
 | `ignore_summary_authors` | list | `[]` | Regex patterns for author usernames whose non-inline comments (summaries, coverage reports) are ignored. Inline diff comments from these authors are still processed. Merged with built-in defaults (`osmia`, `dependabot`, `github-actions[bot]`, `copilot`, `gemini-code-assist`, `coderabbit-ai`) |
 | `fix_failed_pipelines` | bool | `false` | Start a follow-up job when the CI pipeline on a PR Osmia opened fails. See [Failed pipelines](#failed-pipelines) |
 

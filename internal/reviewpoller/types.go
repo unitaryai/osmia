@@ -98,6 +98,8 @@ type RestoredPR struct {
 // pipeline, is found on a tracked PR. The controller drains these and
 // submits new K8s Jobs.
 type FollowUpRequest struct {
+	// SourceRepoURL is the SCM-reported repository that owns BranchName.
+	SourceRepoURL string
 	// PRURL is the HTML URL of the pull/merge request.
 	PRURL string
 	// BranchName is the source branch reported by the SCM backend.

@@ -451,6 +451,7 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 	spec := &engine.ExecutionSpec{
 		Image:                 image,
 		Command:               command,
+		LiteralCommand:        true,
 		Env:                   env,
 		SecretKeyRefs:         secretKeyRefs,
 		ResourceRequests:      config.ResourceRequests,

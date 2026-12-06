@@ -237,25 +237,33 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		return
 	}
 
-	if !p.takeFollowUpSlot(prURL, pr, pipeline) {
-		return
-	}
-
-	replyIDs, threadIDs := p.acknowledgeComments(ctx, backend, prURL, actionable)
-
 	req := FollowUpRequest{
 		PRURL:               pr.PRURL,
 		BranchName:          status.BranchName,
+		SourceRepoURL:       status.SourceRepoURL,
 		TicketID:            pr.TicketID,
 		OriginalTitle:       pr.OriginalTitle,
 		OriginalDescription: pr.OriginalDescription,
 		RepoURL:             pr.RepoURL,
 		Comments:            actionable,
-		EnrichedDescription: buildEnrichedDescription(pr.OriginalDescription, actionable, pipeline),
-		ReplyCommentIDs:     replyIDs,
-		ThreadIDs:           threadIDs,
 		FailedPipeline:      pipeline,
 	}
+	const maxFeedbackBytes = 200 * 1024
+	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
+		if pipeline != nil {
+			p.mu.Lock()
+			pr.HandledPipelineID = pipeline.ID
+			p.mu.Unlock()
+		}
+		p.logger.Warn("review feedback exceeds size limit, skipping follow-up", "pr_url", prURL, "bytes", size, "limit_bytes", maxFeedbackBytes)
+		return
+	}
+	if !p.takeFollowUpSlot(prURL, pr, pipeline) {
+		return
+	}
+
+	req.EnrichedDescription = buildEnrichedDescription(pr.OriginalDescription, actionable, pipeline)
+	req.ReplyCommentIDs, req.ThreadIDs = p.acknowledgeComments(ctx, backend, prURL, actionable)
 
 	p.mu.Lock()
 	p.followUps = append(p.followUps, req)

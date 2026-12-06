@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -62,6 +63,7 @@ type releaseFixture struct {
 	scm                  *mergeReleaseSCM
 	kube                 releaseTestKube
 	originLog, resultLog string
+	originLogs           sync.Map
 	originFinishedAt     time.Time
 	clock                *clocktesting.FakeClock
 	commentError         error
@@ -90,6 +92,8 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 		log := f.originLog
 		if strings.Contains(req.URL.Path, "/release-pod/") {
 			log = f.resultLog
+		} else if stored, ok := f.originLogs.Load(path.Base(path.Dir(req.URL.Path))); ok {
+			log = stored.(string)
 		}
 		return commandAPIResponse(http.StatusOK, "text/plain", log+"\n"), nil
 	})
@@ -114,15 +118,18 @@ func (f *releaseFixture) openStore() *taskrun.SQLiteStore {
 	return store
 }
 
-func (f *releaseFixture) start(store taskrun.TaskRunStore) (*Reconciler, *reviewpoller.Poller, *mockTicketing, func()) {
+func (f *releaseFixture) start(store taskrun.TaskRunStore, options ...ReconcilerOption) (*Reconciler, *reviewpoller.Poller, *mockTicketing, func()) {
 	f.t.Helper()
 	logger := f.logger
 	poller := reviewpoller.New(f.cfg.ReviewResponse, nil, logger).WithSCMBackend(f.scm)
 	tb := newMockTicketing(nil)
 	tickets := &releaseTestTicketing{mockTicketing: tb, ready: make(chan struct{}), posts: &f.posts, commentError: f.commentError}
-	r := NewReconciler(f.cfg, logger, WithReviewPoller(poller), WithSCMBackend(f.scm), WithEngine(command.New(*f.cfg.Engines.Command)),
+	defaults := []ReconcilerOption{
+		WithReviewPoller(poller), WithSCMBackend(f.scm), WithEngine(command.New(*f.cfg.Engines.Command)),
 		WithTaskRunStore(store), WithTicketing(tickets), WithK8sClient(f.kube), WithNamespace(releaseNamespace),
-		WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)))
+		WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)),
+	}
+	r := NewReconciler(f.cfg, logger, append(defaults, options...)...)
 	r.mergeReleaseClock = f.clock
 	ctx, cancel := context.WithCancel(f.ctx)
 	done := make(chan struct{})
@@ -303,12 +310,17 @@ func (t *releaseTestTicketing) PollReadyTickets(ctx context.Context) ([]ticketin
 
 type mergeReleaseSCM struct {
 	scm.Backend
-	mu      sync.Mutex
-	status  scm.PullRequest
-	err     error
-	baseURL string
-	echoURL bool
-	lookups atomic.Int32
+	mu            sync.Mutex
+	status        scm.PullRequest
+	requests      map[string]scm.PullRequest
+	requestErrors map[string]error
+	comments      map[string][]string
+	noteError     error
+	acceptNote    bool
+	err           error
+	baseURL       string
+	echoURL       bool
+	lookups       atomic.Int32
 }
 
 func (*mergeReleaseSCM) Name() string { return "gitlab" }
@@ -325,7 +337,43 @@ func (s *mergeReleaseSCM) set(status scm.PullRequest) {
 func (s *mergeReleaseSCM) merge() {
 	status := openReleaseRequest()
 	status.State, status.MergeSHA = "merged", releaseSHA
+	status.MergedAt = releaseAttemptFinish
 	s.set(status)
+}
+
+func (s *mergeReleaseSCM) setRequest(request scm.PullRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.requests == nil {
+		s.requests = make(map[string]scm.PullRequest)
+	}
+	s.requests[request.URL] = request
+}
+
+func (s *mergeReleaseSCM) ReplyToComment(_ context.Context, requestURL, _, _, body string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.noteError != nil && !s.acceptNote {
+		return s.noteError
+	}
+	if s.comments == nil {
+		s.comments = make(map[string][]string)
+	}
+	s.comments[requestURL] = append(s.comments[requestURL], body)
+	return s.noteError
+}
+
+func (s *mergeReleaseSCM) ListReviewComments(_ context.Context, requestURL string) ([]scm.ReviewComment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.noteError != nil && !s.acceptNote {
+		return nil, s.noteError
+	}
+	var notes []scm.ReviewComment
+	for _, body := range s.comments[requestURL] {
+		notes = append(notes, scm.ReviewComment{Body: body})
+	}
+	return notes, nil
 }
 
 func (s *mergeReleaseSCM) GetPullRequestStatus(_ context.Context, requestURL string) (*scm.PullRequest, error) {
@@ -334,6 +382,12 @@ func (s *mergeReleaseSCM) GetPullRequestStatus(_ context.Context, requestURL str
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return nil, s.err
+	}
+	if err := s.requestErrors[requestURL]; err != nil {
+		return nil, err
+	}
+	if request, ok := s.requests[requestURL]; ok {
+		return &request, nil
 	}
 	status := s.status
 	if s.echoURL {
@@ -428,9 +482,7 @@ func (p releaseTestPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.
 func completeReleaseTestJob(t *testing.T, kube releaseTestKube, job batchv1.Job, podName string, finishedAt time.Time) {
 	t.Helper()
 	ctx := context.Background()
-	if job.UID == "" {
-		job.UID = types.UID(podName + "-job-uid")
-	}
+	require.NotEmpty(t, job.UID)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: podName, UID: types.UID(podName + "-uid"),
@@ -448,7 +500,7 @@ func completeReleaseTestJob(t *testing.T, kube releaseTestKube, job batchv1.Job,
 	}
 	_, err := kube.CoreV1().Pods(job.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	require.NoError(t, err)
-	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
-	_, err = kube.BatchV1().Jobs(job.Namespace).Update(ctx, &job, metav1.UpdateOptions{})
+	_, err = kube.BatchV1().Jobs(job.Namespace).Patch(ctx, job.Name, types.MergePatchType,
+		[]byte(`{"status":{"conditions":[{"type":"Complete","status":"True"}]}}`), metav1.PatchOptions{}, "status")
 	require.NoError(t, err)
 }

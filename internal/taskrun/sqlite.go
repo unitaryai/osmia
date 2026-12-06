@@ -36,6 +36,16 @@ const mergeReleaseWork = `json_extract(content_json, '$.comment_pending') <> ''
 
 const createTaskRunsMergeReleaseWorkIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_merge_release_work ON task_runs(id) WHERE ` + mergeReleaseWork
 
+const recoveringMergeRelease = `(state = 'Running' AND json_extract(content_json, '$.merge_release') IS NOT NULL)
+	OR json_extract(content_json, '$.merge_release.job_finalizer_pending') = 1`
+
+const createTaskRunsRecoveringMergeReleaseIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_recovering_merge_release ON task_runs(id) WHERE ` + recoveringMergeRelease
+
+const queuedMergeRelease = `json_extract(content_json, '$.merge_release_watch') = 'pending'
+	AND json_extract(content_json, '$.observed_merge') IS NOT NULL`
+
+const createTaskRunsQueuedMergeReleaseIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_queued_merge_release ON task_runs(id) WHERE ` + queuedMergeRelease
+
 // SQLiteStore is a TaskRunStore backed by a SQLite database using the
 // pure-Go modernc.org/sqlite driver (no CGO required). The full TaskRun is
 // marshalled as JSON into the content_json column, which is the source of
@@ -95,6 +105,8 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		createTaskRunsTicketIdx,
 		createTaskRunsStateIdx,
 		createTaskRunsMergeReleaseWorkIdx,
+		createTaskRunsRecoveringMergeReleaseIdx,
+		createTaskRunsQueuedMergeReleaseIdx,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -222,7 +234,7 @@ func (s *SQLiteStore) List(ctx context.Context) ([]*TaskRun, error) {
 
 // ListMergeReleaseWork returns releases and origins requiring another poll.
 func (s *SQLiteStore) ListMergeReleaseWork(ctx context.Context) ([]*TaskRun, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT content_json FROM task_runs WHERE `+mergeReleaseWork)
+	rows, err := s.db.QueryContext(ctx, `SELECT content_json FROM task_runs WHERE (`+mergeReleaseWork+`) OR (`+queuedMergeRelease+`) OR (`+recoveringMergeRelease+`)`)
 	if err != nil {
 		return nil, fmt.Errorf("listing pending merge release work: %w", err)
 	}

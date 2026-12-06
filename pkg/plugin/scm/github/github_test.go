@@ -235,7 +235,7 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 		_, _ = w.Write([]byte(`{"number":42,"html_url":"https://github.com/acme/widgets/pull/42",
 			"state":"closed","merged":true,"merge_commit_sha":"abc123",
 			"head":{"ref":"feature/x","repo":{"id":106}},"base":{"ref":"main","repo":{"id":105}},
-			"user":{"login":"publisher-bot"},"created_at":"2026-01-02T03:04:05Z"}`))
+			"user":{"login":"publisher-bot"},"created_at":"2026-01-02T03:04:05Z","merged_at":"2026-01-02T04:04:05Z"}`))
 	}))
 	defer srv.Close()
 
@@ -250,6 +250,7 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 	assert.EqualValues(t, 106, pr.SourceProjectID)
 	assert.Equal(t, "publisher-bot", pr.Author)
 	assert.Equal(t, "2026-01-02T03:04:05Z", pr.CreatedAt.Format(time.RFC3339))
+	assert.Equal(t, "2026-01-02T04:04:05Z", pr.MergedAt.Format(time.RFC3339))
 	_, err = b.GetPullRequestStatus(context.Background(), srv.URL+"/acme/widgets/pull/42")
 	require.NoError(t, err)
 }

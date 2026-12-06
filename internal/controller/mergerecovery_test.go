@@ -68,7 +68,7 @@ func TestMergeReleaseOriginRetriesSCMFailures(t *testing.T) {
 			require.NoError(t, f.jobs().Delete(f.ctx, pending.JobName, metav1.DeleteOptions{}))
 			status := openReleaseRequest()
 			if tt.merged {
-				status.State, status.MergeSHA = "merged", releaseSHA
+				status.State, status.MergeSHA, status.MergedAt = "merged", releaseSHA, releaseAttemptFinish
 			}
 			f.scm.set(status)
 			store = f.openStore()
@@ -135,15 +135,17 @@ func TestMergeReleaseLaunchWithoutJob(t *testing.T) {
 		restart     bool
 	}{
 		{"definitive create rejection", apierrors.NewForbidden(batchv1.Resource("jobs"), "release", errors.New("rejected")), false},
-		{"transient create error expires in live polling", apierrors.NewServiceUnavailable("unavailable"), false},
-		{"transient create error expires on startup", apierrors.NewServiceUnavailable("unavailable"), true},
+		{"transient create error retries in live polling", apierrors.NewServiceUnavailable("unavailable"), false},
+		{"transient create error retries on startup", apierrors.NewServiceUnavailable("unavailable"), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
 			store := f.openStore()
+			var rejected bool
 			f.kube.Interface.(*fake.Clientset).PrependReactor("create", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
 				job := action.(ktesting.CreateAction).GetObject().(*batchv1.Job)
-				if strings.HasPrefix(job.Name, "osmia-release-") {
+				if strings.HasPrefix(job.Name, "osmia-release-") && !rejected {
+					rejected = true
 					return true, nil, tt.createError
 				}
 				return false, nil, nil
@@ -156,7 +158,6 @@ func TestMergeReleaseLaunchWithoutJob(t *testing.T) {
 			id := fmt.Sprintf("release-%x", digest[:24])
 			summary := "release job rejected by kubernetes (HTTP 403)"
 			if !apierrors.IsForbidden(tt.createError) {
-				summary = "release state unknown: check by hand"
 				pending := f.waitForRun(store, id, taskrun.StateLaunching)
 				assert.True(t, f.clock.Now().Equal(pending.MergeRelease.ClaimedAt))
 				f.clock.Step(10*time.Minute - time.Nanosecond)
@@ -168,8 +169,14 @@ func TestMergeReleaseLaunchWithoutJob(t *testing.T) {
 				f.clock.Step(time.Nanosecond)
 				if tt.restart {
 					store = f.openStore()
-					_, _, tb, stop = f.start(store)
+					_, _, _, stop = f.start(store)
 				}
+				resumed := f.waitForRun(store, id, taskrun.StateRunning)
+				stop()
+				assert.Equal(t, pending.JobName, resumed.JobName)
+				assert.Equal(t, 2, f.releaseCreateCount())
+				f.releaseJob()
+				return
 			}
 			f.waitForRun(store, id, taskrun.StateFailed)
 			f.waitForComment(store, id, 1, false)
@@ -190,6 +197,7 @@ func TestMergeReleaseRecoversAfterLostCreateResponse(t *testing.T) {
 		if !strings.HasPrefix(job.Name, "osmia-release-") {
 			return false, nil, nil
 		}
+		job.UID = "accepted-release-job"
 		if err := kube.Tracker().Create(action.GetResource(), job, action.GetNamespace()); err != nil {
 			return true, nil, err
 		}
@@ -205,6 +213,7 @@ func TestMergeReleaseRecoversAfterLostCreateResponse(t *testing.T) {
 	job := f.releaseJob()
 	id := job.Labels[jobbuilder.LabelTaskRunID]
 	f.waitForRun(store, id, taskrun.StateLaunching)
+	assert.Contains(t, job.Finalizers, mergeReleaseJobFinalizer)
 
 	store = f.openStore()
 	_, poller, tickets, stop := f.start(store)
@@ -217,7 +226,7 @@ func TestMergeReleaseRecoversAfterLostCreateResponse(t *testing.T) {
 
 	f.assertTicketComment(tickets, "released")
 	assert.Equal(t, 1, f.releaseCreateCount())
-	f.releaseJob()
+	assert.NotContains(t, f.releaseJob().Finalizers, mergeReleaseJobFinalizer)
 }
 
 func TestMergeReleaseCommentDelivery(t *testing.T) {
@@ -359,7 +368,7 @@ func TestMergeReleaseSubmissionExpiresWhileClaimantPaused(t *testing.T) {
 		claimChanged bool
 	}{
 		{"submission deadline reached while still launching", 9 * time.Minute, taskrun.StateLaunching, false},
-		{"recovery marked the claim unknown", 10 * time.Minute, taskrun.StateFailed, false},
+		{"recovery renewed the claim", 10 * time.Minute, taskrun.StateRunning, false},
 		{"stored claim changed before the deadline", time.Minute, taskrun.StateLaunching, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -398,17 +407,18 @@ func TestMergeReleaseSubmissionExpiresWhileClaimantPaused(t *testing.T) {
 				})
 				require.NoError(t, err)
 			}
-			if tt.state == taskrun.StateFailed {
+			var wantCreates int
+			if tt.state == taskrun.StateRunning {
 				secondStore := f.openStore()
-				_, _, tickets, stopSecond := f.start(secondStore)
-				f.waitForComment(secondStore, id, 1, false)
+				_, _, _, stopSecond := f.start(secondStore)
+				f.waitForRun(secondStore, id, taskrun.StateRunning)
 				stopSecond()
-				f.assertTicketComment(tickets, unknownMergeRelease)
+				wantCreates = 1
 			}
 			f.waitForRun(store, id, tt.state)
 
 			resume()
-			assert.Zero(t, f.releaseCreateCount())
+			assert.Equal(t, wantCreates, f.releaseCreateCount())
 			f.waitForRun(store, id, tt.state)
 		})
 	}
@@ -491,11 +501,16 @@ type pausedMergeReleaseClaimStore struct {
 	resume   chan struct{}
 }
 
-func (s *pausedMergeReleaseClaimStore) SaveIfState(ctx context.Context, tr *taskrun.TaskRun, expected taskrun.State) (bool, error) {
-	saved, err := s.TaskRunStore.SaveIfState(ctx, tr, expected)
-	if err == nil && saved && expected == "" && tr.State == taskrun.StateLaunching && tr.MergeRelease != nil {
-		s.inserted <- tr.ID
+func (s *pausedMergeReleaseClaimStore) UpdateMergeReleaseTrain(ctx context.Context, destination taskrun.MergeReleaseDestination, update taskrun.MergeReleaseTrainUpdate) error {
+	var claim *taskrun.TaskRun
+	err := s.TaskRunStore.UpdateMergeReleaseTrain(ctx, destination, func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
+		origins, release, err := update(runs)
+		claim = release
+		return origins, release, err
+	})
+	if err == nil && claim != nil {
+		s.inserted <- claim.ID
 		<-s.resume
 	}
-	return saved, err
+	return err
 }

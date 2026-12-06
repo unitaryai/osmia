@@ -47,6 +47,7 @@ type PullRequest struct {
 	SourceProjectID int64     `json:"source_project_id,omitempty"`
 	Author          string    `json:"author,omitempty"`
 	CreatedAt       time.Time `json:"created_at,omitempty"`
+	MergedAt        time.Time `json:"merged_at,omitempty"`
 }
 
 // CreatePullRequestInput contains the parameters for creating a new
@@ -84,7 +85,7 @@ type Backend interface {
 	// directly to that discussion thread (most reliable for DiffNotes).
 	// When threadID is empty, the implementation looks up the thread from
 	// commentID. Falls back to a standalone note if the thread cannot be
-	// determined.
+	// determined. Empty comment and thread IDs request a standalone note.
 	ReplyToComment(ctx context.Context, prURL string, commentID string, threadID string, body string) error
 
 	// ResolveThread marks a review thread as resolved. Implementations

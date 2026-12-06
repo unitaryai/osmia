@@ -110,6 +110,7 @@ type glMR struct {
 		Username string `json:"username"`
 	} `json:"author"`
 	CreatedAt time.Time `json:"created_at"`
+	MergedAt  time.Time `json:"merged_at"`
 	// HeadPipeline is the pipeline GitLab shows for the MR's current head:
 	// a branch pipeline, or a merged-results pipeline whose SHA is the
 	// temporary merge commit rather than the source branch head.
@@ -374,10 +375,9 @@ func (b *GitLabSCMBackend) ReplyToComment(ctx context.Context, prURL string, com
 	}
 
 	// Fall back to posting a standalone note.
-	b.logger.Warn("could not determine thread for comment, posting standalone note",
-		"pr_url", prURL,
-		"comment_id", commentID,
-	)
+	if commentID != "" {
+		b.logger.Warn("could not determine thread for comment, posting standalone note", "pr_url", prURL, "comment_id", commentID)
+	}
 	apiURL := fmt.Sprintf("%s/projects/%s/merge_requests/%d/notes", b.baseURL, encodedPath, mrIID)
 	return b.doPost(ctx, apiURL, map[string]string{"body": body})
 }
@@ -519,6 +519,7 @@ func prFromMR(mr glMR) *scm.PullRequest {
 		SourceProjectID: mr.SourceProjectID,
 		Author:          mr.Author.Username,
 		CreatedAt:       mr.CreatedAt,
+		MergedAt:        mr.MergedAt,
 	}
 }
 

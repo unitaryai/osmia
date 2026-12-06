@@ -127,7 +127,7 @@ func TestMergeRelease(t *testing.T) {
 			origin := f.waitForRun(store, originID, taskrun.StateSucceeded)
 			require.NotNil(t, origin.VerifiedMergeRequest)
 			status := openReleaseRequest()
-			status.State, status.MergeSHA = tt.scmState, releaseSHA
+			status.State, status.MergeSHA, status.MergedAt = tt.scmState, releaseSHA, releaseAttemptFinish
 			if tt.retarget {
 				status.BaseBranch = "other"
 			}
@@ -166,17 +166,12 @@ func TestMergeRelease(t *testing.T) {
 			if tt.interrupt {
 				f.waitForRun(store, releaseID, taskrun.StateLaunching)
 				stop()
-				if tt.deleted {
-					require.NoError(t, f.jobs().Delete(f.ctx, job.Name, metav1.DeleteOptions{}))
-				}
 				store = f.openStore()
 				_, poller, tb, stop = f.start(store)
 				assert.False(t, poller.IsTracked(releaseRequest))
 				if tt.deleted {
-					early, err := store.Get(f.ctx, releaseID)
-					require.NoError(t, err)
-					assert.Equal(t, taskrun.StateLaunching, early.State)
-					f.clock.Step(10 * time.Minute)
+					f.waitForRun(store, releaseID, taskrun.StateRunning)
+					require.NoError(t, f.jobs().Delete(f.ctx, job.Name, metav1.DeleteOptions{}))
 					f.waitForRun(store, releaseID, taskrun.StateFailed)
 					f.waitForComment(store, releaseID, 1, false)
 					stop()

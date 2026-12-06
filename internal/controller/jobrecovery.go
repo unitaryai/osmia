@@ -56,7 +56,7 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	counts := r.adoptRunningJobs(ctx, runs)
 	for _, run := range runs {
 		if run.MergeRelease != nil {
-			if run.IsTerminal() && run.CommentPending == "" {
+			if run.IsTerminal() && run.CommentPending == "" && !run.MergeRelease.JobFinalizerPending {
 				continue
 			}
 			if err := r.restoreMergeRelease(ctx, run); err != nil {

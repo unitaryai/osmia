@@ -3436,6 +3436,11 @@ func (r *Reconciler) runWatchdogChecks(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0, len(r.taskRuns))
 	for _, tr := range r.taskRuns {
+		// Release Jobs use their Kubernetes deadline. A watchdog failure would
+		// free the destination while the command could still be running.
+		if tr.MergeRelease != nil {
+			continue
+		}
 		if tr.MergeVerificationURL == "" && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateNeedsHuman) {
 			running = append(running, tr)
 		}

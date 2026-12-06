@@ -143,6 +143,8 @@ type TaskRun struct {
 	MergeReleaseWatch MergeReleaseWatch `json:"merge_release_watch,omitempty"`
 	// VerifiedMergeRequest identifies the open SCM request verified at completion.
 	VerifiedMergeRequest *VerifiedMergeRequest `json:"verified_merge_request,omitempty"`
+	// ObservedMerge keeps a verified merge queued while its watch is pending.
+	ObservedMerge *ObservedMerge `json:"observed_merge,omitempty"`
 	// MergeVerificationURL holds the current attempt's request until verification finishes.
 	MergeVerificationURL string `json:"merge_verification_url,omitempty"`
 	// AttemptStartedAt is the start time of the container that produced Result.
@@ -152,10 +154,11 @@ type TaskRun struct {
 	// AttemptPodUID identifies the pod that produced Result.
 	AttemptPodUID string `json:"attempt_pod_uid,omitempty"`
 	// CommentPending is the ticket comment still awaiting delivery.
-	CommentPending       string     `json:"comment_pending,omitempty"`
-	CommentReleaseKey    string     `json:"comment_release_key,omitempty"`
-	CommentAttempts      int        `json:"comment_attempts,omitempty"`
-	CommentNextAttemptAt *time.Time `json:"comment_next_attempt_at,omitempty"`
+	CommentPending        string     `json:"comment_pending,omitempty"`
+	CommentReleaseKey     string     `json:"comment_release_key,omitempty"`
+	CommentOnMergeRequest bool       `json:"comment_on_merge_request,omitempty"`
+	CommentAttempts       int        `json:"comment_attempts,omitempty"`
+	CommentNextAttemptAt  *time.Time `json:"comment_next_attempt_at,omitempty"`
 
 	// TicketTitle, TicketDescription and RepoURL record the ticket this run
 	// was launched for. The review poller needs them to follow up on the
@@ -190,10 +193,13 @@ type TaskRun struct {
 
 // MergeRelease is the SCM identity of a release TaskRun.
 type MergeRelease struct {
-	RequestURL string    `json:"request_url"`
-	SHA        string    `json:"sha"`
-	OriginID   string    `json:"origin_id,omitempty"`
-	ClaimedAt  time.Time `json:"claimed_at"`
+	RequestURL          string                `json:"request_url"`
+	SHA                 string                `json:"sha"`
+	OriginID            string                `json:"origin_id,omitempty"`
+	ClaimedAt           time.Time             `json:"claimed_at"`
+	Request             *VerifiedMergeRequest `json:"request,omitempty"`
+	MergedAt            *time.Time            `json:"merged_at,omitempty"`
+	JobFinalizerPending bool                  `json:"job_finalizer_pending,omitempty"`
 }
 
 // VerifiedMergeRequest is the identity and target of a request watched for release.

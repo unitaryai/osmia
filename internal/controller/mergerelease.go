@@ -3,14 +3,17 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/k8sname"
@@ -27,6 +30,7 @@ const (
 	mergeReleaseSubmitWindow = mergeReleaseClaimTimeout - time.Minute
 	mergeReleaseClaimBackoff = 100 * time.Millisecond
 	mergeReleaseWriteTimeout = 4 * time.Second
+	mergeReleaseJobFinalizer = "osmia.io/release-claim"
 )
 
 func (r *Reconciler) observeMergeRelease(ctx context.Context, merge reviewpoller.MergeObservation) error {
@@ -58,7 +62,20 @@ func (r *Reconciler) observeMergeRelease(ctx context.Context, merge reviewpoller
 	if request.MergeSHA == "" {
 		return fmt.Errorf("merged request has no merge sha")
 	}
-	return r.launchMergeRelease(ctx, origin, key, request.MergeSHA)
+	if request.MergedAt.IsZero() {
+		return fmt.Errorf("merged request has no merge time")
+	}
+	stored, err := r.taskRunStore.UpdateIfState(ctx, origin.ID, taskrun.StateSucceeded, func(run *taskrun.TaskRun) (bool, error) {
+		if run.MergeReleaseWatch != taskrun.MergeReleasePending || run.ObservedMerge != nil {
+			return false, nil
+		}
+		run.ObservedMerge = &taskrun.ObservedMerge{SHA: request.MergeSHA, MergedAt: request.MergedAt}
+		return true, nil
+	})
+	if err != nil || stored.MergeReleaseWatch != taskrun.MergeReleasePending {
+		return err
+	}
+	return r.reconcileMergeReleaseTrain(ctx, verified.Destination())
 }
 
 func releaseKey(request *taskrun.VerifiedMergeRequest, sha string) string {
@@ -86,7 +103,7 @@ func (r *Reconciler) closeMergeReleaseWatch(ctx context.Context, originID, key, 
 	return err
 }
 
-func (r *Reconciler) launchMergeRelease(ctx context.Context, origin *taskrun.TaskRun, key, sha string) error {
+func (r *Reconciler) newMergeReleaseClaim(origin *taskrun.TaskRun, key string) (*taskrun.TaskRun, error) {
 	digest := sha256.Sum256([]byte(key))
 	id := fmt.Sprintf("release-%x", digest[:24])
 	tr := taskrun.New(id, key, origin.TicketID, command.Name)
@@ -94,33 +111,27 @@ func (r *Reconciler) launchMergeRelease(ctx context.Context, origin *taskrun.Tas
 	tr.CurrentEngine, tr.MaxRetries = command.Name, 0
 	tr.RepoURL = origin.RepoURL
 	tr.MergeRelease = &taskrun.MergeRelease{
-		RequestURL: origin.VerifiedMergeRequest.URL, SHA: sha, OriginID: origin.ID,
+		RequestURL: origin.VerifiedMergeRequest.URL, SHA: origin.ObservedMerge.SHA, OriginID: origin.ID,
+		Request: origin.VerifiedMergeRequest, MergedAt: &origin.ObservedMerge.MergedAt, JobFinalizerPending: true,
 	}
-	job, buildErr := r.buildMergeReleaseJob(ctx, tr)
-	if job != nil {
-		tr.JobName = job.Name
-	}
+	tr.JobName = k8sname.Label("osmia-", tr.ID)
 	tr.MergeRelease.ClaimedAt = r.mergeReleaseClock.Now()
 	if err := tr.Transition(taskrun.StateLaunching); err != nil {
-		return err
+		return nil, err
 	}
-	if buildErr != nil {
-		if _, err := failMergeReleaseLaunch(tr, "release job rejected: invalid job specification"); err != nil {
-			return err
-		}
-	}
-	claimed, err := r.taskRunStore.SaveIfState(ctx, tr, "")
-	if err != nil {
-		return fmt.Errorf("persisting merge release launch: %w", err)
-	}
-	if !claimed {
-		return r.closeMergeReleaseWatch(ctx, origin.ID, "", "")
-	}
+	return tr, nil
+}
 
-	launched := tr
+func (r *Reconciler) launchClaimedMergeRelease(ctx context.Context, tr *taskrun.TaskRun) error {
+	job, buildErr := r.buildMergeReleaseJob(ctx, tr)
+	var launched *taskrun.TaskRun
 	var launchErr error
 	if buildErr == nil {
 		launched, launchErr = r.submitMergeReleaseJob(ctx, tr, job)
+	} else {
+		launched, launchErr = r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
+			return failMergeReleaseLaunch(run, "release job rejected: invalid job specification")
+		})
 	}
 	if launchErr == nil {
 		if launched.State == taskrun.StateRunning {
@@ -129,7 +140,7 @@ func (r *Reconciler) launchMergeRelease(ctx context.Context, origin *taskrun.Tas
 		}
 		r.deliverMergeReleaseComment(ctx, launched)
 	}
-	closeErr := r.closeMergeReleaseWatch(ctx, origin.ID, "", "")
+	closeErr := r.closeMergeReleaseWatch(ctx, tr.MergeRelease.OriginID, "", "")
 	return errors.Join(launchErr, closeErr)
 }
 
@@ -157,7 +168,8 @@ func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.Task
 	}
 	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(createCtx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
-		return r.resolveMergeReleaseJob(ctx, tr)
+		run, _, err := r.resolveMergeReleaseJob(ctx, tr)
+		return run, err
 	}
 	if code := definitiveCreateStatus(err); code != 0 {
 		return r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
@@ -170,9 +182,13 @@ func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.Task
 	if created == nil || created.Labels[jobbuilder.LabelTaskRunID] != tr.ID {
 		return nil, fmt.Errorf("kubernetes did not confirm the release job identity")
 	}
-	return r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
+	run, err := r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
 		return true, run.Transition(taskrun.StateRunning)
 	})
+	if err == nil {
+		r.releaseMergeJobFinalizer(ctx, run, created)
+	}
+	return run, err
 }
 
 func (r *Reconciler) readMergeReleaseClaim(ctx context.Context, id string, deadline time.Time) (*taskrun.TaskRun, error) {
@@ -213,42 +229,102 @@ func (r *Reconciler) buildMergeReleaseJob(ctx context.Context, tr *taskrun.TaskR
 	}
 	automount := false
 	job.Spec.Template.Spec.AutomountServiceAccountToken = &automount
+	// Keep the deterministic name reserved until Kubernetes' acknowledgement is durable.
+	job.Finalizers = append(job.Finalizers, mergeReleaseJobFinalizer)
 	return job, nil
 }
 
-// Recovery cannot safely resubmit a Job because an earlier create may have succeeded.
-func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, error) {
-	if r.k8sClient == nil {
-		return nil, fmt.Errorf("no kubernetes client for merge release")
+func (r *Reconciler) releaseMergeJobFinalizer(ctx context.Context, run *taskrun.TaskRun, job *batchv1.Job) {
+	if r.k8sClient == nil || !run.MergeRelease.JobFinalizerPending {
+		return
 	}
-	return r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
+	defer cancel()
+	jobs := r.k8sClient.BatchV1().Jobs(r.namespace)
+	if job == nil {
+		var err error
+		job, err = jobs.Get(ctx, run.JobName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			r.logger.WarnContext(ctx, "looking up merge job finalizer", "job", run.JobName, "error", err)
+			return
+		}
+	}
+	if job != nil && job.Labels[jobbuilder.LabelTaskRunID] == run.ID {
+		if index := slices.Index(job.Finalizers, mergeReleaseJobFinalizer); index >= 0 {
+			// Test the Job identity and finalizer list before removing our entry.
+			patch, err := json.Marshal([]map[string]any{
+				{"op": "test", "path": "/metadata/finalizers", "value": job.Finalizers},
+				{"op": "test", "path": "/metadata/labels/osmia.io~1task-run-id", "value": run.ID},
+				{"op": "remove", "path": fmt.Sprintf("/metadata/finalizers/%d", index)},
+			})
+			if err == nil {
+				_, err = jobs.Patch(ctx, job.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
+			}
+			if err != nil && !apierrors.IsNotFound(err) {
+				r.logger.WarnContext(ctx, "releasing merge job finalizer", "job", job.Name, "error", err)
+				return
+			}
+		}
+	}
+	_, err := r.taskRunStore.UpdateIfState(ctx, run.ID, run.State, func(stored *taskrun.TaskRun) (bool, error) {
+		if !stored.MergeRelease.JobFinalizerPending {
+			return false, nil
+		}
+		release := *stored.MergeRelease
+		release.JobFinalizerPending = false
+		stored.MergeRelease = &release
+		return true, nil
+	})
+	if err != nil {
+		r.logger.WarnContext(ctx, "recording merge job finalizer cleanup", "task_run_id", run.ID, "error", err)
+	}
+}
+
+func releaseClaimTime(run *taskrun.TaskRun) time.Time {
+	if !run.MergeRelease.ClaimedAt.IsZero() {
+		return run.MergeRelease.ClaimedAt
+	}
+	return run.CreatedAt
+}
+
+func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, bool, error) {
+	if r.k8sClient == nil {
+		return nil, false, fmt.Errorf("no kubernetes client for merge release")
+	}
+	var missingExpired bool
+	var confirmed *batchv1.Job
+	resolved, err := r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
 		ctx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
 		defer cancel()
 		if run.JobName == "" {
 			run.JobName = k8sname.Label("osmia-", run.ID)
 		}
-		claimTime := run.MergeRelease.ClaimedAt
-		if claimTime.IsZero() {
-			claimTime = run.CreatedAt
-		}
-		expired := !r.mergeReleaseClock.Now().Before(claimTime.Add(mergeReleaseClaimTimeout))
+		expired := !r.mergeReleaseClock.Now().Before(releaseClaimTime(run).Add(mergeReleaseClaimTimeout))
 		jobs := r.k8sClient.BatchV1().Jobs(r.namespace)
 		job, err := jobs.Get(ctx, run.JobName, metav1.GetOptions{})
 		if err == nil && job != nil && job.Labels[jobbuilder.LabelTaskRunID] == run.ID {
+			confirmed = job
 			if run.State == taskrun.StateRunning {
 				return false, nil
 			}
 			return true, run.Transition(taskrun.StateRunning)
 		}
-		if (run.State != taskrun.StateRunning && expired) ||
-			(run.State == taskrun.StateRunning && (err == nil || apierrors.IsNotFound(err))) {
-			return failMergeReleaseLaunch(run, unknownMergeRelease)
-		}
 		if err != nil && !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("resolving release job: %w", err)
 		}
+		if run.State == taskrun.StateLaunching && apierrors.IsNotFound(err) {
+			missingExpired = expired
+			return false, nil
+		}
+		if run.State == taskrun.StateRunning || expired {
+			return failMergeReleaseLaunch(run, unknownMergeRelease)
+		}
 		return false, nil
 	})
+	if err == nil && confirmed != nil {
+		r.releaseMergeJobFinalizer(ctx, resolved, confirmed)
+	}
+	return resolved, missingExpired, err
 }
 
 func definitiveCreateStatus(err error) int32 {
@@ -274,22 +350,29 @@ func failMergeReleaseLaunch(run *taskrun.TaskRun, summary string) (bool, error) 
 }
 
 func (r *Reconciler) restoreMergeRelease(ctx context.Context, run *taskrun.TaskRun) error {
-	originID := run.MergeRelease.OriginID
-	var recoveryErr error
+	var err error
+	var missingExpired bool
 	switch run.State {
 	case taskrun.StateQueued, taskrun.StateLaunching, taskrun.StateRunning:
-		run, recoveryErr = r.resolveMergeReleaseJob(ctx, run)
+		run, missingExpired, err = r.resolveMergeReleaseJob(ctx, run)
 	}
-	if recoveryErr == nil {
-		if run.State == taskrun.StateRunning {
-			r.adoptTaskRun(run)
+	if err != nil {
+		return err
+	}
+	if missingExpired {
+		if !r.config.MergeRelease.Enabled {
+			return nil
 		}
-		r.deliverMergeReleaseComment(ctx, run)
+		return r.retryExpiredReleaseClaim(ctx, run)
 	}
-	if originID == "" {
-		return recoveryErr
+	if run.State == taskrun.StateRunning {
+		r.adoptTaskRun(run)
+	} else if run.IsTerminal() {
+		r.settleTrackedMergeRelease(run)
+		r.releaseMergeJobFinalizer(ctx, run, nil)
 	}
-	return errors.Join(recoveryErr, r.closeMergeReleaseWatch(ctx, originID, "", ""))
+	r.deliverMergeReleaseComment(ctx, run)
+	return nil
 }
 
 func (r *Reconciler) finishMergeRelease(ctx context.Context, tr *taskrun.TaskRun, state taskrun.State, summary string) {
@@ -304,22 +387,38 @@ func (r *Reconciler) finishMergeRelease(ctx context.Context, tr *taskrun.TaskRun
 		return
 	}
 	queueMergeReleaseComment(&finished, tr.IdempotencyKey, summary)
-	saved, err := r.taskRunStore.SaveIfState(ctx, &finished, taskrun.StateRunning)
+	var saved bool
+	stored, err := r.taskRunStore.UpdateIfState(ctx, tr.ID, taskrun.StateRunning, func(run *taskrun.TaskRun) (bool, error) {
+		finished.MergeRelease = run.MergeRelease
+		*run = finished
+		saved = true
+		return true, nil
+	})
 	if err != nil {
 		r.logger.ErrorContext(ctx, "saving merge release result", "task_run_id", tr.ID, "error", err)
 		return
 	}
 
+	r.settleTrackedMergeRelease(stored)
+	if saved {
+		metrics.TaskRunsTotal.WithLabelValues(string(state)).Inc()
+		r.deliverMergeReleaseComment(ctx, &finished)
+	}
+}
+
+func (r *Reconciler) settleTrackedMergeRelease(finished *taskrun.TaskRun) {
 	r.mu.Lock()
+	tr := r.taskRuns[finished.IdempotencyKey]
+	if tr == nil || tr.State != taskrun.StateRunning {
+		r.mu.Unlock()
+		return
+	}
 	tr.State, tr.UpdatedAt = finished.State, finished.UpdatedAt
 	r.mu.Unlock()
+	r.cancelStreamReader(tr.ID)
 	r.takeRunEvents(tr.ID)
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupPodName(tr.ID)
 	r.cleanupHeartbeat(tr.ID)
 	metrics.ActiveJobs.Dec()
-	if saved {
-		metrics.TaskRunsTotal.WithLabelValues(string(state)).Inc()
-		r.deliverMergeReleaseComment(ctx, &finished)
-	}
 }

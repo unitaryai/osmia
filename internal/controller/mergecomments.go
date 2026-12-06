@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
@@ -16,7 +19,7 @@ func queueMergeReleaseComment(run *taskrun.TaskRun, key, summary string) {
 }
 
 func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskrun.TaskRun) {
-	if r.ticketing == nil || run.CommentPending == "" {
+	if run.CommentPending == "" || (!run.CommentOnMergeRequest && r.ticketing == nil) {
 		return
 	}
 	now := r.mergeReleaseClock.Now()
@@ -29,14 +32,16 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 		if stored.CommentPending == "" || (stored.CommentNextAttemptAt != nil && now.Before(*stored.CommentNextAttemptAt)) {
 			return false, nil
 		}
-		if stored.CommentAttempts >= maxMergeReleaseCommentAttempts {
+		if !stored.CommentOnMergeRequest && stored.CommentAttempts >= maxMergeReleaseCommentAttempts {
 			stored.CommentPending = ""
 			exhausted = true
 			return true, nil
 		}
 		base := max(time.Duration(r.mergeReleasePollInterval.Load()), mergeReleaseWriteTimeout)
-		delay := base << stored.CommentAttempts
-		if stored.CommentAttempts+1 == maxMergeReleaseCommentAttempts {
+		delay := base << min(stored.CommentAttempts, maxMergeReleaseCommentAttempts)
+		if stored.CommentOnMergeRequest {
+			delay = min(time.Hour, min(time.Hour, base)<<min(stored.CommentAttempts, 10))
+		} else if stored.CommentAttempts+1 == maxMergeReleaseCommentAttempts {
 			delay = base
 		}
 		next := now.Add(delay)
@@ -59,9 +64,9 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 
 func (r *Reconciler) postMergeReleaseComment(ctx context.Context, pending *taskrun.TaskRun) {
 	postCtx, cancel := context.WithTimeout(ctx, mergeReleaseWriteTimeout)
-	err := r.ticketing.AddComment(postCtx, pending.TicketID, pending.CommentPending)
+	err := r.sendMergeReleaseComment(postCtx, pending)
 	cancel()
-	if err != nil && pending.CommentAttempts < maxMergeReleaseCommentAttempts {
+	if err != nil && (pending.CommentOnMergeRequest || pending.CommentAttempts < maxMergeReleaseCommentAttempts) {
 		r.logger.WarnContext(ctx, "posting merge release comment failed", "release_key", pending.CommentReleaseKey,
 			"attempt", pending.CommentAttempts)
 		return
@@ -85,6 +90,28 @@ func (r *Reconciler) postMergeReleaseComment(ctx context.Context, pending *taskr
 	}
 }
 
+func (r *Reconciler) sendMergeReleaseComment(ctx context.Context, pending *taskrun.TaskRun) error {
+	if !pending.CommentOnMergeRequest {
+		return r.ticketing.AddComment(ctx, pending.TicketID, pending.CommentPending)
+	}
+	request := pending.VerifiedMergeRequest
+	backend, err := r.verifiedReleaseBackend(request)
+	if err != nil {
+		return err
+	}
+	marker := fmt.Sprintf("<!-- osmia-release:%x -->", sha256.Sum256([]byte(pending.CommentReleaseKey)))
+	notes, err := backend.ListReviewComments(ctx, request.URL)
+	if err != nil {
+		return err
+	}
+	for _, note := range notes {
+		if slices.Contains(strings.Split(note.Body, "\n"), marker) {
+			return nil
+		}
+	}
+	return backend.ReplyToComment(ctx, request.URL, "", "", pending.CommentPending+"\n\n"+marker)
+}
+
 func (r *Reconciler) logMergeReleaseCommentExhausted(ctx context.Context, run *taskrun.TaskRun) {
 	key := run.CommentReleaseKey
 	if key == "" {
@@ -104,13 +131,20 @@ func (r *Reconciler) pollMergeReleaseWork(ctx context.Context) {
 		}
 		return
 	}
+	trains := make(map[taskrun.MergeReleaseDestination]bool)
 	for _, run := range runs {
 		var err error
 		switch {
 		case run.MergeVerificationURL != "":
 			err = r.retryMergeReleaseVerification(ctx, run)
-		case run.MergeRelease != nil && (run.State == taskrun.StateQueued || run.State == taskrun.StateLaunching):
+		case run.MergeRelease != nil:
 			err = r.restoreMergeRelease(ctx, run)
+		case r.config.MergeRelease.Enabled && run.MergeReleaseWatch == taskrun.MergeReleasePending && run.ObservedMerge != nil:
+			destination := run.VerifiedMergeRequest.Destination()
+			if !trains[destination] {
+				trains[destination] = true
+				err = r.reconcileMergeReleaseTrain(ctx, destination)
+			}
 		default:
 			r.deliverMergeReleaseComment(ctx, run)
 		}

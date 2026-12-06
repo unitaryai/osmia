@@ -256,7 +256,7 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 		_, _ = w.Write([]byte(`{"iid":42,"web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42",
 			"state":"merged","merge_commit_sha":"abc123","source_branch":"feature/x","target_branch":"main",
 			"target_project_id":105,"source_project_id":106,"author":{"username":"publisher-bot"},
-			"created_at":"2026-01-02T03:04:05Z"}`))
+			"created_at":"2026-01-02T03:04:05Z","merged_at":"2026-01-02T04:04:05Z"}`))
 	}))
 	defer srv.Close()
 
@@ -271,6 +271,7 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 	assert.EqualValues(t, 106, pr.SourceProjectID)
 	assert.Equal(t, "publisher-bot", pr.Author)
 	assert.Equal(t, "2026-01-02T03:04:05Z", pr.CreatedAt.Format(time.RFC3339))
+	assert.Equal(t, "2026-01-02T04:04:05Z", pr.MergedAt.Format(time.RFC3339))
 }
 
 func TestGitLabSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

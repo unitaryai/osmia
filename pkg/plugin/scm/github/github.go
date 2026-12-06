@@ -102,6 +102,7 @@ type ghPR struct {
 		Login string `json:"login"`
 	} `json:"user"`
 	CreatedAt time.Time `json:"created_at"`
+	MergedAt  time.Time `json:"merged_at"`
 }
 
 // ghHead is the head/base branch info from a PR response.
@@ -379,12 +380,12 @@ func (b *GitHubSCMBackend) ReplyToComment(ctx context.Context, prURL string, com
 		return fmt.Errorf("parsing pull request URL: %w", err)
 	}
 
-	// Try the review comment reply endpoint first.
-	reviewReplyURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments/%s/replies",
-		b.baseURL, owner, repo, number, commentID)
-	replyErr := b.doPost(ctx, reviewReplyURL, map[string]string{"body": body})
-	if replyErr == nil {
-		return nil
+	if commentID != "" {
+		reviewReplyURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments/%s/replies",
+			b.baseURL, owner, repo, number, commentID)
+		if err := b.doPost(ctx, reviewReplyURL, map[string]string{"body": body}); err == nil {
+			return nil
+		}
 	}
 
 	// Fall back to posting a general issue comment.
@@ -460,6 +461,7 @@ func prFromGH(pr ghPR) *scm.PullRequest {
 		SourceProjectID: pr.Head.Repo.ID,
 		Author:          pr.User.Login,
 		CreatedAt:       pr.CreatedAt,
+		MergedAt:        pr.MergedAt,
 	}
 }
 

@@ -33,6 +33,10 @@ type TaskRunStore interface {
 	// ListMergeReleaseWork returns releases and origins requiring another poll.
 	ListMergeReleaseWork(ctx context.Context) ([]*TaskRun, error)
 
+	// UpdateMergeReleaseTrain atomically updates runs and inserts one optional claim.
+	// The callback must not call the store or perform external I/O.
+	UpdateMergeReleaseTrain(ctx context.Context, destination MergeReleaseDestination, update MergeReleaseTrainUpdate) error
+
 	// ListByTicketID returns all TaskRuns associated with the given ticket.
 	ListByTicketID(ctx context.Context, ticketID string) ([]*TaskRun, error)
 }
@@ -129,7 +133,8 @@ func (m *MemoryStore) ListMergeReleaseWork(_ context.Context) ([]*TaskRun, error
 	var result []*TaskRun
 	for _, tr := range m.store {
 		if tr.CommentPending != "" || tr.MergeVerificationURL != "" ||
-			(tr.MergeRelease != nil && (tr.State == StateQueued || tr.State == StateLaunching)) {
+			(tr.MergeReleaseWatch == MergeReleasePending && tr.ObservedMerge != nil) ||
+			(tr.MergeRelease != nil && (tr.State == StateQueued || tr.State == StateLaunching || tr.State == StateRunning || tr.MergeRelease.JobFinalizerPending)) {
 			result = append(result, tr)
 		}
 	}

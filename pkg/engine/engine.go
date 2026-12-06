@@ -184,6 +184,8 @@ type SecretKeyRef struct {
 	SecretName string `json:"secret_name" yaml:"secret_name"`
 	// Key is the key within the Secret whose value will be injected.
 	Key string `json:"key" yaml:"key"`
+	// PerRepository selects the Secret from the command engine's repository map.
+	PerRepository bool `json:"per_repository,omitempty" yaml:"per_repository,omitempty"`
 }
 
 // ExecutionSpec is an engine-agnostic description of what to run.

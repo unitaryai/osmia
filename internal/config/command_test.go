@@ -55,6 +55,43 @@ func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
 	}
 }
 
+func TestLoadRepositorySecrets(t *testing.T) {
+	const commandConfig = "  command:\n    image: tool:v1\n    command: [tool]\n"
+	const repositorySecrets = "    repository_secrets: {gitlab.example.com/group/repo: repo-auth}\n"
+	const repositoryRef = "    secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"
+	const sidecar = "    sidecars:\n      - name: session\n        run_as_user: 10001\n"
+
+	for _, tt := range []struct{ name, yaml, wantError string }{
+		{"valid main ref", commandConfig + repositorySecrets + repositoryRef, ""},
+		{"valid sidecar ref", commandConfig + repositorySecrets + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", ""},
+		{"plain ref without map", commandConfig + "    secret_key_refs: {TOKEN: {secret_name: tool-auth, key: token}}\n", ""},
+		{"missing map", commandConfig + repositoryRef, "repository_secrets"},
+		{"empty map for sidecar", commandConfig + "    repository_secrets: {}\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", "repository_secrets"},
+		{"conflicting ref", commandConfig + repositorySecrets + "    secret_key_refs: {TOKEN: {per_repository: true, secret_name: tool-auth, key: token}}\n", "secret_name"},
+		{"missing plain ref name", commandConfig + "    secret_key_refs: {TOKEN: {key: token}}\n", "secret_name"},
+		{"missing sidecar plain ref name", commandConfig + sidecar + "        secret_key_refs: {TOKEN: {key: token}}\n", "secret_name"},
+		{"empty secret name", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo: ''}\n", "repository_secrets"},
+		{"invalid secret name", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo: Invalid_Name}\n", "repository_secrets"},
+		{"key with scheme", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth}\n", "repository_secrets"},
+		{"key with git suffix", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo.git: repo-auth}\n", "repository_secrets"},
+		{"key with trailing slash", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo/: repo-auth}\n", "repository_secrets"},
+		{"key without path", commandConfig + "    repository_secrets: {gitlab.example.com: repo-auth}\n", "repository_secrets"},
+		{"other engine ref", "  codex:\n" + repositoryRef, "per_repository"},
+		{"other engine sidecar ref", "  claude-code:\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", "per_repository"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
+			_, err := Load(path)
+			if tt.wantError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
 func TestValidatePromptEngineRoles(t *testing.T) {
 	for _, tt := range []struct {
 		name, fallback, judge string

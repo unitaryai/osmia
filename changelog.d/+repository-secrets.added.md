@@ -1,0 +1,1 @@
+The command engine can select Kubernetes Secrets per repository for the main container and its sidecars, so each Job can receive its own repository token. A missing repository mapping stops the launch before a Job is created.

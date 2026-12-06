@@ -25,6 +25,7 @@ type Config struct {
 	Command               []string                       `yaml:"command"`
 	Env                   map[string]string              `yaml:"env,omitempty"`
 	SecretKeyRefs         map[string]engine.SecretKeyRef `yaml:"secret_key_refs,omitempty"`
+	RepositorySecrets     map[string]string              `yaml:"repository_secrets,omitempty"`
 	ResourceRequests      engine.Resources               `yaml:"resource_requests,omitempty"`
 	ResourceLimits        engine.Resources               `yaml:"resource_limits,omitempty"`
 	Volumes               []engine.VolumeMount           `yaml:"volumes,omitempty"`
@@ -53,6 +54,9 @@ func (c Config) Validate() error {
 		if _, exists := c.SecretKeyRefs[name]; exists {
 			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
 		}
+	}
+	if err := c.validateRepositorySecrets(); err != nil {
+		return err
 	}
 	return c.validatePodVolumes()
 }
@@ -155,6 +159,19 @@ func (*Engine) BuildPrompt(engine.Task) (string, error) { return "", nil }
 
 // BuildExecutionSpec combines the task environment with the configured container settings.
 func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig) (*engine.ExecutionSpec, error) {
+	repositorySecret := e.config.RepositorySecrets[repositoryKey(task.RepoURL)]
+	refs, err := resolveSecretRefs(e.config.SecretKeyRefs, repositorySecret)
+	if err != nil {
+		return nil, err
+	}
+	sidecars := slices.Clone(e.config.Sidecars)
+	for i := range sidecars {
+		sidecars[i].SecretKeyRefs, err = resolveSecretRefs(sidecars[i].SecretKeyRefs, repositorySecret)
+		if err != nil {
+			return nil, fmt.Errorf("sidecar %q: %w", sidecars[i].Name, err)
+		}
+	}
+
 	env := task.Environment()
 	maps.Copy(env, e.config.Env)
 
@@ -167,11 +184,11 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Image:                 e.config.Image,
 		Command:               slices.Clone(e.config.Command),
 		Env:                   env,
-		SecretKeyRefs:         maps.Clone(e.config.SecretKeyRefs),
+		SecretKeyRefs:         refs,
 		ResourceRequests:      e.config.ResourceRequests,
 		ResourceLimits:        e.config.ResourceLimits,
 		Volumes:               slices.Clone(e.config.Volumes),
-		Sidecars:              slices.Clone(e.config.Sidecars),
+		Sidecars:              sidecars,
 		ActiveDeadlineSeconds: deadline,
 	}, nil
 }

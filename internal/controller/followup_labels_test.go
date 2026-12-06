@@ -13,43 +13,55 @@ import (
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/plugin/scm"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
-// TestProcessFollowUpTaskCarriesParentLabels checks that a review follow-up
-// keeps the parent ticket's labels. The engine chooses plugin profiles from
-// them, so without them a follow-up would lose the plugins the original task
-// ran with.
-func TestProcessFollowUpTaskCarriesParentLabels(t *testing.T) {
-	eng := &recordingEngine{name: "claude-code"}
-	r := NewReconciler(&config.Config{}, testLogger(),
-		WithEngine(eng),
-		WithJobBuilder(&mockJobBuilder{}),
-		WithK8sClient(fake.NewSimpleClientset()),
-		WithNamespace("test-ns"),
-	)
-	r.ticketCache["sc-1"] = ticketing.Ticket{ID: "sc-1", Labels: []string{"osmia-plugins:build", "lang:go"}}
-
-	const prURL = "https://github.com/example/repo/pull/7"
-	origin := succeeded("origin", prURL, time.Now())
-	origin.TicketID = "sc-1"
-	origin.RepoURL = "https://github.com/example/repo"
-	require.NoError(t, r.taskRunStore.Save(context.Background(), origin))
-	req := reviewpoller.FollowUpRequest{
-		TicketID:      "sc-1",
-		OriginalTitle: "Add a widget",
-		RepoURL:       "https://github.com/example/repo",
-		PRURL:         prURL,
-		BranchName:    "feature/widget",
-		SourceRepoURL: origin.RepoURL,
+func TestReviewFollowUpKeepsOriginalProfileLabelsAfterRecovery(t *testing.T) {
+	ctx := context.Background()
+	const repoURL = "https://gitlab.com/team/repo"
+	const mrURL = repoURL + "/-/merge_requests/7"
+	wantLabels := []string{"osmia-plugins:build", "lang:go"}
+	ticket := ticketing.Ticket{
+		ID: "T-1", Title: "Fix review", RepoURL: repoURL,
+		Labels: append([]string(nil), wantLabels...),
 	}
-	_, err := r.validateReviewFollowUp(context.Background(), &req)
+	store, err := taskrun.NewSQLiteStore(ctx, ":memory:", testLogger())
 	require.NoError(t, err)
-	r.processFollowUpTask(context.Background(), req)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
 
-	require.NotZero(t, eng.buildCalled)
+	original := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store),
+		WithEngine(&recordingEngine{name: "claude-code"}), WithJobBuilder(&mockJobBuilder{}),
+		WithTicketing(newMockTicketing(nil)))
+	defer original.stopEarly()
+	require.NoError(t, original.ProcessTicket(ctx, ticket))
+	tr, ok := original.GetTaskRun("T-1-1")
+	require.True(t, ok)
+	ticket.Labels[0] = "osmia-plugins:changed"
+	recordAttemptResult(tr, &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: "feature/widget"})
+	original.handleJobComplete(ctx, tr)
+
+	backend := &commandReviewSCM{
+		status:   scm.PullRequest{State: "open", BranchName: "feature/widget", SourceRepoURL: repoURL},
+		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
+	}
+	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+	eng := &recordingEngine{name: "claude-code"}
+	recovered := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
+		WithEngine(eng), WithJobBuilder(&mockJobBuilder{}))
+	defer recovered.stopEarly()
+
+	recovered.restoreReviewTracking(ctx)
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	assert.Equal(t, wantLabels, eng.lastTask.Labels, "preflight uses the original profile without a ticket cache")
+
+	recovered.ticketCache[ticket.ID] = ticket
+	recovered.processFollowUpTask(ctx, requests[0])
+	require.Equal(t, 2, eng.buildCalled)
 	assert.Equal(t, "feature/widget", eng.lastTask.PriorBranchName)
-	assert.Equal(t, []string{"osmia-plugins:build", "lang:go"}, eng.lastTask.Labels)
+	assert.Equal(t, wantLabels, eng.lastTask.Labels, "dispatch uses the verified profile after the cache changes")
 }
 
 func TestReviewFollowUpDeclinesUnverifiedOrigin(t *testing.T) {

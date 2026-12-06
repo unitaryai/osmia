@@ -112,14 +112,13 @@ type FollowUpRequest struct {
 	OriginalTitle string
 	// OriginalDescription is the original ticket description.
 	OriginalDescription string
+	// Labels are the verified origin run’s ticket labels used for profile selection.
+	Labels []string
 	// RepoURL is the repository URL.
 	RepoURL string
 	// Comments is the set of actionable comments that triggered this follow-up.
 	// Multiple comments from a single poll are batched into one request.
 	Comments []ClassifiedComment
-	// EnrichedDescription is the original description augmented with the
-	// comment context, ready to be used as the new task description.
-	EnrichedDescription string
 	// ReplyCommentIDs are the comment IDs to reply to when the follow-up
 	// completes. May be empty.
 	ReplyCommentIDs []string

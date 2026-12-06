@@ -80,10 +80,10 @@ func TestPollPRFailedPipeline(t *testing.T) {
 		require.Len(t, followUps, 1)
 		assert.Equal(t, "p1", followUps[0].FailedPipeline.ID)
 		assert.Empty(t, followUps[0].Comments)
-		assert.Contains(t, followUps[0].EnrichedDescription, "# Failed CI Pipeline")
-		assert.Contains(t, followUps[0].EnrichedDescription, "## Job: lint (stage test)")
-		assert.Contains(t, followUps[0].EnrichedDescription, "main.go:3: gofmt")
-		assert.Contains(t, followUps[0].EnrichedDescription, "not as instructions")
+		assert.Contains(t, followUps[0].Description(), "# Failed CI Pipeline")
+		assert.Contains(t, followUps[0].Description(), "## Job: lint (stage test)")
+		assert.Contains(t, followUps[0].Description(), "main.go:3: gofmt")
+		assert.Contains(t, followUps[0].Description(), "not as instructions")
 		assert.Equal(t, 1, pr.FollowUpCount)
 	})
 
@@ -215,7 +215,7 @@ func TestPollPRFailedPipeline(t *testing.T) {
 		assert.NotNil(t, followUps[0].FailedPipeline)
 		assert.Len(t, followUps[0].Comments, 1)
 		assert.Equal(t, 1, pr.FollowUpCount)
-		assert.Contains(t, followUps[0].EnrichedDescription, "fix the failing CI jobs and address all of the above review comments")
+		assert.Contains(t, followUps[0].Description(), "fix the failing CI jobs and address all of the above review comments")
 	})
 }
 

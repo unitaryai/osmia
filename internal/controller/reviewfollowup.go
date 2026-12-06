@@ -104,6 +104,7 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	req.TicketID = origin.TicketID
 	req.OriginalTitle = origin.TicketTitle
 	req.OriginalDescription = origin.TicketDescription
+	req.Labels = slices.Clone(origin.TicketLabels)
 	req.RepoURL = origin.RepoURL
 	return engineName, nil
 }
@@ -143,6 +144,7 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	// The generic retry path cannot recreate the review inputs.
 	tr.MaxRetries = 0
 	tr.EngineAttempts = []string{engineName}
+	tr.TicketLabels = slices.Clone(req.Labels)
 	tagTaskRun(tr, usecase.NameTicketing)
 	tr.ParentTicketID = req.TicketID
 	tr.ReviewCommentID = strings.Join(req.ReplyCommentIDs, ",")
@@ -159,6 +161,7 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 		Description:          req.Description(),
 		RepoURL:              req.SourceRepoURL,
 		BranchPrefix:         r.branchPrefix(),
+		Labels:               slices.Clone(req.Labels),
 		PriorBranchName:      req.BranchName,
 		PriorMergeRequestURL: req.PRURL,
 	}
@@ -171,8 +174,6 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	parentTicket := r.ticketCache[req.TicketID]
 	r.mu.RUnlock()
 	task.TicketURL = parentTicket.ExternalURL
-	// Labels choose the engine's plugin profiles.
-	task.Labels = parentTicket.Labels
 
 	spec, err := r.engines[engineName].BuildExecutionSpec(task, r.baseEngineConfig(ctx, engineName))
 	if err != nil {

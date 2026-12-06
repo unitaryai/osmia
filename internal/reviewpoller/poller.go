@@ -279,7 +279,6 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		return
 	}
 
-	req.EnrichedDescription = req.Description()
 	req.ReplyCommentIDs, req.ThreadIDs = p.acknowledgeComments(ctx, backend, prURL, actionable)
 
 	p.mu.Lock()

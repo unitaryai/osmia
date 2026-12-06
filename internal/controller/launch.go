@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -144,6 +145,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr := spec.TaskRun
 	tr.TicketTitle = spec.Task.Title
 	tr.TicketDescription = spec.Task.Description
+	tr.TicketLabels = slices.Clone(spec.Task.Labels)
 	tr.RepoURL = spec.Task.RepoURL
 
 	if err := r.prepareSession(ctx, tr.ID); err != nil {

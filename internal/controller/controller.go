@@ -1680,6 +1680,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		TicketID:     tr.TicketID,
 		TaskRunID:    tr.ID,
 		BranchPrefix: r.branchPrefix(),
+		Labels:       slices.Clone(tr.TicketLabels),
 	}
 	r.mu.RLock()
 	fallbackCachedTicket, fallbackOK := r.ticketCache[tr.TicketID]
@@ -1931,6 +1932,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	r.mu.Lock()
 	tr.TicketTitle = task.Title
 	tr.TicketDescription = task.Description
+	tr.TicketLabels = slices.Clone(task.Labels)
 	tr.RepoURL = task.RepoURL
 	r.mu.Unlock()
 
@@ -2362,12 +2364,12 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		TaskRunID:    tr.ID,
 		SessionID:    tr.SessionID,
 		BranchPrefix: r.branchPrefix(),
+		Labels:       slices.Clone(tr.TicketLabels),
 	}
 	if hasTicket {
 		task.Title = cachedTicket.Title
 		task.RepoURL = cachedTicket.RepoURL
 		task.TicketURL = cachedTicket.ExternalURL
-		task.Labels = cachedTicket.Labels
 	}
 	task.Description = desc
 
@@ -3161,12 +3163,12 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		TicketID:     tr.TicketID,
 		TaskRunID:    tr.ID,
 		BranchPrefix: r.branchPrefix(),
+		Labels:       slices.Clone(tr.TicketLabels),
 	}
 	if hasTicket {
 		task.Title = cachedTicket.Title
 		task.RepoURL = cachedTicket.RepoURL
 		task.TicketURL = cachedTicket.ExternalURL
-		task.Labels = cachedTicket.Labels
 	}
 	task.Description = desc
 

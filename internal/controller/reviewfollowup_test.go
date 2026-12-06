@@ -238,8 +238,8 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	assert.Equal(t, origin.TicketTitle, req.OriginalTitle)
 	assert.Equal(t, origin.TicketDescription, req.OriginalDescription)
 	assert.Equal(t, origin.RepoURL, req.RepoURL)
-	assert.Contains(t, req.EnrichedDescription, origin.TicketDescription)
-	assert.NotContains(t, req.EnrichedDescription, later.TicketDescription)
+	assert.Contains(t, req.Description(), origin.TicketDescription)
+	assert.NotContains(t, req.Description(), later.TicketDescription)
 
 	// The accepted request retains its own origin even if the store becomes unavailable.
 	store.listErr = errors.New("store temporarily unavailable")

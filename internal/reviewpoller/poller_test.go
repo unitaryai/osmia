@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -606,4 +607,9 @@ func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
 	require.Len(t, followUps, 1, "the oversized batch must not spend the follow-up slot")
 	require.Len(t, followUps[0].Comments, 1)
 	assert.Equal(t, "boundary", followUps[0].Comments[0].ID)
+}
+
+func TestFollowUpRequestKeepsDescriptionInputsOnly(t *testing.T) {
+	_, hasRenderedDescription := reflect.TypeFor[FollowUpRequest]().FieldByName("EnrichedDescription")
+	assert.False(t, hasRenderedDescription, "the queued request should carry description inputs only")
 }

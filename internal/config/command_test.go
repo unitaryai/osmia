@@ -57,7 +57,7 @@ func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
 
 func TestLoadRepositorySecrets(t *testing.T) {
 	const commandConfig = "  command:\n    image: tool:v1\n    command: [tool]\n"
-	const repositorySecrets = "    repository_secrets: {gitlab.example.com/group/repo: repo-auth}\n"
+	const repositorySecrets = "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth}\n"
 	const repositoryRef = "    secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"
 	const sidecar = "    sidecars:\n      - name: session\n        run_as_user: 10001\n"
 
@@ -70,12 +70,13 @@ func TestLoadRepositorySecrets(t *testing.T) {
 		{"conflicting ref", commandConfig + repositorySecrets + "    secret_key_refs: {TOKEN: {per_repository: true, secret_name: tool-auth, key: token}}\n", "secret_name"},
 		{"missing plain ref name", commandConfig + "    secret_key_refs: {TOKEN: {key: token}}\n", "secret_name"},
 		{"missing sidecar plain ref name", commandConfig + sidecar + "        secret_key_refs: {TOKEN: {key: token}}\n", "secret_name"},
-		{"empty secret name", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo: ''}\n", "repository_secrets"},
-		{"invalid secret name", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo: Invalid_Name}\n", "repository_secrets"},
-		{"key with scheme", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth}\n", "repository_secrets"},
-		{"key with git suffix", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo.git: repo-auth}\n", "repository_secrets"},
-		{"key with trailing slash", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo/: repo-auth}\n", "repository_secrets"},
-		{"key without path", commandConfig + "    repository_secrets: {gitlab.example.com: repo-auth}\n", "repository_secrets"},
+		{"empty secret name", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': ''}\n", "repository_secrets"},
+		{"invalid secret name", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': Invalid_Name}\n", "repository_secrets"},
+		{"scheme-less key", commandConfig + "    repository_secrets: {gitlab.example.com/group/repo: repo-auth}\n", "repository_secrets"},
+		{"HTTP key", commandConfig + "    repository_secrets: {'http://gitlab.example.com/group/repo': repo-auth}\n", "repository_secrets"},
+		{"key with userinfo", commandConfig + "    repository_secrets: {'https://user@gitlab.example.com/group/repo': repo-auth}\n", "repository_secrets"},
+		{"key without path", commandConfig + "    repository_secrets: {'https://gitlab.example.com': repo-auth}\n", "repository_secrets"},
+		{"normalised duplicate", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth, 'https://GITLAB.EXAMPLE.COM/group/repo.git/': other-auth}\n", "duplicate repository URLs"},
 		{"other engine ref", "  codex:\n" + repositoryRef, "per_repository"},
 		{"other engine sidecar ref", "  claude-code:\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n", "per_repository"},
 	} {
@@ -125,6 +126,36 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestLoadRejectsCompetitiveExecutionWithRepositorySecretRefs(t *testing.T) {
+	const base = `competitive_execution:
+  enabled: true
+engines:
+  command:
+    image: tool:v1
+    command: [tool]
+    repository_secrets:
+      https://gitlab.example.com/group/repo: repo-auth
+`
+	for _, tt := range []struct {
+		name, refs string
+	}{
+		{"main container", "    secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"},
+		{"sidecar", "    sidecars:\n      - name: session\n        run_as_user: 10001\n        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"},
+		{"fixed reference", "    secret_key_refs: {TOKEN: {secret_name: tool-auth, key: token}}\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(base+tt.refs), 0o600))
+			_, err := Load(path)
+			if tt.name == "fixed reference" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "competitive_execution")
 		})
 	}
 }

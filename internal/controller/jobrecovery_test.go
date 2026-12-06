@@ -395,6 +395,7 @@ func TestResolvePreStartApproval_RecordsTicket(t *testing.T) {
 		WithTaskRunStore(store),
 	)
 	tr := taskrun.New("tr-a", "TICKET-A-1", "TICKET-A", "claude-code")
+	tr.RepoURL = ticket.RepoURL
 	require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
 	r.taskRuns[tr.IdempotencyKey] = tr
 	r.ticketCache[ticket.ID] = ticket

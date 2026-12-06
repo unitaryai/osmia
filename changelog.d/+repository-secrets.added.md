@@ -1,1 +1,1 @@
-The command engine can select Kubernetes Secrets per repository for the main container and its sidecars, so each Job can receive its own repository token. A missing repository mapping stops the launch before a Job is created.
+The command engine can select Kubernetes Secrets by HTTPS repository URL for the main container and its sidecars. An invalid or unmapped URL fails the TaskRun before it creates a Job. Competitive execution is unavailable when repository-scoped references are configured.

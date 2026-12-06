@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -16,14 +18,49 @@ import (
 // ErrNoRepositorySecret indicates that a repository-scoped ref has no matching Secret.
 var ErrNoRepositorySecret = errors.New("no secret configured for the task repository")
 
-func (c Config) validateRepositorySecrets() error {
+// UsesRepositorySecrets reports whether any container needs a repository mapping.
+func (c Config) UsesRepositorySecrets() bool {
+	if hasRepositoryRef(c.SecretKeyRefs) {
+		return true
+	}
+	for _, sidecar := range c.Sidecars {
+		if hasRepositoryRef(sidecar.SecretKeyRefs) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRepositoryRef(refs map[string]engine.SecretKeyRef) bool {
+	for _, ref := range refs {
+		if ref.PerRepository {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Config) repositorySecretsByURL() (map[string]string, error) {
+	secrets := make(map[string]string, len(c.RepositorySecrets))
 	for repository, secret := range c.RepositorySecrets {
-		if repository == "" || repositoryKey(repository) != repository {
-			return fmt.Errorf("repository_secrets keys must be host/path with a lower-case host and without a scheme, credentials, .git suffix or trailing slash")
+		canonical, ok := canonicalRepositoryURL(repository)
+		if !ok {
+			return nil, fmt.Errorf("repository_secrets keys must be valid HTTPS repository URLs")
+		}
+		if _, exists := secrets[canonical]; exists {
+			return nil, fmt.Errorf("repository_secrets contains duplicate repository URLs after normalisation")
 		}
 		if len(validation.IsDNS1123Subdomain(secret)) > 0 {
-			return fmt.Errorf("repository_secrets values must be valid kubernetes secret names")
+			return nil, fmt.Errorf("repository_secrets values must be valid kubernetes secret names")
 		}
+		secrets[canonical] = secret
+	}
+	return secrets, nil
+}
+
+func (c Config) validateRepositorySecrets() error {
+	if _, err := c.repositorySecretsByURL(); err != nil {
+		return err
 	}
 	if err := c.validateSecretRefs(c.SecretKeyRefs); err != nil {
 		return err
@@ -50,34 +87,56 @@ func (c Config) validateSecretRefs(refs map[string]engine.SecretKeyRef) error {
 	return nil
 }
 
-func resolveSecretRefs(refs map[string]engine.SecretKeyRef, repositorySecret string) (map[string]engine.SecretKeyRef, error) {
+func resolveSecretRefs(refs map[string]engine.SecretKeyRef, repositorySecret string) map[string]engine.SecretKeyRef {
 	resolved := maps.Clone(refs)
 	for name, ref := range refs {
-		if !ref.PerRepository {
-			continue
+		if ref.PerRepository {
+			resolved[name] = engine.SecretKeyRef{SecretName: repositorySecret, Key: ref.Key}
 		}
-		if repositorySecret == "" {
-			return nil, ErrNoRepositorySecret
-		}
-		resolved[name] = engine.SecretKeyRef{SecretName: repositorySecret, Key: ref.Key}
 	}
-	return resolved, nil
+	return resolved
 }
 
-func repositoryKey(repoURL string) string {
-	if !strings.Contains(repoURL, "://") && !strings.HasPrefix(repoURL, "//") {
-		repoURL = "//" + repoURL
+func canonicalRepositoryURL(raw string) (string, bool) {
+	const scheme = "https://"
+	if !strings.HasPrefix(raw, scheme) || strings.ContainsAny(raw, "?# ") {
+		return "", false
 	}
-	parsed, err := url.Parse(repoURL)
-	if err != nil || parsed.Hostname() == "" || strings.ContainsAny(repoURL, "?#") {
-		return ""
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User != nil || !validRepositoryHost(parsed) {
+		return "", false
 	}
-	if parsed.Scheme == "" && parsed.User != nil {
-		return ""
+
+	escapedPath := parsed.EscapedPath()
+	repoPath := strings.TrimSuffix(strings.TrimSuffix(escapedPath, "/"), ".git")
+	decodedPath, err := url.PathUnescape(repoPath)
+	if err != nil || decodedPath == "" || decodedPath == "/" || path.Clean(decodedPath) != decodedPath {
+		return "", false
 	}
-	repoPath := strings.TrimSuffix(strings.TrimRight(parsed.EscapedPath(), "/"), ".git")
-	if repoPath == "" || repoPath == "/" || path.Clean(repoPath) != repoPath {
-		return ""
+	if strings.Count(escapedPath, "/") != strings.Count(parsed.Path, "/") ||
+		strings.ContainsFunc(decodedPath, func(r rune) bool { return r < 32 || r == 127 || r == '\\' }) {
+		return "", false
 	}
-	return strings.ToLower(parsed.Host) + repoPath
+
+	if strings.HasSuffix(repoPath, ".git") {
+		return "", false
+	}
+	return scheme + strings.ToLower(parsed.Host) + repoPath, true
+}
+
+func validRepositoryHost(parsed *url.URL) bool {
+	host := parsed.Hostname()
+	if strings.ContainsFunc(host, func(r rune) bool { return r > 127 }) || strings.HasSuffix(parsed.Host, ":") {
+		return false
+	}
+	if port := parsed.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	if strings.HasPrefix(parsed.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	return len(validation.IsDNS1123Subdomain(strings.ToLower(strings.TrimSuffix(host, ".")))) == 0
 }

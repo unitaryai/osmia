@@ -112,8 +112,8 @@ func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Tick
 }
 
 // pollRepoURL runs in a background goroutine, polling the RepoURLPoller
-// for a human-provided repository URL. On success it updates the ticket
-// cache and resumes processing; on failure it marks the ticket as failed.
+// for a human-provided repository URL. On success it records the URL and
+// resumes processing; on failure it marks the ticket as failed.
 func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket ticketing.Ticket, threadRef string) {
 	url, err := r.repoURLPoller.AskForRepoURL(ctx, ticket.ID, ticket.Title, threadRef)
 	if err != nil || url == "" {
@@ -144,9 +144,15 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 		return
 	}
 
-	// Update the ticket cache with the resolved URL.
+	// Record the resolved URL on the run before releasing the approval gate.
 	r.mu.Lock()
 	r.ticketCache[ticket.ID] = ticket
+	for _, tr := range r.taskRuns {
+		if tr.ID == taskRunID {
+			tr.RepoURL = url
+			break
+		}
+	}
 	r.mu.Unlock()
 
 	// Resume processing by resolving the approval gate.

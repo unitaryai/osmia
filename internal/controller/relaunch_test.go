@@ -269,3 +269,28 @@ func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
 		})
 	}
 }
+
+func TestRelaunchUsesTaskRunRepository(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name   string
+		launch func(*Reconciler, *taskrun.TaskRun)
+	}{
+		{"retry", func(r *Reconciler, tr *taskrun.TaskRun) { r.launchRetryJob(ctx, tr, "") }},
+		{"continuation", func(r *Reconciler, tr *taskrun.TaskRun) { r.launchContinuationJob(ctx, tr) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := retryingTaskRunWithFailedResult()
+			tr.RepoURL = "https://gitlab.com/group/original"
+			r := relaunchReconciler(tr, fake.NewSimpleClientset())
+			r.ticketCache[tr.TicketID] = ticketing.Ticket{ID: tr.TicketID, RepoURL: "https://gitlab.com/group/other"}
+			eng := &capturingEngine{mockEngine: mockEngine{name: tr.CurrentEngine}}
+			r.engines[tr.CurrentEngine] = eng
+
+			tt.launch(r, tr)
+
+			require.NotEmpty(t, tr.JobName)
+			assert.Equal(t, tr.RepoURL, eng.lastTask.RepoURL)
+		})
+	}
+}

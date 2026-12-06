@@ -341,3 +341,59 @@ func TestTournamentJudgeRefusesCommand(t *testing.T) {
 	require.Error(t, r.launchTournament(ctx, ticket))
 	assert.Empty(t, k8s.Actions())
 }
+
+func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
+	for _, tt := range []struct {
+		name, repo               string
+		approved, overwriteCache bool
+	}{
+		{name: "unmapped immediate launch", repo: "https://gitlab.com/team/unmapped"},
+		{name: "invalid immediate launch", repo: "http://gitlab.com/team/repo"},
+		{name: "unmapped approved launch", repo: "https://gitlab.com/team/unmapped", approved: true},
+		{name: "unmapped approved launch after cache overwrite", repo: "https://gitlab.com/team/unmapped", approved: true, overwriteCache: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig()
+			cfg.Engines.Default = command.Name
+			if tt.approved {
+				cfg.GuardRails.ApprovalGates = []string{"pre_start"}
+			}
+			eng := command.New(command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			})
+			tb := newMockTicketing(nil)
+			k8s := fake.NewSimpleClientset()
+			store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithTicketing(tb),
+				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store))
+			defer r.stopEarly()
+
+			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: tt.repo}
+			err := r.ProcessTicket(ctx, ticket)
+			if tt.approved {
+				require.NoError(t, err)
+				runs, listErr := store.List(ctx)
+				require.NoError(t, listErr)
+				require.Len(t, runs, 1)
+				if tt.overwriteCache {
+					ticket.RepoURL = "https://gitlab.com/team/repo"
+					r.ticketCache[ticket.ID] = ticket
+				}
+				err = r.ResolveApproval(ctx, runs[0].ID, true, "approver")
+			}
+			assert.ErrorIs(t, err, command.ErrNoRepositorySecret)
+			runs, listErr := store.List(ctx)
+			require.NoError(t, listErr)
+			require.Len(t, runs, 1)
+			assert.Equal(t, taskrun.StateFailed, runs[0].State)
+			assert.True(t, runs[0].IsTerminal())
+			assert.Empty(t, runs[0].JobName)
+			assert.Zero(t, len(k8s.Actions()))
+			require.Len(t, tb.failReasons, 1)
+			assert.Contains(t, tb.failReasons[0], "secret")
+		})
+	}
+}

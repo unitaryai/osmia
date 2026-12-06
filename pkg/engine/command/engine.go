@@ -137,12 +137,14 @@ func validateSidecar(sidecar engine.Sidecar, volumes map[string]struct{}) error 
 
 // Engine runs the configured command for each selected task.
 type Engine struct {
-	config Config
+	config            Config
+	repositorySecrets map[string]string
 }
 
 // New returns an engine using the validated configuration.
 func New(config Config) *Engine {
-	return &Engine{config: config}
+	repositorySecrets, _ := config.repositorySecretsByURL()
+	return &Engine{config: config, repositorySecrets: repositorySecrets}
 }
 
 // Name returns the engine identifier.
@@ -159,17 +161,21 @@ func (*Engine) BuildPrompt(engine.Task) (string, error) { return "", nil }
 
 // BuildExecutionSpec combines the task environment with the configured container settings.
 func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig) (*engine.ExecutionSpec, error) {
-	repositorySecret := e.config.RepositorySecrets[repositoryKey(task.RepoURL)]
-	refs, err := resolveSecretRefs(e.config.SecretKeyRefs, repositorySecret)
-	if err != nil {
-		return nil, err
+	var repositorySecret string
+	if e.config.UsesRepositorySecrets() {
+		canonical, ok := canonicalRepositoryURL(task.RepoURL)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid HTTPS repository URL", ErrNoRepositorySecret)
+		}
+		repositorySecret = e.repositorySecrets[canonical]
+		if repositorySecret == "" {
+			return nil, ErrNoRepositorySecret
+		}
+		task.RepoURL = canonical
 	}
 	sidecars := slices.Clone(e.config.Sidecars)
 	for i := range sidecars {
-		sidecars[i].SecretKeyRefs, err = resolveSecretRefs(sidecars[i].SecretKeyRefs, repositorySecret)
-		if err != nil {
-			return nil, fmt.Errorf("sidecar %q: %w", sidecars[i].Name, err)
-		}
+		sidecars[i].SecretKeyRefs = resolveSecretRefs(sidecars[i].SecretKeyRefs, repositorySecret)
 	}
 
 	env := task.Environment()
@@ -184,7 +190,7 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Image:                 e.config.Image,
 		Command:               slices.Clone(e.config.Command),
 		Env:                   env,
-		SecretKeyRefs:         refs,
+		SecretKeyRefs:         resolveSecretRefs(e.config.SecretKeyRefs, repositorySecret),
 		ResourceRequests:      e.config.ResourceRequests,
 		ResourceLimits:        e.config.ResourceLimits,
 		Volumes:               slices.Clone(e.config.Volumes),

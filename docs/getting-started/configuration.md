@@ -224,8 +224,8 @@ engines:
     env:
       CHECK_MODE: strict
     repository_secrets:
-      gitlab.example.com/team/first-repo: first-repo-auth
-      gitlab.example.com/team/second-repo: second-repo-auth
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+      https://gitlab.example.com/team/second-repo: second-repo-auth
     secret_key_refs:
       GITLAB_TOKEN:
         per_repository: true
@@ -237,11 +237,15 @@ engines:
 
 Set `secret_name` on a reference to use a fixed Secret. For a repository-scoped
 reference, set `per_repository: true`, omit `secret_name`, and configure
-`repository_secrets` with Kubernetes Secret names keyed by repository. Use
-`host/path` keys with a lower-case host and omit the scheme, credentials, `.git`
-suffix and trailing slash. Repository paths are case-sensitive. If any
-reference requires a repository mapping and the task's repository is absent
-from the map, Osmia fails the launch before creating a Job.
+`repository_secrets` with Kubernetes Secret names keyed by HTTPS repository URL.
+Use an ASCII host and omit userinfo, queries, fragments, dot segments and empty
+path segments. Osmia lowercases the host, removes an optional trailing slash and
+`.git` suffix, and preserves explicit ports and path case. It uses the same
+normalised URL for Secret lookup and `OSMIA_REPO_URL`. An invalid or unmapped
+repository fails the TaskRun before a Job is created.
+
+Any `per_repository` reference, including a sidecar reference, requires
+`competitive_execution.enabled: false`.
 
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 
@@ -263,7 +267,7 @@ engines:
     secret_key_refs:
       DRIVER_TOKEN: {secret_name: driver-auth, key: token}
     repository_secrets:
-      gitlab.example.com/team/first-repo: first-repo-auth
+      https://gitlab.example.com/team/first-repo: first-repo-auth
     volumes:
       - {name: session-socket, mount_path: /run/session}
     sidecars:

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -152,6 +153,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 
 	execSpec, err := spec.Engine.BuildExecutionSpec(spec.Task, spec.EngineConfig)
 	if err != nil {
+		r.failRepositorySecretLaunch(ctx, tr, err)
 		return nil, fmt.Errorf("building execution spec: %w", err)
 	}
 
@@ -241,4 +243,27 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	r.logger.InfoContext(ctx, spec.LogMessage, fields...)
 
 	return tr, nil
+}
+
+func (r *Reconciler) failRepositorySecretLaunch(ctx context.Context, tr *taskrun.TaskRun, cause error) bool {
+	if !errors.Is(cause, command.ErrNoRepositorySecret) {
+		return false
+	}
+
+	r.mu.Lock()
+	replacingActiveJob := tr.State == taskrun.StateRetrying
+	if err := tr.Transition(taskrun.StateFailed); err != nil {
+		r.mu.Unlock()
+		r.logger.ErrorContext(ctx, "failed to record repository secret launch refusal",
+			"task_run_id", tr.ID, "error", err)
+		return true
+	}
+	tr.RetryCount = tr.MaxRetries
+	r.mu.Unlock()
+
+	if replacingActiveJob {
+		metrics.ActiveJobs.Dec()
+	}
+	r.finishFailedRun(ctx, tr, cause.Error())
+	return true
 }

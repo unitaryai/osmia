@@ -772,6 +772,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	// Check pre-start approval gate: if configured, hold the TaskRun in
 	// NeedsHuman state instead of launching a job immediately.
 	if r.hasApprovalGate("pre_start") {
+		tr.RepoURL = ticket.RepoURL
 		if err := tr.Transition(taskrun.StateNeedsHuman); err != nil {
 			return fmt.Errorf("transitioning task run to needs human: %w", err)
 		}
@@ -1639,6 +1640,7 @@ func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason st
 	tr.RetryCount = tr.MaxRetries
 	r.mu.Unlock()
 
+	metrics.ActiveJobs.Dec()
 	r.finishFailedRun(ctx, tr, reason)
 }
 
@@ -1686,6 +1688,7 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	tr.RetryCount = tr.MaxRetries
 	r.mu.Unlock()
 
+	metrics.ActiveJobs.Dec()
 	r.finishFailedRun(ctx, tr, attempt+" could not be started")
 }
 
@@ -1700,7 +1703,6 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 		)
 	}
 
-	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
 	if r.ticketing != nil {
@@ -1776,6 +1778,9 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
 	if err != nil {
+		if r.failRepositorySecretLaunch(ctx, tr, err) {
+			return
+		}
 		r.logger.ErrorContext(ctx, "failed to build fallback execution spec",
 			"engine", engineName,
 			"task_run", tr.ID,
@@ -1932,7 +1937,7 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 	case "continuation":
 		return r.resolveContinuationApproval(ctx, target)
 	case "missing_repo_url":
-		// The repo URL has already been written to the ticket cache by
+		// The repo URL has already been written to the TaskRun by
 		// pollRepoURL before calling ResolveApproval. Reuse the
 		// pre-start resolver to launch the job.
 		return r.resolvePreStartApproval(ctx, target)
@@ -1947,6 +1952,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	r.mu.RLock()
 	engineChain := r.engineChains[tr.IdempotencyKey]
 	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
+	cachedTicket.RepoURL = tr.RepoURL
 	r.mu.RUnlock()
 
 	if !hasTicket {
@@ -2000,7 +2006,6 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	r.mu.Lock()
 	tr.TicketTitle = task.Title
 	tr.TicketDescription = task.Description
-	tr.RepoURL = task.RepoURL
 	r.mu.Unlock()
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
@@ -2017,6 +2022,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
 	if err != nil {
+		r.failRepositorySecretLaunch(ctx, tr, err)
 		return fmt.Errorf("building execution spec: %w", err)
 	}
 
@@ -2407,11 +2413,11 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		TicketID:     tr.TicketID,
 		TaskRunID:    tr.ID,
 		SessionID:    tr.SessionID,
+		RepoURL:      tr.RepoURL,
 		BranchPrefix: r.branchPrefix(),
 	}
 	if hasTicket {
 		task.Title = cachedTicket.Title
-		task.RepoURL = cachedTicket.RepoURL
 		task.TicketURL = cachedTicket.ExternalURL
 		task.Labels = cachedTicket.Labels
 	}
@@ -2433,6 +2439,9 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
 	if err != nil {
+		if r.failRepositorySecretLaunch(ctx, tr, err) {
+			return
+		}
 		r.logger.ErrorContext(ctx, "failed to build continuation execution spec",
 			"engine", tr.CurrentEngine,
 			"task_run_id", tr.ID,
@@ -3206,11 +3215,11 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		ID:           tr.TicketID,
 		TicketID:     tr.TicketID,
 		TaskRunID:    tr.ID,
+		RepoURL:      tr.RepoURL,
 		BranchPrefix: r.branchPrefix(),
 	}
 	if hasTicket {
 		task.Title = cachedTicket.Title
-		task.RepoURL = cachedTicket.RepoURL
 		task.TicketURL = cachedTicket.ExternalURL
 		task.Labels = cachedTicket.Labels
 	}
@@ -3245,6 +3254,9 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
 	if err != nil {
+		if r.failRepositorySecretLaunch(ctx, tr, err) {
+			return
+		}
 		r.logger.ErrorContext(ctx, "failed to build retry execution spec",
 			"engine", tr.CurrentEngine,
 			"task_run_id", tr.ID,

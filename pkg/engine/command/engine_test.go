@@ -44,8 +44,10 @@ func TestBuildExecutionSpecResolvesRepositorySecrets(t *testing.T) {
     image: tool:v1
     command: [tool]
     repository_secrets:
-      gitlab.example.com/group/Repo: repo-auth
-      gitlab.example.com/group/Other: other-auth
+      https://GITLAB.EXAMPLE.COM/group/Repo.git/: repo-auth
+      https://gitlab.example.com/group/Other: other-auth
+      https://gitlab.example.com:443/group/Repo: repo-auth
+      https://gitlab.example.comk/group/Repo: repo-auth
     secret_key_refs:
       REPO_TOKEN: {per_repository: true, key: token}
       TOOL_TOKEN: {secret_name: tool-auth, key: token}
@@ -60,17 +62,28 @@ func TestBuildExecutionSpecResolvesRepositorySecrets(t *testing.T) {
 	require.NoError(t, err)
 	eng := command.New(*cfg.Engines.Command)
 
-	for _, tt := range []struct{ name, repo, secret string }{
-		{"git suffix", "https://gitlab.example.com/group/Repo.git", "repo-auth"},
-		{"trailing slash", "https://gitlab.example.com/group/Repo.git/", "repo-auth"},
-		{"upper-case host", "https://GITLAB.EXAMPLE.COM/group/Repo", "repo-auth"},
-		{"embedded credentials", "https://example-user:example-password@gitlab.example.com/group/Repo", "repo-auth"},
-		{"host and path", "gitlab.example.com/group/Repo", "repo-auth"},
-		{"another repository", "https://gitlab.example.com/group/Other", "other-auth"},
-		{"unmapped repository", "https://gitlab.example.com/group/unmapped", ""},
-		{"different path case", "https://gitlab.example.com/group/repo", ""},
-		{"different host", "https://gitlab.example.com@other.example.com/group/Repo", ""},
-		{"ambiguous authority", "example::user@gitlab.example.com/group/Repo", ""},
+	for _, tt := range []struct{ name, repo, secret, canonical string }{
+		{"git suffix", "https://gitlab.example.com/group/Repo.git", "repo-auth", "https://gitlab.example.com/group/Repo"},
+		{"trailing slash", "https://gitlab.example.com/group/Repo.git/", "repo-auth", "https://gitlab.example.com/group/Repo"},
+		{"upper-case host", "https://GITLAB.EXAMPLE.COM/group/Repo", "repo-auth", "https://gitlab.example.com/group/Repo"},
+		{"userinfo", "https://example-user@gitlab.example.com/group/Repo", "", ""},
+		{"plain HTTP", "http://gitlab.example.com/group/Repo", "", ""},
+		{"Unicode host", "https://gitlab.example.comK/group/Repo", "", ""},
+		{"encoded traversal", "https://gitlab.example.com/group/%2e%2e/Repo", "", ""},
+		{"dot segment", "https://gitlab.example.com/group/./Repo", "", ""},
+		{"empty segment", "https://gitlab.example.com/group//Repo", "", ""},
+		{"multiple trailing slashes", "https://gitlab.example.com/group/Repo//", "", ""},
+		{"query", "https://gitlab.example.com/group/Repo?", "", ""},
+		{"fragment", "https://gitlab.example.com/group/Repo#", "", ""},
+		{"encoded separator", "https://gitlab.example.com/group%2FRepo", "", ""},
+		{"explicit port", "https://gitlab.example.com:443/group/Repo.git", "repo-auth", "https://gitlab.example.com:443/group/Repo"},
+		{"different port", "https://gitlab.example.com:444/group/Repo", "", ""},
+		{"host and path", "gitlab.example.com/group/Repo", "", ""},
+		{"another repository", "https://gitlab.example.com/group/Other", "other-auth", "https://gitlab.example.com/group/Other"},
+		{"unmapped repository", "https://gitlab.example.com/group/unmapped", "", ""},
+		{"different path case", "https://gitlab.example.com/group/repo", "", ""},
+		{"different host", "https://gitlab.example.com@other.example.com/group/Repo", "", ""},
+		{"ambiguous authority", "example::user@gitlab.example.com/group/Repo", "", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			spec, err := eng.BuildExecutionSpec(engine.Task{RepoURL: tt.repo}, engine.EngineConfig{})
@@ -80,6 +93,7 @@ func TestBuildExecutionSpecResolvesRepositorySecrets(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			assert.True(t, spec.Env["OSMIA_REPO_URL"] == tt.canonical, "Job must receive the canonical repository URL")
 			assert.Equal(t, map[string]engine.SecretKeyRef{
 				"REPO_TOKEN": {SecretName: tt.secret, Key: "token"},
 				"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"},

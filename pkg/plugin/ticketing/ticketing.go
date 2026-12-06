@@ -42,6 +42,11 @@ type TicketFetcher interface {
 	FetchTicket(ctx context.Context, ticketID string) (Ticket, error)
 }
 
+// RunProgressMarker marks a ticket in progress with a start comment scoped to one task run.
+type RunProgressMarker interface {
+	MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error
+}
+
 // Backend is the interface that ticketing backends must implement.
 // It provides operations for polling, updating, and commenting on tickets.
 type Backend interface {

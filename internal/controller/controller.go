@@ -853,7 +853,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		Task:           task,
 		EngineConfig:   engineCfg,
 		OnLaunched: func(ctx context.Context) {
-			_ = r.markStoryInProgress(ctx, ticket.ID)
+			r.markStoryInProgress(ctx, tr)
 		},
 		LogMessage: "job created",
 		LogFields:  []any{"ticket_id", ticket.ID},
@@ -862,15 +862,20 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	return err
 }
 
-func (r *Reconciler) markStoryInProgress(ctx context.Context, ticketID string) error {
+func (r *Reconciler) markStoryInProgress(ctx context.Context, tr *taskrun.TaskRun) {
+	if err := r.markRunInProgress(ctx, tr); err != nil {
+		r.logger.ErrorContext(ctx, "failed to mark ticket in progress", "ticket_id", tr.TicketID, "error", err)
+	}
+}
+
+func (r *Reconciler) markRunInProgress(ctx context.Context, tr *taskrun.TaskRun) error {
 	if r.ticketing == nil {
 		return nil
 	}
-	err := r.ticketing.MarkInProgress(ctx, ticketID)
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to mark ticket in progress", "ticket_id", ticketID, "error", err)
+	if backend, ok := r.ticketing.(ticketing.RunProgressMarker); ok {
+		return backend.MarkRunInProgress(ctx, tr.TicketID, tr.ID)
 	}
-	return err
+	return r.ticketing.MarkInProgress(ctx, tr.TicketID)
 }
 
 // validateGuardRails checks whether a ticket passes controller-level guard rails.
@@ -2107,7 +2112,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
 
-	_ = r.markStoryInProgress(ctx, cachedTicket.ID)
+	r.markStoryInProgress(ctx, tr)
 
 	if r.engineEmitsStream(engineName) {
 		r.startStreamReader(ctx, tr)

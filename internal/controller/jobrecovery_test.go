@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -833,7 +835,7 @@ func TestRecoveryAdoptsJobWhenStoryProgressFails(t *testing.T) {
 	}
 }
 
-func TestRecoveryFinishesWhenStoryProgressStalls(t *testing.T) {
+func TestRecoveryDoesNotRepeatStartCommentWhenStoryProgressStalls(t *testing.T) {
 	previous := recoveredStatusUpdateTimeout
 	recoveredStatusUpdateTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { recoveredStatusUpdateTimeout = previous })
@@ -846,28 +848,63 @@ func TestRecoveryFinishesWhenStoryProgressStalls(t *testing.T) {
 	store := taskrun.NewMemoryStore()
 	require.NoError(t, store.Save(ctx, tr))
 	client := fake.NewSimpleClientset(agentJob(tr.PendingJobName))
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == "/stories/"+tr.TicketID+"/labels" {
-			select {
-			case <-req.Context().Done():
-			case <-release:
+
+	comments := []map[string]string{}
+	var statusAttempts int
+	transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+		body := "{}"
+		switch req.Method + " " + req.URL.Path {
+		case "GET /stories/" + tr.TicketID + "/comments":
+			payload, err := json.Marshal(comments)
+			require.NoError(t, err)
+			body = string(payload)
+		case "POST /stories/" + tr.TicketID + "/comments":
+			var comment map[string]string
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&comment))
+			comments = append(comments, comment)
+		case "GET /workflows":
+			body = `[{"id":1,"states":[{"id":1,"name":"Ready"},{"id":2,"name":"In Progress"}]}]`
+		case "GET /stories/" + tr.TicketID:
+			body = `{"workflow_state_id":1}`
+		case "PUT /stories/" + tr.TicketID:
+			statusAttempts++
+			if statusAttempts == 1 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
 			}
-			return
+		case "GET /search/stories":
+			body = `{"data":[]}`
+		default:
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
 		}
-		fmt.Fprint(w, "{}")
-	}))
-	defer server.Close()
-	defer close(release)
-	backend := shortcut.NewShortcutBackend("test-token", 1, testLogger(), shortcut.WithBaseURL(server.URL))
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	restart := func(options ...ReconcilerOption) *Reconciler {
+		backend := shortcut.NewShortcutBackend("test-token", 1, testLogger(), shortcut.WithBaseURL("https://shortcut.invalid"),
+			shortcut.WithHTTPClient(&http.Client{Transport: transport}), shortcut.WithInProgressStateName("In Progress"))
+		require.NoError(t, backend.Init(ctx))
+		return NewReconciler(testConfig(), testLogger(), append([]ReconcilerOption{
+			WithTaskRunStore(store), WithTicketing(backend), WithK8sClient(client), WithNamespace(recoveryNamespace),
+		}, options...)...)
+	}
 
 	startupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend),
-		WithK8sClient(client), WithNamespace(recoveryNamespace), WithStartupReady(cancel))
+	r := restart(WithStartupReady(cancel))
 	require.ErrorIs(t, r.Run(startupCtx, time.Hour), context.Canceled, "a stalled status update must not hold startup")
-	got, ok := r.GetTaskRun(tr.IdempotencyKey)
-	require.True(t, ok)
-	assert.Equal(t, taskrun.StateRunning, got.State)
-	assert.True(t, got.PendingMarkInProgress)
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateRunning, saved.State)
+	require.True(t, saved.PendingMarkInProgress)
+	require.Equal(t, 1, statusAttempts)
+	require.Len(t, comments, 1)
+
+	r = restart()
+	require.True(t, r.restoreRunningJobs(ctx))
+	require.True(t, r.tick(ctx, true))
+	saved, err = store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.PendingMarkInProgress)
+	assert.Equal(t, 2, statusAttempts)
+	assert.Len(t, comments, 1)
 }

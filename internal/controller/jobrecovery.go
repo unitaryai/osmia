@@ -181,7 +181,7 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 		return r.markRelaunchRunning(tr, job.Name)
 	}
 
-	progressPending := unconfirmedInitialStory(tr) && !r.tryMarkRecoveredStoryInProgress(ctx, tr.TicketID)
+	progressPending := unconfirmedInitialStory(tr) && !r.tryMarkRecoveredStoryInProgress(ctx, tr)
 
 	r.mu.Lock()
 	if tr.State != taskrun.StateRunning {
@@ -210,21 +210,18 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 var recoveredStatusUpdateTimeout = 10 * time.Second
 
 // tryMarkRecoveredStoryInProgress reports whether the update has settled.
-func (r *Reconciler) tryMarkRecoveredStoryInProgress(ctx context.Context, ticketID string) bool {
-	if r.ticketing == nil {
-		return true
-	}
+func (r *Reconciler) tryMarkRecoveredStoryInProgress(ctx context.Context, tr *taskrun.TaskRun) bool {
 	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 	defer cancel()
-	err := r.ticketing.MarkInProgress(ctx, ticketID)
+	err := r.markRunInProgress(ctx, tr)
 	if err == nil {
 		return true
 	}
 	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
-		r.logger.WarnContext(ctx, "ticket not found while marking recovered run in progress", "ticket_id", ticketID, "error", err)
+		r.logger.WarnContext(ctx, "ticket not found while marking recovered run in progress", "ticket_id", tr.TicketID, "error", err)
 		return true
 	}
-	r.logger.WarnContext(ctx, "will retry marking recovered run in progress", "ticket_id", ticketID, "error", err)
+	r.logger.WarnContext(ctx, "will retry marking recovered run in progress", "ticket_id", tr.TicketID, "error", err)
 	return false
 }
 
@@ -232,7 +229,7 @@ func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRu
 	r.mu.RLock()
 	retry := tr.PendingMarkInProgress && !tr.IsTerminal()
 	r.mu.RUnlock()
-	if !retry || !r.tryMarkRecoveredStoryInProgress(ctx, tr.TicketID) {
+	if !retry || !r.tryMarkRecoveredStoryInProgress(ctx, tr) {
 		return
 	}
 

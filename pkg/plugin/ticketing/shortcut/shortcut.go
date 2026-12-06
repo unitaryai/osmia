@@ -6,12 +6,14 @@ package shortcut
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -725,17 +727,48 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 // mappings are configured the correct mapping is selected by comparing the
 // story's current workflow_state_id to each mapping's triggerStateID.
 func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) error {
-	// Post a start comment so humans can see progress on the Shortcut board.
-	startComment := "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
-	if err := b.AddComment(ctx, ticketID, startComment); err != nil {
-		// Non-fatal: log and continue — the agent should not be blocked by a
-		// comment failure.
-		b.logger.Warn("failed to post start comment on story",
+	return b.MarkRunInProgress(ctx, ticketID, "")
+}
+
+// MarkRunInProgress checks for an existing task-run start comment before updating the story.
+func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error {
+	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
+		// A comment failure must not block the status update.
+		b.logger.WarnContext(ctx, "failed to ensure start comment on story",
 			slog.String("ticket_id", ticketID),
 			slog.String("error", err.Error()),
 		)
 	}
+	return b.moveStoryInProgress(ctx, ticketID)
+}
 
+func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {
+	comment := "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
+	if taskRunID == "" {
+		return b.AddComment(ctx, ticketID, comment)
+	}
+
+	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(taskRunID)))
+	endpoint := fmt.Sprintf("%s/stories/%s/comments", b.baseURL, url.PathEscape(ticketID))
+	body, err := b.doGet(ctx, endpoint)
+	if err != nil {
+		return fmt.Errorf("listing story comments: %w", err)
+	}
+	var comments []struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(body, &comments); err != nil {
+		return fmt.Errorf("decoding story comments: %w", err)
+	}
+	for _, existing := range comments {
+		if slices.Contains(strings.Split(existing.Text, "\n"), marker) {
+			return nil
+		}
+	}
+	return b.AddComment(ctx, ticketID, comment+"\n\n"+marker)
+}
+
+func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string) error {
 	// Determine which in-progress state name to use for this story.
 	inProgressStateName, err := b.resolveInProgressStateName(ctx, ticketID)
 	if err != nil {

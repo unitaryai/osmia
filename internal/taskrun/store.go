@@ -30,8 +30,8 @@ type TaskRunStore interface {
 	// List returns all stored TaskRuns.
 	List(ctx context.Context) ([]*TaskRun, error)
 
-	// ListPendingComments returns TaskRuns with an undelivered ticket comment.
-	ListPendingComments(ctx context.Context) ([]*TaskRun, error)
+	// ListMergeReleaseWork returns releases and origins requiring another poll.
+	ListMergeReleaseWork(ctx context.Context) ([]*TaskRun, error)
 
 	// ListByTicketID returns all TaskRuns associated with the given ticket.
 	ListByTicketID(ctx context.Context, ticketID string) ([]*TaskRun, error)
@@ -122,13 +122,14 @@ func (m *MemoryStore) List(_ context.Context) ([]*TaskRun, error) {
 	return result, nil
 }
 
-// ListPendingComments returns TaskRuns holding an undelivered comment.
-func (m *MemoryStore) ListPendingComments(_ context.Context) ([]*TaskRun, error) {
+// ListMergeReleaseWork returns releases and origins requiring another poll.
+func (m *MemoryStore) ListMergeReleaseWork(_ context.Context) ([]*TaskRun, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var result []*TaskRun
 	for _, tr := range m.store {
-		if tr.CommentPending != "" {
+		if tr.CommentPending != "" || tr.MergeVerificationURL != "" ||
+			(tr.MergeRelease != nil && (tr.State == StateQueued || tr.State == StateLaunching)) {
 			result = append(result, tr)
 		}
 	}

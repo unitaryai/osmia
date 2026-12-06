@@ -56,6 +56,9 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	counts := r.adoptRunningJobs(ctx, runs)
 	for _, run := range runs {
 		if run.MergeRelease != nil {
+			if run.IsTerminal() && run.CommentPending == "" {
+				continue
+			}
 			if err := r.restoreMergeRelease(ctx, run); err != nil {
 				r.logger.ErrorContext(ctx, "recovering merge release", "task_run_id", run.ID, "error", err)
 				counts.failed++
@@ -79,7 +82,7 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	for _, tr := range runningTaskRunsToRestore(runs) {
-		if tr.MergeRelease != nil {
+		if tr.MergeRelease != nil || tr.MergeVerificationURL != "" {
 			continue
 		}
 		if tr.TournamentID != "" {
@@ -136,7 +139,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if _, tracked := r.taskRuns[tr.IdempotencyKey]; tracked {
 		return false
 	}
-	if tr.MergeRelease != nil {
+	if tr.MergeRelease != nil || tr.MergeVerificationURL != "" {
 		snapshot := *tr
 		tr = &snapshot
 	}
@@ -156,8 +159,10 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		}
 	}
 	metrics.ActiveJobs.Inc()
-	if format, ok := r.streamFormatFor(tr.CurrentEngine); ok {
-		r.startStreamReaderLocked(tr, format)
+	if tr.MergeVerificationURL == "" {
+		if format, ok := r.streamFormatFor(tr.CurrentEngine); ok {
+			r.startStreamReaderLocked(tr, format)
+		}
 	}
 	return true
 }

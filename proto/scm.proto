@@ -15,6 +15,7 @@ package osmia.v1;
 option go_package = "github.com/unitaryai/osmia/proto/v1;v1";
 
 import "common.proto";
+import "google/protobuf/timestamp.proto";
 
 // SCMBackend is the interface that all source code management plugins must
 // implement. Built-in backends (GitHub via gh CLI, GitLab via glab CLI) are
@@ -155,6 +156,11 @@ message GetPullRequestStatusResponse {
 
   string source_branch = 10;
   string target_branch = 11;
+
+  // author is the SCM username that opened the request.
+  string author = 12;
+
+  google.protobuf.Timestamp created_at = 13;
 }
 
 // PullRequestState represents the lifecycle state of a pull/merge request.

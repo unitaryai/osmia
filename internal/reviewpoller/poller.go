@@ -224,7 +224,7 @@ func (p *Poller) pollPR(ctx context.Context, key string, pr *TrackedPR) {
 	}
 	if status != nil && (status.State == "merged" || status.State == "closed") {
 		if mergeOriginID != "" {
-			observation := MergeObservation{OriginID: mergeOriginID, Backend: backend.Name(), Request: *status}
+			observation := MergeObservation{OriginID: mergeOriginID, Backend: backend.Name(), Instance: scm.Instance(backend), Request: *status}
 			if err := p.onMerge(ctx, observation); err != nil {
 				p.logger.ErrorContext(ctx, "could not process merge release observation", "pr_url", prURL, "error", err)
 				return

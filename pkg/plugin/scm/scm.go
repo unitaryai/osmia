@@ -34,17 +34,19 @@ type ReviewComment struct {
 
 // PullRequest represents a pull request or merge request created by an agent.
 type PullRequest struct {
-	ID              string `json:"id"`
-	Number          int    `json:"number"`
-	Title           string `json:"title"`
-	Description     string `json:"description"`
-	URL             string `json:"url"`
-	BranchName      string `json:"branch_name"`
-	BaseBranch      string `json:"base_branch"`
-	State           string `json:"state"` // "open", "closed", "merged"
-	MergeSHA        string `json:"merge_sha,omitempty"`
-	ProjectID       int64  `json:"project_id,omitempty"`
-	SourceProjectID int64  `json:"source_project_id,omitempty"`
+	ID              string    `json:"id"`
+	Number          int       `json:"number"`
+	Title           string    `json:"title"`
+	Description     string    `json:"description"`
+	URL             string    `json:"url"`
+	BranchName      string    `json:"branch_name"`
+	BaseBranch      string    `json:"base_branch"`
+	State           string    `json:"state"` // "open", "closed", "merged"
+	MergeSHA        string    `json:"merge_sha,omitempty"`
+	ProjectID       int64     `json:"project_id,omitempty"`
+	SourceProjectID int64     `json:"source_project_id,omitempty"`
+	Author          string    `json:"author,omitempty"`
+	CreatedAt       time.Time `json:"created_at,omitempty"`
 }
 
 // CreatePullRequestInput contains the parameters for creating a new

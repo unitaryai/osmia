@@ -323,6 +323,17 @@ func (c *Config) Validate() error {
 		if err := command.ValidateArgv("merge_release.command", c.MergeRelease.Command); err != nil {
 			return err
 		}
+		if len(c.MergeRelease.AllowedAuthors) == 0 {
+			return fmt.Errorf("merge_release.allowed_authors must contain at least one scm username")
+		}
+		for _, author := range c.MergeRelease.AllowedAuthors {
+			if strings.TrimSpace(author) == "" || strings.TrimSpace(author) != author {
+				return fmt.Errorf("merge_release.allowed_authors must contain non-blank scm usernames without surrounding whitespace")
+			}
+		}
+		if strings.TrimSpace(c.MergeRelease.TargetBranch) == "" || strings.TrimSpace(c.MergeRelease.TargetBranch) != c.MergeRelease.TargetBranch {
+			return fmt.Errorf("merge_release.target_branch must be a non-blank branch name without surrounding whitespace")
+		}
 	}
 	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" &&
 		len(PromptEngineChain([]string{judge}, c.Engines.enablesPromptEngine)) == 0 {

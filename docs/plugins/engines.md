@@ -926,11 +926,15 @@ A clean exit requires a valid final result to succeed. A result with `success: f
 merge_release:
   enabled: true
   command: [tool, release]
+  allowed_authors: [publisher-bot]
+  target_branch: main
 ```
 
-While merge release is enabled, the current successful command attempt must report an open request in the ticket's repository and the branch named by `scm.branch_prefix` followed by the ticket ID. Osmia verifies both with SCM and records the target branch. A merge to that target can start one release Job per SCM backend, project, request number and merge SHA. A merge to a different target closes the watch and posts the reason on the original ticket.
+The current successful command attempt must report an open request in the ticket's repository, from the branch named by `scm.branch_prefix` followed by the ticket ID. SCM must show that an author in `allowed_authors` opened the request at or after the attempt started and that it targets `target_branch`. List the usernames the tool uses to publish requests. Both settings are required. If SCM is temporarily unavailable, Osmia retries verification before completing the task.
 
-The Job uses the command engine's image and secret references, the release argv above, and the usual task environment plus `OSMIA_MERGE_REQUEST_URL` and `OSMIA_MERGE_SHA`. It has zero retries and disables service-account token automount. If a controller restarts during launch, it adopts the original Job if present. A missing Job needs manual investigation. Osmia durably queues an original-ticket comment with the release key and final NDJSON summary, and leaves the ticket's state as it was.
+A merge to the verified target can start one release Job per configured SCM instance, project, request number and merge SHA. A merge to a different target closes the watch and posts the reason on the original ticket. The Job uses the command engine's image and secret references, the release argv above, and the usual task environment plus `OSMIA_MERGE_REQUEST_URL` and `OSMIA_MERGE_SHA`. It has zero retries and disables service-account token automount.
+
+Osmia adopts a Job it finds after an interrupted launch. A rejected Job fails immediately, and a Job still missing ten minutes after its launch was claimed needs manual investigation. Osmia durably queues a comment with the release key and outcome and leaves the ticket's state as it was. Comment delivery makes at most five attempts with exponential backoff.
 
 Merge release works with `review_response` disabled and is incompatible with `shadow: true`. It uses the SQLite TaskRun store. Mount persistent storage at `/data` for the default database path, or configure a SQLite path on persistent storage. In Helm, set `persistence.enabled: true`.
 

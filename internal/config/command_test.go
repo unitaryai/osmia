@@ -34,12 +34,19 @@ func TestLoadMergeRelease(t *testing.T) {
 	const commandEngine = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
 	const enabled = "merge_release:\n  enabled: true\n"
 	const releaseCommand = "  command: [tool, release]\n"
+	const authors = "  allowed_authors: [publisher-bot]\n"
+	const target = "  target_branch: main\n"
+	const release = releaseCommand + authors + target
 	for _, tt := range []struct{ name, yaml, wantError string }{
-		{"independent of review response", commandEngine + enabled + releaseCommand, ""},
+		{"independent of review response", commandEngine + enabled + release, ""},
 		{"missing command engine", enabled + releaseCommand, "requires engines.command"},
 		{"empty argv", commandEngine + enabled + "  command: []\n", "must contain an executable"},
+		{"missing authors", commandEngine + enabled + releaseCommand + target, "merge_release.allowed_authors"},
+		{"empty authors", commandEngine + enabled + releaseCommand + target + "  allowed_authors: []\n", "merge_release.allowed_authors"},
+		{"blank author", commandEngine + enabled + releaseCommand + target + "  allowed_authors: [' ']\n", "merge_release.allowed_authors"},
+		{"missing target", commandEngine + enabled + releaseCommand + authors, "merge_release.target_branch"},
 		{"with shadow", commandEngine + "shadow: true\n" + enabled + releaseCommand, "cannot be enabled with shadow"},
-		{"with a volatile store", commandEngine + enabled + releaseCommand + "taskrun_store: {backend: memory}\n", "requires a durable taskrun store"},
+		{"with a volatile store", commandEngine + enabled + release + "taskrun_store: {backend: memory}\n", "requires a durable taskrun store"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
@@ -50,7 +57,9 @@ func TestLoadMergeRelease(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, MergeReleaseConfig{Enabled: true, Command: []string{"tool", "release"}}, cfg.MergeRelease)
+			require.Equal(t, MergeReleaseConfig{
+				Enabled: true, Command: []string{"tool", "release"}, AllowedAuthors: []string{"publisher-bot"}, TargetBranch: "main",
+			}, cfg.MergeRelease)
 			require.False(t, cfg.ReviewResponse.Enabled)
 		})
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -254,7 +255,8 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"iid":42,"web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42",
 			"state":"merged","merge_commit_sha":"abc123","source_branch":"feature/x","target_branch":"main",
-			"target_project_id":105,"source_project_id":106}`))
+			"target_project_id":105,"source_project_id":106,"author":{"username":"publisher-bot"},
+			"created_at":"2026-01-02T03:04:05Z"}`))
 	}))
 	defer srv.Close()
 
@@ -267,6 +269,8 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 	assert.Equal(t, "abc123", pr.MergeSHA)
 	assert.EqualValues(t, 105, pr.ProjectID)
 	assert.EqualValues(t, 106, pr.SourceProjectID)
+	assert.Equal(t, "publisher-bot", pr.Author)
+	assert.Equal(t, "2026-01-02T03:04:05Z", pr.CreatedAt.Format(time.RFC3339))
 }
 
 func TestGitLabSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

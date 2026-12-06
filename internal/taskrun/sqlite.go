@@ -30,9 +30,11 @@ const createTaskRunsTicketIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_ticket
 
 const createTaskRunsStateIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_state ON task_runs(state)`
 
-const pendingComment = `json_extract(content_json, '$.comment_pending') <> ''`
+const mergeReleaseWork = `json_extract(content_json, '$.comment_pending') <> ''
+	OR json_extract(content_json, '$.merge_verification_url') <> ''
+	OR (state IN ('Queued', 'Launching') AND json_extract(content_json, '$.merge_release') IS NOT NULL)`
 
-const createTaskRunsPendingCommentIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_pending_comment ON task_runs(id) WHERE ` + pendingComment
+const createTaskRunsMergeReleaseWorkIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_merge_release_work ON task_runs(id) WHERE ` + mergeReleaseWork
 
 // SQLiteStore is a TaskRunStore backed by a SQLite database using the
 // pure-Go modernc.org/sqlite driver (no CGO required). The full TaskRun is
@@ -92,7 +94,7 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		createTaskRunsIdempotencyIdx,
 		createTaskRunsTicketIdx,
 		createTaskRunsStateIdx,
-		createTaskRunsPendingCommentIdx,
+		createTaskRunsMergeReleaseWorkIdx,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -218,11 +220,11 @@ func (s *SQLiteStore) List(ctx context.Context) ([]*TaskRun, error) {
 	return s.scanTaskRuns(rows)
 }
 
-// ListPendingComments returns TaskRuns holding an undelivered comment.
-func (s *SQLiteStore) ListPendingComments(ctx context.Context) ([]*TaskRun, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT content_json FROM task_runs WHERE `+pendingComment)
+// ListMergeReleaseWork returns releases and origins requiring another poll.
+func (s *SQLiteStore) ListMergeReleaseWork(ctx context.Context) ([]*TaskRun, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT content_json FROM task_runs WHERE `+mergeReleaseWork)
 	if err != nil {
-		return nil, fmt.Errorf("listing task runs with pending comments: %w", err)
+		return nil, fmt.Errorf("listing pending merge release work: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	return s.scanTaskRuns(rows)

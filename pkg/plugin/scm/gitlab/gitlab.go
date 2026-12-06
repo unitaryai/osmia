@@ -106,6 +106,10 @@ type glMR struct {
 	SquashSHA       string `json:"squash_commit_sha"`
 	TargetProjectID int64  `json:"target_project_id"`
 	SourceProjectID int64  `json:"source_project_id"`
+	Author          struct {
+		Username string `json:"username"`
+	} `json:"author"`
+	CreatedAt time.Time `json:"created_at"`
 	// HeadPipeline is the pipeline GitLab shows for the MR's current head:
 	// a branch pipeline, or a merged-results pipeline whose SHA is the
 	// temporary merge commit rather than the source branch head.
@@ -177,7 +181,7 @@ func (b *GitLabSCMBackend) CreatePullRequest(ctx context.Context, input scm.Crea
 func (b *GitLabSCMBackend) GetPullRequestStatus(ctx context.Context, prURL string) (*scm.PullRequest, error) {
 	projectPath, mrIID, err := parseMRURL(prURL)
 	if err != nil {
-		return nil, fmt.Errorf("parsing merge request URL: %w", err)
+		return nil, fmt.Errorf("%w: %w", scm.ErrInvalidPullRequestURL, err)
 	}
 
 	encodedPath := url.PathEscape(projectPath)
@@ -201,6 +205,9 @@ func (b *GitLabSCMBackend) GetPullRequestStatus(ctx context.Context, prURL strin
 func (b *GitLabSCMBackend) Name() string {
 	return backendName
 }
+
+// BaseURL returns the configured API URL.
+func (b *GitLabSCMBackend) BaseURL() string { return b.baseURL }
 
 // InterfaceVersion returns the SCM interface version implemented.
 func (b *GitLabSCMBackend) InterfaceVersion() int {
@@ -510,6 +517,8 @@ func prFromMR(mr glMR) *scm.PullRequest {
 		MergeSHA:        mergeSHA,
 		ProjectID:       mr.TargetProjectID,
 		SourceProjectID: mr.SourceProjectID,
+		Author:          mr.Author.Username,
+		CreatedAt:       mr.CreatedAt,
 	}
 }
 
@@ -607,7 +616,7 @@ func (b *GitLabSCMBackend) doGetResponse(ctx context.Context, u string) (*http.R
 
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, &scm.HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
 	ct := resp.Header.Get("Content-Type")

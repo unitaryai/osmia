@@ -48,8 +48,10 @@ type Config struct {
 
 // MergeReleaseConfig runs an installation-configured command after a merge.
 type MergeReleaseConfig struct {
-	Enabled bool     `yaml:"enabled"`
-	Command []string `yaml:"command"`
+	Enabled        bool     `yaml:"enabled"`
+	Command        []string `yaml:"command"`
+	AllowedAuthors []string `yaml:"allowed_authors"`
+	TargetBranch   string   `yaml:"target_branch"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.

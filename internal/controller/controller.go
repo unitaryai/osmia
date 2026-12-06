@@ -28,6 +28,7 @@ import (
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/utils/clock"
 
 	"github.com/unitaryai/osmia/internal/agentstream"
 	"github.com/unitaryai/osmia/internal/agentstream/adapters"
@@ -64,7 +65,9 @@ type JobBuilder interface {
 // creating jobs, monitoring progress, and handling completion.
 type Reconciler struct {
 	// lifetime holds Run's context; see backgroundContext.
-	lifetime atomic.Value
+	lifetime                 atomic.Value
+	mergeReleaseClock        clock.PassiveClock
+	mergeReleasePollInterval atomic.Int64
 	// stopEarly cancels the pre-Run context; see backgroundContext.
 	stopEarly context.CancelFunc
 
@@ -445,6 +448,7 @@ func WithRepoURLPoller(p RepoURLPoller) ReconcilerOption {
 func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOption) *Reconciler {
 	r := &Reconciler{
 		config:                 cfg,
+		mergeReleaseClock:      clock.RealClock{},
 		logger:                 logger,
 		engines:                make(map[string]engine.ExecutionEngine),
 		taskRuns:               make(map[string]*taskrun.TaskRun),
@@ -533,6 +537,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	)
 
 	r.lifetime.Store(lifetimeContext{ctx: ctx})
+	r.mergeReleasePollInterval.Store(int64(pollInterval))
 	// Stop work that started before Run.
 	if r.stopEarly != nil {
 		defer r.stopEarly()
@@ -547,6 +552,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	// stopped, so their results are collected. Retried on later ticks if a
 	// store or API error stopped it finishing.
 	jobsRecovered := r.restoreRunningJobs(ctx)
+	r.pollMergeReleaseWork(ctx)
 	reviewsRestored := r.restoreReviewTracking(ctx)
 	if r.reviewPoller != nil {
 		go r.reviewPoller.Start(ctx)
@@ -574,7 +580,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 // tracked, so the concurrency limit would undercount them: the Jobs that are
 // tracked keep moving, but no new work is taken on.
 func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
-	r.pollMergeReleaseComments(ctx)
+	r.pollMergeReleaseWork(ctx)
 	if !jobsRecovered {
 		jobsRecovered = r.restoreRunningJobs(ctx)
 	}
@@ -943,8 +949,9 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 	r.mu.RLock()
 	jobName, engineName, state := tr.JobName, tr.CurrentEngine, tr.State
+	verifying := tr.MergeVerificationURL != ""
 	r.mu.RUnlock()
-	if r.k8sClient == nil || jobName == "" || state != taskrun.StateRunning {
+	if r.k8sClient == nil || jobName == "" || state != taskrun.StateRunning || verifying {
 		return
 	}
 
@@ -1139,6 +1146,10 @@ func (r *Reconciler) completeJob(ctx context.Context, tr *taskrun.TaskRun) error
 		}
 	}
 
+	return r.completeSuccessfulJob(ctx, tr)
+}
+
+func (r *Reconciler) completeSuccessfulJob(ctx context.Context, tr *taskrun.TaskRun) error {
 	completed, err := r.persistSuccessfulTask(ctx, tr)
 	if err != nil || !completed {
 		return err
@@ -2201,6 +2212,7 @@ func clearPreviousAttemptResult(tr *taskrun.TaskRun) {
 		tr.PriorMergeRequestURL = mrURL
 	}
 	tr.Result = nil
+	tr.AttemptStartedAt = nil
 }
 
 // completedResult is the result to record for a run that succeeded: the
@@ -3426,7 +3438,7 @@ func (r *Reconciler) runWatchdogChecks(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0, len(r.taskRuns))
 	for _, tr := range r.taskRuns {
-		if tr.State == taskrun.StateRunning || tr.State == taskrun.StateNeedsHuman {
+		if tr.MergeVerificationURL == "" && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateNeedsHuman) {
 			running = append(running, tr)
 		}
 	}
@@ -3458,6 +3470,12 @@ func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) 
 			return
 		}
 		defer r.releaseJobAttempt(tr.ID)
+		r.mu.RLock()
+		verifying := tr.MergeVerificationURL != ""
+		r.mu.RUnlock()
+		if verifying {
+			return
+		}
 	}
 
 	// Route on the reason: a late approval may already have moved the run on.

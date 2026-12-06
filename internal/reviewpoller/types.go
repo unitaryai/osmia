@@ -71,6 +71,7 @@ type TrackedPR struct {
 type MergeObservation struct {
 	OriginID string
 	Backend  string
+	Instance string
 	Request  scm.PullRequest
 }
 

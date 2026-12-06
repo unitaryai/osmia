@@ -87,7 +87,7 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 
 func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
 	if r.reviewPoller == nil || !r.config.MergeRelease.Enabled || tr.MergeReleaseWatch != taskrun.MergeReleasePending ||
-		tr.State != taskrun.StateSucceeded || tr.VerifiedMergeRequest == nil {
+		tr.State != taskrun.StateSucceeded || tr.VerifiedMergeRequest == nil || tr.VerifiedMergeRequest.Instance == "" {
 		return
 	}
 	prURL := tr.VerifiedMergeRequest.URL

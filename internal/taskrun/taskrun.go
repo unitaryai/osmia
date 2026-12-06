@@ -143,8 +143,15 @@ type TaskRun struct {
 	MergeReleaseWatch MergeReleaseWatch `json:"merge_release_watch,omitempty"`
 	// VerifiedMergeRequest identifies the open SCM request verified at completion.
 	VerifiedMergeRequest *VerifiedMergeRequest `json:"verified_merge_request,omitempty"`
+	// MergeVerificationURL holds the current attempt's request until verification finishes.
+	MergeVerificationURL string `json:"merge_verification_url,omitempty"`
+	// AttemptStartedAt is the start time of the container that produced Result.
+	AttemptStartedAt *time.Time `json:"attempt_started_at,omitempty"`
 	// CommentPending is the ticket comment still awaiting delivery.
-	CommentPending string `json:"comment_pending,omitempty"`
+	CommentPending       string     `json:"comment_pending,omitempty"`
+	CommentReleaseKey    string     `json:"comment_release_key,omitempty"`
+	CommentAttempts      int        `json:"comment_attempts,omitempty"`
+	CommentNextAttemptAt *time.Time `json:"comment_next_attempt_at,omitempty"`
 
 	// TicketTitle, TicketDescription and RepoURL record the ticket this run
 	// was launched for. The review poller needs them to follow up on the
@@ -179,15 +186,17 @@ type TaskRun struct {
 
 // MergeRelease is the SCM identity of a release TaskRun.
 type MergeRelease struct {
-	RequestURL string `json:"request_url"`
-	SHA        string `json:"sha"`
-	OriginID   string `json:"origin_id,omitempty"`
+	RequestURL string    `json:"request_url"`
+	SHA        string    `json:"sha"`
+	OriginID   string    `json:"origin_id,omitempty"`
+	ClaimedAt  time.Time `json:"claimed_at"`
 }
 
 // VerifiedMergeRequest is the identity and target of a request watched for release.
 type VerifiedMergeRequest struct {
 	URL          string `json:"url"`
 	Backend      string `json:"backend"`
+	Instance     string `json:"instance"`
 	ProjectID    int64  `json:"project_id"`
 	Number       int    `json:"number"`
 	TargetBranch string `json:"target_branch"`

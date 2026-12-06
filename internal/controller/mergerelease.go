@@ -133,7 +133,7 @@ func (r *Reconciler) launchMergeRelease(ctx context.Context, origin *taskrun.Tas
 	return errors.Join(launchErr, closeErr)
 }
 
-// submitMergeReleaseJob runs only for the controller that committed the claim.
+// Submit before recovery can expire the claim to keep a paused owner from creating a late Job.
 func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*taskrun.TaskRun, error) {
 	deadline := tr.MergeRelease.ClaimedAt.Add(mergeReleaseSubmitWindow)
 	claimCtx, cancelClaim := context.WithDeadline(ctx, deadline)
@@ -216,7 +216,7 @@ func (r *Reconciler) buildMergeReleaseJob(ctx context.Context, tr *taskrun.TaskR
 	return job, nil
 }
 
-// resolveMergeReleaseJob observes an existing claim without creating a Job.
+// Recovery cannot safely resubmit a Job because an earlier create may have succeeded.
 func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, error) {
 	if r.k8sClient == nil {
 		return nil, fmt.Errorf("no kubernetes client for merge release")

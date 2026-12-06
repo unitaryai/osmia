@@ -24,6 +24,7 @@ func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskru
 		return
 	}
 	var reserved, exhausted bool
+	// Persist the attempt before posting so a crash or lost acknowledgement cannot bypass the limit.
 	pending, err := r.taskRunStore.UpdateIfState(ctx, run.ID, run.State, func(stored *taskrun.TaskRun) (bool, error) {
 		if stored.CommentPending == "" || (stored.CommentNextAttemptAt != nil && now.Before(*stored.CommentNextAttemptAt)) {
 			return false, nil
@@ -66,8 +67,6 @@ func (r *Reconciler) postMergeReleaseComment(ctx context.Context, pending *taskr
 		return
 	}
 
-	// The attempt has already been persisted. An ambiguous response or failed
-	// acknowledgement can only consume one of the remaining attempts.
 	if err != nil {
 		r.logMergeReleaseCommentExhausted(ctx, pending)
 	}

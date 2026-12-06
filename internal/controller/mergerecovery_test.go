@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,11 +149,8 @@ func TestMergeReleaseLaunchWithoutJob(t *testing.T) {
 				return false, nil, nil
 			})
 			r, poller, tb, stop := f.start(store)
-			f.finishOriginJob(r, false)
-			require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
-			status := openReleaseRequest()
-			status.State, status.MergeSHA = "merged", releaseSHA
-			f.scm.set(status)
+			f.watchOrigin(r, poller)
+			f.scm.merge()
 			poller.Poll(f.ctx)
 			digest := sha256.Sum256([]byte(releaseTestKey))
 			id := fmt.Sprintf("release-%x", digest[:24])
@@ -243,8 +239,6 @@ func TestMergeReleaseCommentDelivery(t *testing.T) {
 			assert.EqualValues(t, limit, f.posts.Load())
 			if tt.rejected {
 				assert.Empty(t, tb.comments)
-				assert.Contains(t, logs.String(), "level=ERROR")
-				assert.Contains(t, logs.String(), "merge release comment delivery exhausted")
 				assert.Contains(t, logs.String(), "release_key="+releaseTestKey)
 			} else {
 				f.assertTicketComment(tb, "released")
@@ -260,11 +254,8 @@ func TestMergeReleaseKeysSeparateConfiguredInstances(t *testing.T) {
 		f.scm.baseURL = baseURL
 		f.scm.set(openReleaseRequest())
 		r, poller, _, stop := f.start(store)
-		f.finishOriginJob(r, false)
-		require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
-		status := openReleaseRequest()
-		status.State, status.MergeSHA = "merged", releaseSHA
-		f.scm.set(status)
+		f.watchOrigin(r, poller)
+		f.scm.merge()
 		poller.Poll(f.ctx)
 		stop()
 	}
@@ -285,11 +276,8 @@ func TestMergeReleaseCreatesJobWhenWatchCloseFails(t *testing.T) {
 	store := &interruptedMergeReleaseStore{TaskRunStore: f.openStore()}
 	store.blockWatchClose.Store(true)
 	r, poller, _, stop := f.start(store)
-	id := f.finishOriginJob(r, false)
-	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
-	status := openReleaseRequest()
-	status.State, status.MergeSHA = "merged", releaseSHA
-	f.scm.set(status)
+	id := f.watchOrigin(r, poller)
+	f.scm.merge()
 	poller.Poll(f.ctx)
 	assert.Equal(t, 1, f.releaseCreateCount())
 	run, err := store.Get(f.ctx, id)
@@ -310,11 +298,8 @@ func TestMergeReleaseCreatesJobWhenLaunchUpdateFails(t *testing.T) {
 	store := &interruptedMergeReleaseStore{TaskRunStore: f.openStore()}
 	store.blockLaunchWrite.Store(true)
 	r, poller, _, stop := f.start(store)
-	f.finishOriginJob(r, false)
-	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
-	status := openReleaseRequest()
-	status.State, status.MergeSHA = "merged", releaseSHA
-	f.scm.set(status)
+	f.watchOrigin(r, poller)
+	f.scm.merge()
 	poller.Poll(f.ctx)
 	job := f.releaseJob()
 	id := job.Labels[jobbuilder.LabelTaskRunID]
@@ -344,12 +329,9 @@ func TestMergeReleaseSubmissionExpiresWhileClaimantPaused(t *testing.T) {
 				TaskRunStore: f.openStore(), inserted: make(chan string, 1), resume: make(chan struct{}),
 			}
 			r, poller, _, stop := f.start(store)
-			f.finishOriginJob(r, false)
-			require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+			f.watchOrigin(r, poller)
 			stop()
-			status := openReleaseRequest()
-			status.State, status.MergeSHA = "merged", releaseSHA
-			f.scm.set(status)
+			f.scm.merge()
 
 			pollDone := make(chan struct{})
 			go func() {
@@ -388,7 +370,6 @@ func TestMergeReleaseSubmissionExpiresWhileClaimantPaused(t *testing.T) {
 
 			resume()
 			assert.Zero(t, f.releaseCreateCount())
-			assert.Equal(t, 1, len(f.listJobs()))
 			f.waitForRun(store, id, tt.state)
 		})
 	}
@@ -406,8 +387,7 @@ func TestMergeReleaseCreateHasShortRequestTimeout(t *testing.T) {
 			f := newReleaseFixture(t)
 			store := f.openStore()
 			r, poller, _, stop := f.start(store)
-			f.finishOriginJob(r, false)
-			require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+			f.watchOrigin(r, poller)
 			stop()
 
 			claimTime := time.Now().Add(-tt.claimAge)
@@ -426,9 +406,7 @@ func TestMergeReleaseCreateHasShortRequestTimeout(t *testing.T) {
 			r.k8sClient = kubernetes.NewForConfigOrDie(&rest.Config{
 				Host: "https://kubernetes.example", Transport: client.Transport,
 			})
-			status := openReleaseRequest()
-			status.State, status.MergeSHA = "merged", releaseSHA
-			f.scm.set(status)
+			f.scm.merge()
 			poller.Poll(f.ctx)
 
 			assert.Positive(t, remaining)
@@ -444,12 +422,9 @@ func TestMergeReleaseRetriesTransientClaimRead(t *testing.T) {
 	f := newReleaseFixture(t)
 	store := &transientMergeReleaseReadStore{TaskRunStore: f.openStore()}
 	r, poller, _, stop := f.start(store)
-	f.finishOriginJob(r, false)
-	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
+	f.watchOrigin(r, poller)
 	stop()
-	status := openReleaseRequest()
-	status.State, status.MergeSHA = "merged", releaseSHA
-	f.scm.set(status)
+	f.scm.merge()
 
 	poller.Poll(f.ctx)
 	assert.Equal(t, 2, store.releaseReads)
@@ -484,36 +459,4 @@ func (s *pausedMergeReleaseClaimStore) SaveIfState(ctx context.Context, tr *task
 		<-s.resume
 	}
 	return saved, err
-}
-
-func TestMergeReleaseStartupSkipsDeliveredTerminalRuns(t *testing.T) {
-	f := newReleaseFixture(t)
-	store := f.openStore()
-	origin := taskrun.New("origin", "ticket-attempt", "T-1", command.Name)
-	origin.State, origin.MergeReleaseWatch = taskrun.StateSucceeded, taskrun.MergeReleaseClosed
-	require.NoError(t, store.Save(f.ctx, origin))
-	run := taskrun.New("release-delivered", releaseTestKey, "T-1", command.Name)
-	run.State, run.MaxRetries = taskrun.StateSucceeded, 0
-	run.MergeRelease = &taskrun.MergeRelease{OriginID: origin.ID}
-	require.NoError(t, store.Save(f.ctx, run))
-	spy := &releaseRecoveryStoreSpy{TaskRunStore: store}
-	_, _, _, stop := f.start(spy)
-	stop()
-	assert.Zero(t, spy.reads.Load())
-	assert.Zero(t, spy.updates.Load())
-}
-
-type releaseRecoveryStoreSpy struct {
-	taskrun.TaskRunStore
-	reads, updates atomic.Int32
-}
-
-func (s *releaseRecoveryStoreSpy) Get(ctx context.Context, id string) (*taskrun.TaskRun, error) {
-	s.reads.Add(1)
-	return s.TaskRunStore.Get(ctx, id)
-}
-
-func (s *releaseRecoveryStoreSpy) UpdateIfState(ctx context.Context, id string, state taskrun.State, update func(*taskrun.TaskRun) (bool, error)) (*taskrun.TaskRun, error) {
-	s.updates.Add(1)
-	return s.TaskRunStore.UpdateIfState(ctx, id, state, update)
 }

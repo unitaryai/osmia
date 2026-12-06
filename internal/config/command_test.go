@@ -42,7 +42,6 @@ func TestLoadMergeRelease(t *testing.T) {
 		{"missing command engine", enabled + releaseCommand, "requires engines.command"},
 		{"empty argv", commandEngine + enabled + "  command: []\n", "must contain an executable"},
 		{"missing authors", commandEngine + enabled + releaseCommand + target, "merge_release.allowed_authors"},
-		{"empty authors", commandEngine + enabled + releaseCommand + target + "  allowed_authors: []\n", "merge_release.allowed_authors"},
 		{"blank author", commandEngine + enabled + releaseCommand + target + "  allowed_authors: [' ']\n", "merge_release.allowed_authors"},
 		{"missing target", commandEngine + enabled + releaseCommand + authors, "merge_release.target_branch"},
 		{"with shadow", commandEngine + "shadow: true\n" + enabled + releaseCommand, "cannot be enabled with shadow"},

@@ -214,6 +214,9 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 			r.restoreReviewTracking(ctx)
 			assert.False(t, poller.IsTracked(mr256), "the pending follow-up must block review restoration")
 
+			const unrelatedPR = "https://gitlab.com/acme/widgets/-/merge_requests/257"
+			require.NoError(t, store.Save(ctx, succeeded("unrelated", unrelatedPR, time.Now())))
+
 			wantCutoff := origin.UpdatedAt
 			wantCount := 0
 			if adopts {
@@ -226,12 +229,17 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 
 			require.True(t, r.tick(ctx, true))
 			assert.True(t, poller.IsTracked(mr256), "monitoring must resume when the follow-up settles")
+			assert.False(t, poller.IsTracked(unrelatedPR), "retry restoration only for the pending follow-up's PR")
 			runs, err := store.List(ctx)
 			require.NoError(t, err)
 			restored := reviewTrackingFromTaskRuns(runs, time.Now())
-			require.Len(t, restored, 1)
-			assert.Equal(t, wantCutoff, restored[0].HandledUntil)
-			assert.Equal(t, wantCount, restored[0].FollowUpCount)
+			require.Len(t, restored, 2)
+			for _, pr := range restored {
+				if pr.PRURL == mr256 {
+					assert.Equal(t, wantCutoff, pr.HandledUntil)
+					assert.Equal(t, wantCount, pr.FollowUpCount)
+				}
+			}
 		})
 	}
 }

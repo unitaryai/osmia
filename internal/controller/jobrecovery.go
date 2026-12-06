@@ -150,7 +150,6 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return nil
 	}
 
-	markInProgress := unconfirmedInitialStory(tr)
 	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
 		return err
 	}
@@ -161,9 +160,6 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return err
 	}
 	if r.adoptTaskRun(tr) {
-		if markInProgress {
-			r.markStoryInProgress(ctx, tr.TicketID)
-		}
 		metrics.ActiveJobs.Inc()
 		r.startStreamReader(ctx, tr)
 		counts.restored++
@@ -180,6 +176,13 @@ func unconfirmedInitialStory(tr *taskrun.TaskRun) bool {
 func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
 	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
 		return r.markRelaunchRunning(tr, job.Name)
+	}
+
+	if unconfirmedInitialStory(tr) {
+		// Keep the persisted pending record until the ticket update succeeds.
+		if err := r.markStoryInProgress(ctx, tr.TicketID); err != nil {
+			return err
+		}
 	}
 
 	r.mu.Lock()

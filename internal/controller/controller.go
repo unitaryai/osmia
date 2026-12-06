@@ -81,6 +81,7 @@ type Reconciler struct {
 	recoverClaims        atomic.Bool
 	startupReady         func()
 	reviewRestorePending bool
+	reviewRestorePRs     map[string]struct{}
 
 	terminalMu    sync.Mutex
 	terminalSaves map[string]taskrun.TaskRun
@@ -852,7 +853,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		Task:           task,
 		EngineConfig:   engineCfg,
 		OnLaunched: func(ctx context.Context) {
-			r.markStoryInProgress(ctx, ticket.ID)
+			_ = r.markStoryInProgress(ctx, ticket.ID)
 		},
 		LogMessage: "job created",
 		LogFields:  []any{"ticket_id", ticket.ID},
@@ -861,13 +862,15 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	return err
 }
 
-func (r *Reconciler) markStoryInProgress(ctx context.Context, ticketID string) {
+func (r *Reconciler) markStoryInProgress(ctx context.Context, ticketID string) error {
 	if r.ticketing == nil {
-		return
+		return nil
 	}
-	if err := r.ticketing.MarkInProgress(ctx, ticketID); err != nil {
+	err := r.ticketing.MarkInProgress(ctx, ticketID)
+	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to mark ticket in progress", "ticket_id", ticketID, "error", err)
 	}
+	return err
 }
 
 // validateGuardRails checks whether a ticket passes controller-level guard rails.
@@ -1835,15 +1838,11 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 		return
 	}
 	countJob := tr.State != taskrun.StateRetrying || tr.ApprovalGateType == "continuation"
-	markInProgress := unconfirmedInitialStory(tr)
 	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to adopt job", "job", name, "error", err)
 		return
 	}
 	r.saveTaskRunOrLog(ctx, tr)
-	if markInProgress {
-		r.markStoryInProgress(ctx, tr.TicketID)
-	}
 	if countJob {
 		metrics.ActiveJobs.Inc()
 	}
@@ -2103,7 +2102,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
 
-	r.markStoryInProgress(ctx, cachedTicket.ID)
+	_ = r.markStoryInProgress(ctx, cachedTicket.ID)
 
 	if r.engineEmitsStream(engineName) {
 		r.startStreamReader(ctx, tr)

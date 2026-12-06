@@ -49,6 +49,8 @@ guardrails:
 
 When the limit is reached, new tickets are queued until running jobs complete.
 
+The claim settle window assumes that the Kubernetes API server request timeout stays at or below its 60-second default.
+
 ## Cost controls
 
 Cost is limited in several places:

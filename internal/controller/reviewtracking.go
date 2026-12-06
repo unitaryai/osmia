@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -67,7 +66,28 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 		return
 	}
 
-	r.reviewRestorePending = slices.ContainsFunc(runs, unconfirmedFollowUp)
+	if r.reviewRestorePRs != nil {
+		selected := runs[:0]
+		for _, tr := range runs {
+			prURL := tr.ReviewPRURL
+			if prURL == "" && tr.Result != nil {
+				prURL = tr.Result.MergeRequestURL
+			}
+			if _, waiting := r.reviewRestorePRs[prURL]; waiting {
+				selected = append(selected, tr)
+			}
+		}
+		runs = selected
+	}
+
+	waiting := make(map[string]struct{})
+	for _, tr := range runs {
+		if unconfirmedFollowUp(tr) {
+			waiting[tr.ReviewPRURL] = struct{}{}
+		}
+	}
+	r.reviewRestorePRs = waiting
+	r.reviewRestorePending = len(waiting) > 0
 	restored := reviewTrackingFromTaskRuns(runs, time.Now())
 	for _, pr := range restored {
 		r.reviewPoller.Restore(pr)

@@ -726,3 +726,31 @@ func TestRecoverUnconfirmedRerunReplacesOlderTerminalEntry(t *testing.T) {
 	assert.Equal(t, rerun.ID, got.ID)
 	assert.Equal(t, taskrun.StateRunning, got.State)
 }
+
+func TestRecoveryRetriesStoryProgressAfterInterruptedAdoption(t *testing.T) {
+	ctx := t.Context()
+	tr := runningRun("tr-live", "k-live", "", time.Now())
+	tr.State = taskrun.StateQueued
+	tr.Claimed = true
+	tr.PendingJobName = "job-live"
+	store := &relaunchInterruptStore{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+	require.NoError(t, store.Save(ctx, tr))
+	store.interruptRunningSave = true
+	client := fake.NewSimpleClientset(agentJob(tr.PendingJobName))
+	backend := newMockTicketing(nil)
+	restart := func() *Reconciler {
+		return NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+			WithK8sClient(client), WithNamespace(recoveryNamespace))
+	}
+
+	require.False(t, restart().restoreRunningJobs(ctx))
+	assert.Equal(t, []string{tr.TicketID}, backend.markedProgress, "the progress update precedes the Running save")
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	require.Equal(t, tr.PendingJobName, saved.PendingJobName)
+
+	require.True(t, restart().restoreRunningJobs(ctx))
+	assert.Equal(t, []string{tr.TicketID, tr.TicketID}, backend.markedProgress)
+	require.True(t, restart().restoreRunningJobs(ctx))
+	assert.Len(t, backend.markedProgress, 2, "a confirmed run does not repeat the progress update")
+}

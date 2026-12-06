@@ -687,12 +687,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		} else {
 			reason := "no repository URL found in ticket description and no interactive channel configured to ask"
 			r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
-			if markErr := r.ticketing.MarkFailed(ctx, ticket.ID, reason); markErr != nil {
-				r.logger.ErrorContext(ctx, "failed to mark ticket as failed",
-					"ticket_id", ticket.ID,
-					"error", markErr,
-				)
-			}
+			_ = r.markTicketFailed(ctx, ticket.ID, reason)
 			return fmt.Errorf("%s: %s", ticket.ID, reason)
 		}
 	}
@@ -703,7 +698,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 			"ticket_id", ticket.ID,
 			"reason", err,
 		)
-		return r.ticketing.MarkFailed(ctx, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
+		return r.markTicketFailed(ctx, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
 	}
 
 	// Select engines using the configured selector (returns ordered fallback chain).
@@ -733,7 +728,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 					"ticket_id", ticket.ID,
 					"predicted_cost_high_usd", pred.EstimatedCostHigh,
 				)
-				return r.ticketing.MarkFailed(ctx, ticket.ID, "predicted cost exceeds configured maximum")
+				return r.markTicketFailed(ctx, ticket.ID, "predicted cost exceeds configured maximum")
 			}
 		}
 	}
@@ -1090,9 +1085,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 					"task_run_id", tr.ID,
 					"summary", gateResult.Summary,
 				)
-				if r.ticketing != nil {
-					_ = r.ticketing.MarkFailed(ctx, tr.TicketID, "code review gate did not pass: "+gateResult.Summary)
-				}
+				_ = r.markTicketFailed(ctx, tr.TicketID, "code review gate did not pass")
 				return
 			}
 		}
@@ -1685,14 +1678,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
-	if r.ticketing != nil {
-		if err := r.ticketing.MarkFailed(ctx, tr.TicketID, reason); err != nil {
-			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
-				"ticket_id", tr.TicketID,
-				"error", err,
-			)
-		}
-	}
+	_ = r.markTicketFailed(ctx, tr.TicketID, reason)
 
 	// Update the original notification message with failure status.
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
@@ -1886,13 +1872,8 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 		failureReason := "rejected by " + responder
 		if target.ApprovalGateType == "continuation" {
 			failureReason = "continuation stopped by " + responder
-			if target.Result != nil && target.Result.Summary != "" {
-				failureReason += "; progress: " + target.Result.Summary
-			}
 		}
-		if r.ticketing != nil {
-			_ = r.ticketing.MarkFailed(ctx, target.TicketID, failureReason)
-		}
+		_ = r.markTicketFailed(ctx, target.TicketID, failureReason)
 
 		r.logger.InfoContext(ctx, "task run rejected",
 			"task_run_id", taskRunID,
@@ -2158,10 +2139,7 @@ func (r *Reconciler) agentReportedFailure(tr *taskrun.TaskRun) (string, bool) {
 	if tr.ParentTicketID != "" || role != "" || r.shouldPromptContinuation(tr) {
 		return "", false
 	}
-	if result.Summary == "" {
-		return "agent reported failure", true
-	}
-	return "agent reported failure: " + result.Summary, true
+	return "agent reported failure", true
 }
 
 // clearPreviousAttemptResult drops the result of the attempt a new Job
@@ -2989,6 +2967,38 @@ func (r *Reconciler) runNotifyStart(ctx context.Context, ticket ticketing.Ticket
 		r.mu.Unlock()
 	}
 	return threadRef
+}
+
+// markTicketFailed uses the same reason for the ticket and each notification channel.
+func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason string) error {
+	if r.ticketing == nil {
+		return nil
+	}
+	timeout := r.approvalCleanupTimeoutOrDefault()
+	ticketCtx, cancel := context.WithTimeout(ctx, timeout)
+	markErr := r.ticketing.MarkFailed(ticketCtx, ticketID, reason)
+	cancel()
+	if markErr != nil {
+		r.logger.ErrorContext(ctx, "failed to mark ticket failed", "ticket_id", ticketID, "error", markErr)
+	}
+
+	r.mu.RLock()
+	ticket, ok := r.ticketCache[ticketID]
+	r.mu.RUnlock()
+	if !ok {
+		ticket = ticketing.Ticket{ID: ticketID}
+	}
+
+	message := fmt.Sprintf("❌ *Osmia failed:* %s\n\n*Reason:* %s", ticketID, reason)
+	for _, n := range r.notifiers {
+		notifyCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := n.Notify(notifyCtx, message, ticket, "")
+		cancel()
+		if err != nil {
+			r.logger.ErrorContext(ctx, "failure notification failed", "channel", n.Name(), "ticket_id", ticketID, "error", err)
+		}
+	}
+	return markErr
 }
 
 // updateNotificationStatus updates the original notification message in-place

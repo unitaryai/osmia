@@ -168,14 +168,7 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 // activeJobCount counts it against MaxConcurrentJobs although no job exists,
 // and enough of them stop the controller polling for new tickets.
 func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID, reason string) {
-	if r.ticketing != nil {
-		if markErr := r.ticketing.MarkFailed(ctx, ticketID, reason); markErr != nil {
-			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
-				"ticket_id", ticketID,
-				"error", markErr,
-			)
-		}
-	}
+	_ = r.markTicketFailed(ctx, ticketID, reason)
 
 	var failed *taskrun.TaskRun
 	r.mu.Lock()

@@ -21,6 +21,7 @@ import (
 	"github.com/unitaryai/osmia/internal/prm"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/plugin/notifications"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -474,51 +475,32 @@ func TestHandleJobComplete(t *testing.T) {
 	assert.Contains(t, tb.markedComplete, "TICKET-1")
 }
 
-// TestHandleJobComplete_AgentReportedFailure reproduces a run seen on
-// sc-49526: the agent could not clone the repository, reported success
-// false and exited cleanly, and the ticket was moved to the completed state
-// as though the work were done.
 func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
-	tests := []struct {
-		name       string
-		summary    string
-		wantReason string
-	}{
-		{
-			name:       "with summary",
-			summary:    "GITLAB_TOKEN is expired; could not clone the repository",
-			wantReason: "agent reported failure: GITLAB_TOKEN is expired; could not clone the repository",
-		},
-		{
-			name:       "without summary",
-			wantReason: "agent reported failure",
-		},
+	tb := newMockTicketing(nil)
+	notifier := &spyNotifier{}
+	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
+	require.NoError(t, tr.Transition(taskrun.StateRunning))
+	tr.MaxRetries = 0
+	tr.NotificationThreadRef = "thread-ref"
+	tr.Result = &engine.TaskResult{Success: false, Summary: "could not clone the repository"}
+
+	r := &Reconciler{
+		config:       testConfig(),
+		logger:       testLogger(),
+		ticketing:    tb,
+		notifiers:    []notifications.Channel{notifier},
+		taskRuns:     map[string]*taskrun.TaskRun{"key-1": tr},
+		taskRunStore: taskrun.NewMemoryStore(),
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tb := newMockTicketing(nil)
-			tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
-			_ = tr.Transition(taskrun.StateRunning)
-			tr.MaxRetries = 0
-			tr.Result = &engine.TaskResult{Success: false, Summary: tt.summary}
+	r.handleJobComplete(context.Background(), tr)
 
-			r := &Reconciler{
-				config:       testConfig(),
-				logger:       testLogger(),
-				ticketing:    tb,
-				taskRuns:     map[string]*taskrun.TaskRun{"key-1": tr},
-				taskRunStore: taskrun.NewMemoryStore(),
-			}
-
-			r.handleJobComplete(context.Background(), tr)
-
-			assert.Equal(t, taskrun.StateFailed, tr.State)
-			assert.Empty(t, tb.markedComplete)
-			assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
-			assert.Equal(t, []string{tt.wantReason}, tb.failReasons)
-		})
-	}
+	assert.Equal(t, taskrun.StateFailed, tr.State)
+	assert.Empty(t, tb.markedComplete)
+	assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
+	assert.Equal(t, []string{"agent reported failure"}, tb.failReasons)
+	assert.Equal(t, []string{"❌ *Osmia failed:* TICKET-1\n\n*Reason:* agent reported failure"}, notifier.messages)
+	assert.Equal(t, []string{""}, notifier.messageThreads)
 }
 
 // TestHandleJobComplete_AgentReportedFailureRetries checks that an agent's
@@ -1393,7 +1375,6 @@ func TestResolveContinuationApproval_Approved(t *testing.T) {
 }
 
 func TestResolveContinuationApproval_Rejected(t *testing.T) {
-	// Verify Failed transition and ticket marked with progress summary.
 	tb := newMockTicketing(nil)
 	store := taskrun.NewMemoryStore()
 
@@ -1417,6 +1398,7 @@ func TestResolveContinuationApproval_Rejected(t *testing.T) {
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	require.Len(t, tb.markedFailed, 1)
 	assert.Contains(t, tb.markedFailed[0], "T-CR")
+	assert.Equal(t, []string{"continuation stopped by bob"}, tb.failReasons)
 }
 
 func TestHandleJobComplete_ContinuationBeforePreMerge(t *testing.T) {

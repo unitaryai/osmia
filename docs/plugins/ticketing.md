@@ -227,6 +227,8 @@ config:
       in_progress_state_name: "In Development"
       completed_state_name: "Ready for Review"     # optional
       owner_mention_name: "osmia"
+      failure_owner: "@pat"                      # optional, accepts a member UUID too
+      failure_state_name: "Needs a person"       # optional
       exclude_labels:
         - "osmia-failed"
 ```
@@ -240,8 +242,10 @@ For workspaces with multiple workflows, use the `workflows` array instead of the
 | `PollReadyTickets` | Lists stories in the configured trigger state, optionally filtered by assignee |
 | `MarkInProgress` | Moves the story to `in_progress_state_name` |
 | `MarkComplete` | Posts a comment with the PR link, summary, cost, and token usage; moves the story to `completed_state_name` (or the first done-type state if not configured) |
-| `MarkFailed` | Posts a comment with the failure reason; adds the `osmia-failed` label |
+| `MarkFailed` | Adds `osmia-failed` and comments with the failure reason. With either failure option set, removes the Osmia bot, adds `failure_owner` if set, and moves the story to `failure_state_name` if set |
 | `AddComment` | `POST /api/v3/stories/{id}/comments` |
+
+The state name is looked up in the story’s own workflow. Use the same name in each workflow that should receive failed stories. Osmia preserves other owners when it removes the bot, which is identified by `owner_mention_name` or the API token’s member. The controller also sends the same failure reason to each configured notification channel.
 
 ### Required permissions
 

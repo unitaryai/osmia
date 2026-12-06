@@ -1173,6 +1173,18 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 		opts = append(opts, scticket.WithCompletedStateName(completedName))
 	}
 
+	if failureOwner, ok, err := configStringOptional(m, "failure_owner"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureOwner(failureOwner))
+	}
+
+	if failureStateName, ok, err := configStringOptional(m, "failure_state_name"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureStateName(failureStateName))
+	}
+
 	if ownerName, ok, err := configStringOptional(m, "owner_mention_name"); err != nil {
 		return nil, err
 	} else if ok {

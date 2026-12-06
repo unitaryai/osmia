@@ -74,6 +74,8 @@ ticketing:
     in_progress_state_name: "In Development"       # state set when agent starts
     completed_state_name: "Ready for Review"       # state set on success (optional)
     owner_mention_name: "osmia"                  # mention name of the Osmia user
+    failure_owner: "@pat"                         # mention name or member UUID
+    failure_state_name: "Needs a person"
     exclude_labels:
       - "osmia-failed"
 ```
@@ -85,7 +87,11 @@ ticketing:
 | `in_progress_state_name` | No | State the story is moved to when the agent starts work |
 | `completed_state_name` | No | State the story is moved to on success. Defaults to the first done-type state in the workflow |
 | `owner_mention_name` | No | Only pick up stories assigned to this Shortcut user (e.g. `"osmia"`) |
+| `failure_owner` | No | Add this Shortcut member as an owner when Osmia gives up. Accepts a mention name (with optional `@`) or member UUID |
+| `failure_state_name` | No | Move failed stories to this state in their current workflow |
 | `exclude_labels` | No | Stories with any of these labels are skipped |
+
+Setting either failure option removes the Osmia bot from failed stories and preserves other owners. The bot is identified by `owner_mention_name` if set, otherwise by the member associated with the Shortcut API token. With both options omitted, Shortcut records the label and reason comment alone.
 
 **Multi-workflow support.** If your workspace has several workflows with different state names, use the `workflows` array instead of the flat keys above:
 

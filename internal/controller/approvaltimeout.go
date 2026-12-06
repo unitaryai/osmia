@@ -44,7 +44,7 @@ func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.Tas
 	r.cleanupHeartbeat(tr.ID)
 
 	r.cancelPendingApproval(ctx, tr.ID)
-	r.markTicketFailed(ctx, tr.TicketID, "approval not given: "+reason)
+	_ = r.markTicketFailed(ctx, tr.TicketID, "approval not given: "+reason)
 	notifyCtx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
 	defer cancel()
 	r.updateNotificationStatus(notifyCtx, threadRef,
@@ -66,19 +66,6 @@ func (r *Reconciler) cancelPendingApproval(ctx context.Context, taskRunID string
 	defer cancel()
 	if err := r.approvalBackend.CancelPending(ctx, taskRunID); err != nil {
 		r.logger.WarnContext(ctx, "failed to cancel pending approval", "task_run_id", taskRunID, "error", err)
-	}
-}
-
-// markTicketFailed marks the ticket failed, giving up after the cleanup
-// timeout.
-func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason string) {
-	if r.ticketing == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
-	defer cancel()
-	if err := r.ticketing.MarkFailed(ctx, ticketID, reason); err != nil {
-		r.logger.ErrorContext(ctx, "failed to mark ticket failed", "ticket_id", ticketID, "error", err)
 	}
 }
 

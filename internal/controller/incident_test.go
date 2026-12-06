@@ -740,9 +740,13 @@ func (s *spyEngineSelector) SelectEngines(_ ticketing.Ticket) []string {
 // MCP Slack posting instead).
 type spyNotifier struct {
 	notifyStartCalls int
+	messages         []string
+	messageThreads   []string
 }
 
-func (s *spyNotifier) Notify(_ context.Context, _ string, _ ticketing.Ticket, _ string) error {
+func (s *spyNotifier) Notify(_ context.Context, message string, _ ticketing.Ticket, thread string) error {
+	s.messages = append(s.messages, message)
+	s.messageThreads = append(s.messageThreads, thread)
 	return nil
 }
 

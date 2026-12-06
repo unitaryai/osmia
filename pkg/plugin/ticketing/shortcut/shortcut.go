@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -97,9 +98,12 @@ type ShortcutBackend struct {
 	inProgressStateName string            // e.g. "In Development"; resolved per-story at runtime
 	workflowMappings    []WorkflowMapping // multi-workflow support; synthesised from legacy fields by Init
 	ownerMentionName    string            // mention name (e.g. "osmia"); resolved to ownerMemberID by Init
-	ownerMemberID       string            // resolved Shortcut member UUID for owner filtering
+	ownerMemberID       string            // resolved Shortcut member UUID of the Osmia bot
 	excludeLabels       []string
-	completedStateName  string       // if set, MarkComplete moves stories here instead of the first done-type state
+	completedStateName  string // if set, MarkComplete moves stories here instead of the first done-type state
+	failureOwner        string
+	failureOwnerID      string
+	failureStateName    string
 	workflows           []scWorkflow // cached at Init; used for per-story state lookups
 }
 
@@ -178,6 +182,21 @@ func WithOwnerMentionName(name string) Option {
 	return func(b *ShortcutBackend) {
 		// Strip a leading "@" if the caller included it.
 		b.ownerMentionName = strings.TrimPrefix(name, "@")
+	}
+}
+
+// WithFailureOwner sets the Shortcut member mention name or UUID to assign
+// on failure. Init resolves it before processing stories.
+func WithFailureOwner(owner string) Option {
+	return func(b *ShortcutBackend) {
+		b.failureOwner = strings.TrimPrefix(owner, "@")
+	}
+}
+
+// WithFailureStateName sets the state to move failed stories to within their workflow.
+func WithFailureStateName(name string) Option {
+	return func(b *ShortcutBackend) {
+		b.failureStateName = name
 	}
 }
 
@@ -285,17 +304,7 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 		}
 	}
 
-	if b.ownerMentionName != "" {
-		if err := b.resolveMemberID(ctx); err != nil {
-			return fmt.Errorf("resolving owner %q: %w", b.ownerMentionName, err)
-		}
-		b.logger.Info("resolved owner member",
-			slog.String("mention_name", b.ownerMentionName),
-			slog.String("member_id", b.ownerMemberID),
-		)
-	}
-
-	return nil
+	return b.initOwners(ctx)
 }
 
 // InProgressStateID returns zero; state resolution is now done per-story at
@@ -384,28 +393,73 @@ func findStateID(workflows []scWorkflow, name string) (int64, error) {
 		name, strings.Join(available, ", "))
 }
 
-// resolveMemberID fetches all members and finds the one whose mention_name
-// matches b.ownerMentionName, populating b.ownerMemberID.
-func (b *ShortcutBackend) resolveMemberID(ctx context.Context) error {
-	body, err := b.doGet(ctx, b.baseURL+"/members")
-	if err != nil {
-		return fmt.Errorf("fetching members: %w", err)
-	}
-
+func (b *ShortcutBackend) initOwners(ctx context.Context) error {
 	var members []scMember
-	if err := json.Unmarshal(body, &members); err != nil {
-		return fmt.Errorf("decoding members response: %w", err)
-	}
-
-	nameLower := strings.ToLower(b.ownerMentionName)
-	for _, m := range members {
-		if strings.ToLower(m.Profile.MentionName) == nameLower {
-			b.ownerMemberID = m.ID
-			return nil
+	if b.ownerMentionName != "" || b.failureOwner != "" {
+		body, err := b.doGet(ctx, b.baseURL+"/members")
+		if err != nil {
+			return fmt.Errorf("fetching members: %w", err)
+		}
+		if err := json.Unmarshal(body, &members); err != nil {
+			return fmt.Errorf("decoding members response: %w", err)
 		}
 	}
 
-	return fmt.Errorf("no member with mention_name %q found", b.ownerMentionName)
+	if b.ownerMentionName != "" {
+		b.ownerMemberID = memberID(members, b.ownerMentionName)
+		if b.ownerMemberID == "" {
+			return fmt.Errorf("no member with mention_name %q found", b.ownerMentionName)
+		}
+		b.logger.Info("resolved owner member",
+			slog.String("mention_name", b.ownerMentionName),
+			slog.String("member_id", b.ownerMemberID),
+		)
+	}
+
+	if !b.handbackEnabled() {
+		return nil
+	}
+	if b.ownerMemberID == "" {
+		id, err := b.currentMemberID(ctx)
+		if err != nil {
+			return fmt.Errorf("resolving Osmia bot owner: %w", err)
+		}
+		b.ownerMemberID = id
+	}
+	if b.failureOwner != "" {
+		b.failureOwnerID = memberID(members, b.failureOwner)
+		if b.failureOwnerID == "" {
+			return fmt.Errorf("no member with mention name or UUID %q found", b.failureOwner)
+		}
+		if strings.EqualFold(b.failureOwnerID, b.ownerMemberID) {
+			return fmt.Errorf("failure owner %q is the Osmia bot", b.failureOwner)
+		}
+	}
+	return nil
+}
+
+func memberID(members []scMember, nameOrID string) string {
+	for _, m := range members {
+		if strings.EqualFold(m.Profile.MentionName, nameOrID) || strings.EqualFold(m.ID, nameOrID) {
+			return m.ID
+		}
+	}
+	return ""
+}
+
+func (b *ShortcutBackend) currentMemberID(ctx context.Context) (string, error) {
+	body, err := b.doGet(ctx, b.baseURL+"/member")
+	if err != nil {
+		return "", err
+	}
+	var member scMember
+	if err := json.Unmarshal(body, &member); err != nil {
+		return "", fmt.Errorf("decoding current member response: %w", err)
+	}
+	if member.ID == "" {
+		return "", errors.New("current member response has no ID")
+	}
+	return member.ID, nil
 }
 
 // searchResponse is the wrapper returned by the Shortcut search API.
@@ -721,17 +775,60 @@ func (b *ShortcutBackend) MarkComplete(ctx context.Context, ticketID string, res
 	return nil
 }
 
-// MarkFailed adds a "osmia-failed" label and posts the failure reason
-// as a comment.
+// MarkFailed labels the story, applies any configured handback, and posts
+// the failure reason.
 func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reason string) error {
-	if err := b.addLabel(ctx, ticketID, "osmia-failed"); err != nil {
-		return fmt.Errorf("adding failed label: %w", err)
+	storyID, err := strconv.ParseInt(ticketID, 10, 64)
+	if err != nil || storyID <= 0 {
+		return fmt.Errorf("invalid Shortcut story ID %q", ticketID)
 	}
+	updateErr := b.updateFailedStory(ctx, storyID)
 	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
-	if err := b.AddComment(ctx, ticketID, comment); err != nil {
-		return fmt.Errorf("adding failure comment: %w", err)
+	return errors.Join(updateErr, b.AddComment(ctx, ticketID, comment))
+}
+
+func (b *ShortcutBackend) handbackEnabled() bool {
+	return b.failureOwner != "" || b.failureStateName != ""
+}
+
+func (b *ShortcutBackend) updateFailedStory(ctx context.Context, storyID int64) error {
+	payload := map[string]any{
+		"story_ids":  []int64{storyID},
+		"labels_add": []scLabel{{Name: "osmia-failed"}},
 	}
-	return nil
+	if b.handbackEnabled() {
+		if b.ownerMemberID == "" {
+			return errors.New("Shortcut backend must be initialised before handing back a story")
+		}
+		payload["owner_ids_remove"] = []string{b.ownerMemberID}
+		if b.failureOwnerID != "" {
+			payload["owner_ids_add"] = []string{b.failureOwnerID}
+		}
+	}
+
+	var stateErr error
+	if b.failureStateName != "" {
+		var stateID int64
+		stateID, stateErr = b.failureStateID(ctx, strconv.FormatInt(storyID, 10))
+		if stateErr == nil {
+			payload["workflow_state_id"] = stateID
+		}
+	}
+
+	// The bulk endpoint adds and removes specific labels and owners without
+	// overwriting changes made by other Shortcut users.
+	if err := b.doPut(ctx, b.baseURL+"/stories/bulk", payload); err != nil {
+		return errors.Join(stateErr, fmt.Errorf("updating failed story %d: %w", storyID, err))
+	}
+	return stateErr
+}
+
+func (b *ShortcutBackend) failureStateID(ctx context.Context, ticketID string) (int64, error) {
+	wf, err := b.storyWorkflow(ctx, ticketID)
+	if err != nil {
+		return 0, err
+	}
+	return findStateInWorkflow(wf, b.failureStateName)
 }
 
 // AddComment posts a comment on the given story.

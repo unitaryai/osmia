@@ -683,29 +683,77 @@ func TestShortcutBackend_MarkComplete(t *testing.T) {
 }
 
 func TestShortcutBackend_MarkFailed(t *testing.T) {
-	var labelPayload map[string]string
-	var commentPayload map[string]string
+	const botID = "11111111-1111-4111-8111-111111111111"
+	const personID = "22222222-2222-4222-8222-222222222222"
+	tests := []struct {
+		name    string
+		options []Option
+		update  string
+	}{
+		{
+			name:   "without handback options",
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}]}`,
+		},
+		{
+			name: "mention name and state",
+			options: []Option{
+				WithOwnerMentionName("robodev"),
+				WithFailureOwner("@Pat"),
+				WithFailureStateName("Needs a person"),
+			},
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"],"workflow_state_id":600}`,
+		},
+		{
+			name:    "member UUID only",
+			options: []Option{WithFailureOwner(personID)},
+			update:  `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"]}`,
+		},
+		{
+			name:    "state only",
+			options: []Option{WithFailureStateName("Needs a person")},
+			update:  `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"workflow_state_id":600}`,
+		},
+	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
-			_ = json.NewDecoder(r.Body).Decode(&labelPayload)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
-			_ = json.NewDecoder(r.Body).Decode(&commentPayload)
-			w.WriteHeader(http.StatusCreated)
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
-	defer srv.Close()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var update, comment json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /workflows":
+					_, _ = w.Write([]byte(`[
+						{"id":1,"states":[{"id":400,"name":"Needs a person"}]},
+						{"id":2,"states":[{"id":500,"name":"In Development"},{"id":600,"name":"Needs a person"}]}
+					]`))
+				case "GET /member":
+					_, _ = w.Write([]byte(`{"id":"` + botID + `"}`))
+				case "GET /members":
+					_, _ = w.Write([]byte(`[
+						{"id":"` + botID + `","profile":{"mention_name":"robodev"}},
+						{"id":"` + personID + `","profile":{"mention_name":"pat"}}
+					]`))
+				case "GET /stories/7":
+					_, _ = w.Write([]byte(`{"id":7,"workflow_state_id":500}`))
+				case "PUT /stories/bulk":
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&update))
+				case "POST /stories/7/comments":
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&comment))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
 
-	b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL))
-	err := b.MarkFailed(context.Background(), "7", "timeout exceeded")
-	require.NoError(t, err)
+			b := NewShortcutBackend("tok", 500, testLogger(), append([]Option{WithBaseURL(srv.URL)}, tt.options...)...)
+			ctx := context.Background()
+			require.NoError(t, b.Init(ctx))
+			require.NoError(t, b.MarkFailed(ctx, "7", "timeout exceeded"))
 
-	assert.Equal(t, "osmia-failed", labelPayload["name"])
-	assert.Contains(t, commentPayload["text"], "timeout exceeded")
+			assert.JSONEq(t, tt.update, string(update))
+			assert.JSONEq(t, `{"text":"Task failed.\n\n**Reason:** timeout exceeded"}`, string(comment))
+		})
+	}
 }
 
 func TestShortcutBackend_AddComment(t *testing.T) {

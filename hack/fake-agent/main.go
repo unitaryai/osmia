@@ -48,8 +48,6 @@ func main() {
 	}
 }
 
-// Bob's pod-fix emitter uses compact model JSON for successes and json.dumps
-// defaults for failures. Both outcomes normally exit zero.
 var bobResultLines = map[string]string{
 	"bob_published":         `{"type":"result","success":true,"summary":"bob fix (abcdef123456)\n\nhttps://gitlab.com/team/repo/-/merge_requests/42","branch_name":"tool/check","merge_request_url":"https://gitlab.com/team/repo/-/merge_requests/42"}`,
 	"bob_shadow_diff":       `{"type":"result","success":true,"shadow":true,"summary":"bob fix (abcdef123456)\n\nSession-reported outcome\n\nFixed the bug.","diff_path":"/workspace/shadow/fix.diff","diff":"diff --git a/fix.txt b/fix.txt\n--- a/fix.txt\n+++ b/fix.txt\n@@ -1 +1 @@\n-before\n+after\n"}`,

@@ -13,9 +13,6 @@ func (r *Reconciler) claimJobAttempt(tr *taskrun.TaskRun, jobName string, state 
 	if _, claimed := r.claimedAttempts[tr.ID]; claimed {
 		return false
 	}
-	if r.claimedAttempts == nil {
-		r.claimedAttempts = make(map[string]struct{})
-	}
 	r.claimedAttempts[tr.ID] = struct{}{}
 	return true
 }

@@ -451,6 +451,8 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 		engineChains:           make(map[string][]string),
 		streamReaders:          make(map[string]context.CancelFunc),
 		streamDone:             make(map[string]chan struct{}),
+		claimedAttempts:        make(map[string]struct{}),
+		commandResults:         make(map[string]commandStreamResult),
 		prmEvaluators:          make(map[string]*prm.Evaluator),
 		ticketCache:            make(map[string]ticketing.Ticket),
 		heartbeats:             make(map[string]*watchdog.Heartbeat),
@@ -2605,9 +2607,6 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 			if r.streamDone[tr.ID] == done && tr.JobName == jobName {
 				result := taskResultFromEvent(re, lastCost)
 				if format.FinalResult {
-					if r.commandResults == nil {
-						r.commandResults = make(map[string]commandStreamResult)
-					}
 					r.commandResults[tr.ID] = commandStreamResult{podUID: podUID, result: result}
 				} else {
 					tr.Result = result

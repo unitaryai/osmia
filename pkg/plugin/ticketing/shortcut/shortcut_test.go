@@ -943,3 +943,55 @@ func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, tickets[0], fetched)
 }
+
+func TestShortcutKeyedPollRequiresAllTriggerQueries(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/workflows":
+			_ = json.NewEncoder(w).Encode(twoWorkflowFixture)
+		case "/custom-fields":
+			_, _ = w.Write([]byte(`[{"id":"key","name":"Use Case"}]`))
+		case "/search/stories":
+			if strings.Contains(r.URL.Query().Get("query"), "Ready for Dev A") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[{"id":22,"custom_fields":[{"field_id":"key","value":"A"}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	for _, keyed := range []bool{false, true} {
+		opts := []Option{
+			WithBaseURL(server.URL), WithHTTPClient(server.Client()),
+			WithWorkflowMappings([]WorkflowMapping{{TriggerState: "Ready for Dev A"}, {TriggerState: "Ready for Dev B"}}),
+		}
+		if keyed {
+			opts = append(opts, WithCustomField("Use Case"))
+		}
+		backend := NewShortcutBackend("test-token", 0, testLogger(), opts...)
+		require.NoError(t, backend.Init(t.Context()))
+		tickets, err := backend.PollReadyTickets(t.Context())
+		if keyed {
+			require.Error(t, err)
+			assert.Empty(t, tickets)
+		} else {
+			require.NoError(t, err)
+			require.Len(t, tickets, 1)
+		}
+	}
+}
+
+func TestShortcutStoryCreatedReadyUsesCreationTime(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":22,"moved_at":null,"created_at":"2026-01-02T00:00:00Z"}]}`))
+	}))
+	defer server.Close()
+	backend := NewShortcutBackend("test-token", 500, testLogger(), WithBaseURL(server.URL), WithHTTPClient(server.Client()))
+	tickets, err := backend.PollReadyTickets(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tickets, 1)
+	assert.Equal(t, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), tickets[0].ReadyAt)
+}

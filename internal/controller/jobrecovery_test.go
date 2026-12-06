@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
@@ -60,7 +62,7 @@ func TestRunningTaskRunsToRestore(t *testing.T) {
 		want []string
 	}{
 		{name: "nothing persisted", runs: nil, want: []string{}},
-		{name: "only running runs with a job are picked", runs: []*taskrun.TaskRun{succeeded, noJob, other}, want: []string{"tr-other"}},
+		{name: "running runs without Jobs still need settling", runs: []*taskrun.TaskRun{succeeded, noJob, other}, want: []string{"tr-other", "tr-nojob"}},
 		{name: "the newest run per key wins", runs: []*taskrun.TaskRun{newer, older}, want: []string{"tr-new"}},
 		{name: "oldest first", runs: []*taskrun.TaskRun{newer, other}, want: []string{"tr-other", "tr-new"}},
 		{name: "a newer finished run beats an older running one", runs: []*taskrun.TaskRun{older, finishedLater}, want: []string{}},
@@ -77,35 +79,75 @@ func TestRunningTaskRunsToRestore(t *testing.T) {
 	}
 }
 
-// TestRestoreRunningJobs_SurvivesRestart covers the motivating case: the
-// controller is replaced while an agent Job runs, and the new process must
-// track that Job again, count it against the concurrency limit, and have the
-// ticket details completion handling needs.
 func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
-	ctx := context.Background()
-	store := taskrun.NewMemoryStore()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "runs.db")
+	store, err := taskrun.NewSQLiteStore(ctx, path, testLogger())
+	require.NoError(t, err)
 	live := runningRun("tr-live", "k-live", "job-live", time.Now())
-	require.NoError(t, store.Save(ctx, live))
+	live.State = taskrun.StateQueued
+	live.ConcurrencyKey = "shared"
+	claimed, err := store.Claim(ctx, live, 5)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NoError(t, store.Close())
 
-	r := NewReconciler(&config.Config{}, testLogger(),
-		WithTaskRunStore(store),
-		WithK8sClient(fake.NewSimpleClientset(agentJob("job-live"))),
-		WithNamespace(recoveryNamespace),
-	)
-	require.Zero(t, r.activeJobCount(), "a fresh process starts with nothing tracked")
+	store, err = taskrun.NewSQLiteStore(ctx, path, testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	client := fake.NewSimpleClientset(agentJob("job-live"))
+	r := NewReconciler(&config.Config{}, testLogger(), WithTaskRunStore(store),
+		WithK8sClient(client), WithNamespace(recoveryNamespace))
 
-	r.restoreRunningJobs(ctx)
+	require.True(t, r.restoreRunningJobs(ctx))
 
 	got, ok := r.GetTaskRun("k-live")
 	require.True(t, ok)
 	assert.Equal(t, "tr-live", got.ID)
+	assert.Equal(t, taskrun.StateRunning, got.State)
 	assert.Equal(t, 1, r.activeJobCount())
-	assert.Equal(t, ticketing.Ticket{
-		ID:          "ticket-k-live",
-		Title:       "Title of k-live",
-		Description: "Description of k-live",
-		RepoURL:     "https://github.com/acme/widgets",
-	}, r.ticketCache["ticket-k-live"])
+	assert.Equal(t, live.RepoURL, r.ticketCache[live.TicketID].RepoURL)
+	var lookups int
+	for _, action := range client.Actions() {
+		if action.Matches("get", "jobs") {
+			lookups++
+		}
+	}
+	assert.Equal(t, 1, lookups)
+
+	waiting := taskrun.New("tr-waiting", "k-waiting", "different-story", "codex")
+	waiting.ConcurrencyKey = "shared"
+	claimed, err = store.Claim(ctx, waiting, 5)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+}
+
+func TestRestoreRunningJobs_FailsRetryWhenReplacementJobIsMissing(t *testing.T) {
+	ctx := context.Background()
+	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+	tr := runningRun("tr-1", "k1", "job-1", time.Now())
+	tr.State = taskrun.StateRetrying
+	tr.PendingJobName = "job-1-r1"
+	tr.RetryCount = 1
+	tr.MaxRetries = 2
+	require.NoError(t, store.Save(ctx, tr))
+
+	backend := newMockTicketing(nil)
+	r := NewReconciler(testConfig(), testLogger(),
+		WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset(agentJob(tr.JobName))),
+		WithNamespace(recoveryNamespace),
+		WithTicketing(backend),
+	)
+
+	require.True(t, r.restoreRunningJobs(ctx))
+
+	stored, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateFailed, stored.State)
+	assert.True(t, stored.IsTerminal())
+	assert.Empty(t, stored.PendingJobName)
+	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
 }
 
 func TestAdoptRunningJobs(t *testing.T) {
@@ -441,4 +483,90 @@ func TestResolvePodName_RetriesListErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "agent-pod", got)
 	assert.Zero(t, failures, "both failed lists were retried")
+}
+
+func TestStartupWaitsForSuccessfulRecovery(t *testing.T) {
+	store := &startupRecoveryStore{
+		MemoryStore: taskrun.NewMemoryStore(),
+		retrying:    make(chan struct{}),
+		proceed:     make(chan struct{}),
+	}
+	ready := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset()), WithTicketing(newMockTicketing(nil)),
+		WithStartupReady(func() { close(ready) }))
+
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, time.Millisecond) }()
+	select {
+	case <-store.retrying:
+	case <-ctx.Done():
+		t.Fatal("startup did not retry recovery")
+	}
+	select {
+	case <-ready:
+		t.Fatal("startup opened admission before recovery succeeded")
+	default:
+	}
+	close(store.proceed)
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("startup did not open admission after recovery")
+	}
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+type startupRecoveryStore struct {
+	*taskrun.MemoryStore
+	calls    int
+	retrying chan struct{}
+	proceed  chan struct{}
+}
+
+func (s *startupRecoveryStore) List(ctx context.Context) ([]*taskrun.TaskRun, error) {
+	s.calls++
+	switch s.calls {
+	case 1:
+		return nil, errors.New("store unavailable")
+	case 2:
+		close(s.retrying)
+	}
+	select {
+	case <-s.proceed:
+		return s.MemoryStore.List(ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestRecoveredTournamentReleasesAdmissionWhenJobDisappears(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	run := runningRun("tr-candidate", "k1", "candidate", time.Now())
+	run.TournamentID = "past-tournament"
+	require.NoError(t, store.Save(ctx, run))
+	client := fake.NewSimpleClientset(agentJob(run.JobName))
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	waiting := ticketing.Ticket{ID: "next", RepoURL: "https://github.com/org/repo"}
+	ticketBackend := newMockTicketing([]ticketing.Ticket{waiting})
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(client),
+		WithNamespace(recoveryNamespace), WithEngine(&mockEngine{name: "codex"}),
+		WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)), WithTicketing(ticketBackend))
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	require.NoError(t, r.reconcileOnce(ctx))
+	assert.Empty(t, ticketBackend.markedProgress)
+	require.NoError(t, client.BatchV1().Jobs(recoveryNamespace).Delete(ctx, run.JobName, metav1.DeleteOptions{}))
+
+	require.True(t, r.tick(ctx, true))
+	stored, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.IsTerminal())
+	assert.Equal(t, []string{waiting.ID}, ticketBackend.markedProgress)
 }

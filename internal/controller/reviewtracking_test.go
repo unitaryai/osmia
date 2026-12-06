@@ -38,6 +38,7 @@ func followUp(id, prURL string, created time.Time) *taskrun.TaskRun {
 	tr.CreatedAt = created
 	tr.UpdatedAt = created.Add(5 * time.Minute)
 	tr.ReviewPRURL = prURL
+	tr.JobName = "job-" + id
 	return tr
 }
 
@@ -78,6 +79,16 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		assert.Equal(t, 2, got[0].FollowUpCount)
 		assert.Equal(t, second, got[0].HandledUntil)
 		assert.Equal(t, second, got[0].LastFollowUpAt, "failed pipelines are judged against the last real follow-up")
+	})
+
+	t.Run("an interrupted follow-up leaves its comments eligible", func(t *testing.T) {
+		interrupted := followUp("tr-r1", mr256, finished.Add(time.Minute))
+		interrupted.State = taskrun.StateQueued
+		interrupted.JobName = ""
+		got := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{succeeded("tr-1", mr256, finished), interrupted}, restoreNow)
+		require.Len(t, got, 1)
+		assert.Zero(t, got[0].FollowUpCount)
+		assert.Equal(t, finished, got[0].HandledUntil)
 	})
 
 	t.Run("a follow-up run is never itself treated as opening a PR", func(t *testing.T) {

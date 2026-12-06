@@ -174,6 +174,6 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID
 	r.mu.Unlock()
 
 	if failed != nil && r.taskRunStore != nil {
-		r.saveTaskRunOrLog(ctx, failed)
+		_ = r.saveTerminalRun(ctx, failed)
 	}
 }

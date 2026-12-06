@@ -1298,3 +1298,30 @@ func TestEnginesConfig_AuthFor(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrencyKeyRequiresDurableSingleJobExecution(t *testing.T) {
+	for _, tt := range []struct {
+		name, store, wantError string
+		competitive            bool
+	}{
+		{name: "default store", wantError: "sqlite"},
+		{name: "memory store", store: "memory", wantError: "sqlite"},
+		{name: "competitive execution", store: "sqlite", competitive: true, wantError: "competitive_execution"},
+		{name: "sqlite", store: "sqlite"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Concurrency:          ConcurrencyConfig{KeyFrom: &ConcurrencyKeySource{CustomField: "Use Case"}},
+				Ticketing:            TicketingConfig{Backend: "shortcut"},
+				TaskRunStore:         TaskRunStoreConfig{Backend: tt.store},
+				CompetitiveExecution: CompetitiveExecutionConfig{Enabled: tt.competitive},
+			}
+			err := cfg.Validate()
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

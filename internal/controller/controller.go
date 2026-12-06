@@ -79,9 +79,15 @@ type Reconciler struct {
 	admissionMu   sync.Mutex
 	launching     map[string]struct{}
 	recoverClaims atomic.Bool
+	startupReady  func()
+
+	terminalMu    sync.Mutex
+	terminalSaves map[string]taskrun.TaskRun
 
 	mu       sync.RWMutex
 	taskRuns map[string]*taskrun.TaskRun // keyed by idempotency key
+
+	watchdogTerminations map[string]watchdogTermination
 
 	// approvalCleanupTimeout bounds each external call made while failing an
 	// unanswered approval. Zero means defaultApprovalCleanupTimeout; tests
@@ -435,6 +441,11 @@ func WithRepoURLPoller(p RepoURLPoller) ReconcilerOption {
 	return func(r *Reconciler) { r.repoURLPoller = p }
 }
 
+// WithStartupReady runs ready once the first startup recovery has succeeded.
+func WithStartupReady(ready func()) ReconcilerOption {
+	return func(r *Reconciler) { r.startupReady = ready }
+}
+
 // NewReconciler creates a new Reconciler with the given configuration.
 func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOption) *Reconciler {
 	r := &Reconciler{
@@ -534,10 +545,6 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 		go r.wd.Start(ctx, r.runWatchdogChecks)
 	}
 
-	// Resume watching the PRs/MRs that were being monitored before this
-	// process started; that list is otherwise held only in memory.
-	r.restoreReviewTracking(ctx)
-
 	// Re-adopt agent Jobs that were still running when the previous process
 	// stopped, so their results are collected. Retried on later ticks if a
 	// store or API error stopped it finishing.
@@ -546,7 +553,15 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	startupComplete := false
 	for {
+		if jobsRecovered && !startupComplete && ctx.Err() == nil {
+			r.restoreReviewTracking(ctx)
+			if r.startupReady != nil {
+				r.startupReady()
+			}
+			startupComplete = true
+		}
 		select {
 		case <-ctx.Done():
 			r.logger.InfoContext(ctx, "reconciliation loop stopped")
@@ -588,6 +603,10 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	// holds plaintext credentials, and being at the job limit is no reason
 	// to leave it there.
 	defer r.sweepOrphanedTaskSecrets(ctx)
+
+	if err := r.retryTerminalSaves(ctx); err != nil {
+		return err
+	}
 
 	// Check concurrent job limit.
 	activeCount := r.activeJobCount()
@@ -908,6 +927,11 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 	}
 
 	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
+	termination := r.watchdogTerminationFor(tr)
+	if termination != "" && apierrors.IsNotFound(err) {
+		r.finishWatchdogTermination(ctx, tr, termination)
+		return
+	}
 	if tr.Claimed && apierrors.IsNotFound(err) {
 		r.handleJobFailed(ctx, tr, "job no longer exists")
 		return
@@ -917,6 +941,15 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 			"job", tr.JobName,
 			"error", err,
 		)
+		return
+	}
+
+	// Foreground deletion leaves the Job visible until its Pods are gone.
+	if job.DeletionTimestamp != nil {
+		return
+	}
+	if termination != "" {
+		r.deleteWatchdogJob(ctx, tr)
 		return
 	}
 
@@ -1064,12 +1097,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 				_ = tr.Transition(taskrun.StateFailed)
 				tr.RetryCount = tr.MaxRetries
 				r.mu.Unlock()
-				if err := r.taskRunStore.Save(ctx, tr); err != nil {
-					r.logger.ErrorContext(ctx, "failed to save task run after review gate failure",
-						"task_run_id", tr.ID,
-						"error", err,
-					)
-				}
+				_ = r.saveTerminalRun(ctx, tr)
 				metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 				r.logger.WarnContext(ctx, "task run failed: code review gate did not pass",
 					"task_run_id", tr.ID,
@@ -1101,12 +1129,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	tr.Result = &result
 	r.mu.Unlock()
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run to store",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	_ = r.saveTerminalRun(ctx, tr)
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -1179,12 +1202,7 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 	}
 	r.mu.Unlock()
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save follow-up task run",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	_ = r.saveTerminalRun(ctx, tr)
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -1538,13 +1556,6 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		}
 		r.mu.Unlock()
 
-		if err := r.taskRunStore.Save(ctx, tr); err != nil {
-			r.logger.ErrorContext(ctx, "failed to save task run to store",
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-		}
-
 		r.logger.InfoContext(ctx, "falling back to next engine",
 			"from", previousEngine,
 			"to", nextEngine,
@@ -1552,7 +1563,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		)
 
 		r.launchFallbackJob(ctx, tr, nextEngine)
-		r.failIfRelaunchDidNotStart(ctx, tr, "fallback to "+nextEngine)
+		_ = r.failIfRelaunchDidNotStart(ctx, tr, "fallback to "+nextEngine)
 		return
 	}
 
@@ -1593,20 +1604,13 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 			}
 			r.mu.Unlock()
 
-			if err := r.taskRunStore.Save(ctx, tr); err != nil {
-				r.logger.ErrorContext(ctx, "failed to save task run to store",
-					"task_run_id", tr.ID,
-					"error", err,
-				)
-			}
-
 			r.logger.InfoContext(ctx, "retrying task run",
 				"task_run_id", tr.ID,
 				"retry_count", tr.RetryCount,
 				"max_retries", tr.MaxRetries,
 			)
 			r.launchRetryJob(ctx, tr, retryPrompt)
-			r.failIfRelaunchDidNotStart(ctx, tr, "retry")
+			_ = r.failIfRelaunchDidNotStart(ctx, tr, "retry")
 			return
 		}
 		// Diagnosis advises against retry; fall through to terminal failure.
@@ -1624,7 +1628,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	tr.RetryCount = tr.MaxRetries
 	r.mu.Unlock()
 
-	r.finishFailedRun(ctx, tr, reason)
+	_ = r.finishFailedRun(ctx, tr, reason)
 }
 
 // deleteUnrecordedJob removes a Job whose create call returned an error.
@@ -1647,15 +1651,12 @@ func (r *Reconciler) deleteUnrecordedJob(ctx context.Context, tr *taskrun.TaskRu
 	}
 }
 
-// failIfRelaunchDidNotStart fails a task run whose retry or fallback Job
-// never started. Each launch moves the run to Running only once its Job is
-// created; every earlier exit leaves it in Retrying, which nothing polls,
-// so without this the run and its ticket would wait there for ever.
-func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.TaskRun, attempt string) {
+// failIfRelaunchDidNotStart settles a run still waiting for a replacement Job.
+func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.TaskRun, attempt string) error {
 	r.mu.Lock()
 	if tr.State != taskrun.StateRetrying {
 		r.mu.Unlock()
-		return
+		return nil
 	}
 	if err := tr.Transition(taskrun.StateFailed); err != nil {
 		r.mu.Unlock()
@@ -1663,29 +1664,34 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 			"task_run_id", tr.ID,
 			"error", err,
 		)
-		return
+		return err
 	}
 	// No further attempt follows, so mark the retries spent. Otherwise the
 	// run is not terminal, and it would block new triggers for its ticket
 	// and count as an active job.
 	tr.RetryCount = tr.MaxRetries
+	tr.PendingJobName = ""
 	r.mu.Unlock()
 
-	r.finishFailedRun(ctx, tr, attempt+" could not be started")
+	return r.finishFailedRun(ctx, tr, attempt+" could not be started")
 }
 
-// finishFailedRun records a task run that has reached the Failed state for
-// good: it saves the run, marks the ticket failed with the reason, updates
-// the notification, and records the outcome.
-func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) {
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run to store",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
+// finishFailedRun saves terminal failure and reports it to the ticket backend.
+// It returns any save error so startup recovery can retry an unsettled run.
+func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
+	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
+	trackedRun := tracked == tr
+	var saveErr error
+	if trackedRun {
+		saveErr = r.saveTerminalRun(ctx, tr)
+	} else if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		// Recovery retries the persisted active row before reporting failure.
+		return err
 	}
 
-	metrics.ActiveJobs.Dec()
+	if trackedRun && tr.ApprovalGateType != "continuation" {
+		metrics.ActiveJobs.Dec()
+	}
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
 	if r.ticketing != nil {
@@ -1715,6 +1721,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 		"ticket_id", tr.TicketID,
 		"reason", reason,
 	)
+	return saveErr
 }
 
 // launchFallbackJob builds and creates a new K8s Job using the fallback
@@ -1783,35 +1790,22 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	if r.k8sClient != nil {
-		_, err = r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-		if err != nil {
-			r.logger.ErrorContext(ctx, "failed to create fallback k8s job",
-				"engine", engineName,
-				"task_run", tr.ID,
-				"error", err,
-			)
-			r.deleteUnrecordedJob(ctx, tr, job.Name)
-			return
-		}
+	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to create fallback k8s job",
+			"engine", engineName,
+			"task_run", tr.ID,
+			"error", err,
+		)
+		return
 	}
 
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		r.mu.Unlock()
+	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
 		r.logger.ErrorContext(ctx, "failed to transition task run to running after fallback",
 			"task_run", tr.ID,
 			"error", err,
 		)
 		return
 	}
-	tr.JobName = job.Name
-	clearPreviousAttemptResult(tr)
-	r.mu.Unlock()
-
-	// Persist the new state and Job name. Without this the store kept the
-	// Retrying state and the previous Job, so a controller restart could not
-	// find the fallback Job to re-adopt.
 	r.saveTaskRunOrLog(ctx, tr)
 
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
@@ -1822,6 +1816,40 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		"job", job.Name,
 		"task_run_id", tr.ID,
 	)
+}
+
+// createRelaunchJob records the replacement's name before creating it so
+// startup recovery can find the Job if the Running state never gets saved.
+func (r *Reconciler) createRelaunchJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
+	r.mu.Lock()
+	tr.PendingJobName = job.Name
+	r.mu.Unlock()
+	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		return fmt.Errorf("saving replacement job name: %w", err)
+	}
+	if r.k8sClient == nil {
+		return nil
+	}
+	if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
+		r.deleteUnrecordedJob(ctx, tr, job.Name)
+		return err
+	}
+	return nil
+}
+
+func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := tr.Transition(taskrun.StateRunning); err != nil {
+		return err
+	}
+	tr.JobName = jobName
+	tr.PendingJobName = ""
+	if tr.ApprovalGateType == "continuation" {
+		tr.ApprovalGateType = ""
+	}
+	clearPreviousAttemptResult(tr)
+	return nil
 }
 
 // activeJobCount returns the number of currently active (non-terminal) TaskRuns.
@@ -1878,12 +1906,7 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 		target.RetryCount = target.MaxRetries
 		r.mu.Unlock()
 
-		if err := r.taskRunStore.Save(ctx, target); err != nil {
-			r.logger.ErrorContext(ctx, "failed to save task run after rejection",
-				"task_run_id", taskRunID,
-				"error", err,
-			)
-		}
+		_ = r.saveTerminalRun(ctx, target)
 
 		metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
@@ -2074,12 +2097,7 @@ func (r *Reconciler) resolvePreMergeApproval(ctx context.Context, tr *taskrun.Ta
 	tr.Result = &result
 	r.mu.Unlock()
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after pre-merge approval",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	_ = r.saveTerminalRun(ctx, tr)
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -2343,19 +2361,12 @@ func (r *Reconciler) buildContinuationQuestion(tr *taskrun.TaskRun) string {
 // are tracked separately via ContinuationCount.
 func (r *Reconciler) resolveContinuationApproval(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
+	if err := tr.Transition(taskrun.StateRetrying); err != nil {
 		r.mu.Unlock()
-		return fmt.Errorf("transitioning task run to running for continuation: %w", err)
+		return fmt.Errorf("transitioning task run to retrying for continuation: %w", err)
 	}
 	tr.ContinuationCount++
 	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after continuation approval",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
 
 	r.logger.InfoContext(ctx, "continuation approved, launching resume job",
 		"task_run_id", tr.ID,
@@ -2363,7 +2374,7 @@ func (r *Reconciler) resolveContinuationApproval(ctx context.Context, tr *taskru
 	)
 
 	r.launchContinuationJob(ctx, tr)
-	return nil
+	return r.failIfRelaunchDidNotStart(ctx, tr, "continuation")
 }
 
 // launchContinuationJob creates a new K8s Job that resumes the existing
@@ -2442,29 +2453,15 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		return
 	}
 
-	if r.k8sClient != nil {
-		_, err = r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-		if err != nil {
-			r.logger.ErrorContext(ctx, "failed to create continuation k8s job",
-				"engine", tr.CurrentEngine,
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-			return
-		}
+	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to create continuation k8s job", "task_run_id", tr.ID, "error", err)
+		return
 	}
-
-	r.mu.Lock()
-	tr.JobName = job.Name
-	clearPreviousAttemptResult(tr)
-	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after continuation job launch",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
+	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
+		r.logger.ErrorContext(ctx, "failed to transition task run to running after continuation", "task_run_id", tr.ID, "error", err)
+		return
 	}
+	r.saveTaskRunOrLog(ctx, tr)
 
 	metrics.ActiveJobs.Inc()
 
@@ -3262,31 +3259,22 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	if r.k8sClient != nil {
-		_, err = r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-		if err != nil {
-			r.logger.ErrorContext(ctx, "failed to create retry k8s job",
-				"engine", tr.CurrentEngine,
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-			r.deleteUnrecordedJob(ctx, tr, job.Name)
-			return
-		}
+	if err := r.createRelaunchJob(ctx, tr, job); err != nil {
+		r.logger.ErrorContext(ctx, "failed to create retry k8s job",
+			"engine", tr.CurrentEngine,
+			"task_run_id", tr.ID,
+			"error", err,
+		)
+		return
 	}
 
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateRunning); err != nil {
-		r.mu.Unlock()
+	if err := r.markRelaunchRunning(tr, job.Name); err != nil {
 		r.logger.ErrorContext(ctx, "failed to transition task run to running after retry",
 			"task_run_id", tr.ID,
 			"error", err,
 		)
 		return
 	}
-	tr.JobName = job.Name
-	clearPreviousAttemptResult(tr)
-	r.mu.Unlock()
 
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
 		fmt.Sprintf("\U0001F504 *Retrying:* %s", task.Title))
@@ -3438,12 +3426,13 @@ func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) 
 	r.mu.Lock()
 	seq := r.heartbeatSeqs[tr.ID] + 1
 	r.heartbeatSeqs[tr.ID] = seq
+	run := *tr
 	current := r.buildHeartbeat(tr, seq)
 	previous := r.heartbeats[tr.ID]
 	r.heartbeats[tr.ID] = current
 	r.mu.Unlock()
 
-	wdReason, action, err := r.wd.Check(tr, current, previous)
+	wdReason, action, err := r.wd.Check(&run, current, previous)
 	if err != nil || wdReason == nil {
 		return
 	}
@@ -3462,10 +3451,7 @@ func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) 
 
 	switch action {
 	case watchdog.ActionTerminate, watchdog.ActionTerminateWithFeedback, watchdog.ActionTerminateAndNotify:
-		r.handleJobFailed(ctx, tr, wdReason.Message)
-		if r.approvalBackend != nil {
-			_ = r.approvalBackend.CancelPending(ctx, tr.ID)
-		}
+		r.requestWatchdogTermination(tr, run.JobName, wdReason.Message)
 	default:
 		// ActionWarn — already logged above.
 	}
@@ -3477,6 +3463,7 @@ func (r *Reconciler) cleanupHeartbeat(taskRunID string) {
 	r.mu.Lock()
 	delete(r.heartbeats, taskRunID)
 	delete(r.heartbeatSeqs, taskRunID)
+	delete(r.watchdogTerminations, taskRunID)
 	r.mu.Unlock()
 }
 
@@ -3881,12 +3868,7 @@ func (r *Reconciler) handleCandidateComplete(ctx context.Context, tr *taskrun.Ta
 	}
 	r.mu.Unlock()
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save tournament candidate task run",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	_ = r.saveTerminalRun(ctx, tr)
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -4124,12 +4106,7 @@ func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRu
 	}
 	r.mu.Unlock()
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save judge task run",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	_ = r.saveTerminalRun(ctx, tr)
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()

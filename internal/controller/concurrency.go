@@ -62,7 +62,7 @@ func (r *Reconciler) failTicketClaim(ctx context.Context, tr *taskrun.TaskRun) {
 	expireTicketClaim(tr)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	r.saveTaskRunOrLog(ctx, tr)
+	_ = r.saveTerminalRun(ctx, tr)
 }
 
 func expireTicketClaim(tr *taskrun.TaskRun) {

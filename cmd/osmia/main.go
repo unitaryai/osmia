@@ -846,11 +846,22 @@ func main() {
 		}()
 	}
 
-	// Create the reconciler with all backends wired up.
+	var webhookSrv *http.Server
+	opts = append(opts, controller.WithStartupReady(func() {
+		if webhookSrv != nil {
+			go func() {
+				logger.Info("starting webhook server", "addr", webhookSrv.Addr)
+				if err := webhookSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					logger.Error("webhook server failed", "error", err)
+				}
+			}()
+		}
+		ready.Store(true)
+		logger.Info("controller initialised and ready")
+	}))
 	reconciler := controller.NewReconciler(cfg, logger, opts...)
 
 	// --- Webhook server (optional) ---
-	var webhookSrv *webhook.Server
 	if cfg.Webhook.Enabled {
 		webhookPort := cfg.Webhook.Port
 		if webhookPort == 0 {
@@ -908,25 +919,13 @@ func main() {
 			whHandler.shortcutTickets = scBackend
 			whHandler.shortcutKeyField = cfg.Concurrency.KeyFrom.CustomField
 		}
-		var err error
-		webhookSrv, err = webhook.NewServer(logger, whHandler, whOpts...)
+		handler, err := webhook.NewServer(logger, whHandler, whOpts...)
 		if err != nil {
 			logger.Error("failed to create webhook server", "error", err)
 			os.Exit(1)
 		}
-		webhookAddr := fmt.Sprintf(":%d", webhookPort)
-		go func() {
-			logger.Info("starting webhook server", "addr", webhookAddr)
-			if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
-				logger.Error("webhook server failed", "error", err)
-			}
-		}()
-		logger.Info("webhook receiver enabled", "port", webhookPort)
+		webhookSrv = &http.Server{Addr: fmt.Sprintf(":%d", webhookPort), Handler: handler}
 	}
-
-	// Mark as ready.
-	ready.Store(true)
-	logger.Info("controller initialised and ready")
 
 	// Run the reconciliation loop.
 	if err := reconciler.Run(ctx, *pollInterval); err != nil && err != context.Canceled {

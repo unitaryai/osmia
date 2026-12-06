@@ -79,7 +79,7 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 // persisted TaskRuns, and how much of each PR's history was already handled.
 //
 // A PR is restored when a succeeded, non-follow-up TaskRun opened it within
-// reviewRestoreWindow. Follow-up TaskRuns (those with ReviewPRURL set) supply
+// reviewRestoreWindow. Follow-up TaskRuns with a recorded Job supply
 // the follow-up count, so a restart does not refill MaxFollowUpJobs, and the
 // handled-until point: each follow-up was created from the comments the
 // poller had seen by then, so comments before the newest follow-up's creation
@@ -93,6 +93,9 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 
 	for _, tr := range runs {
 		if tr.ReviewPRURL != "" {
+			if tr.JobName == "" {
+				continue
+			}
 			followUps[tr.ReviewPRURL]++
 			if tr.CreatedAt.After(lastFollowUp[tr.ReviewPRURL]) {
 				lastFollowUp[tr.ReviewPRURL] = tr.CreatedAt

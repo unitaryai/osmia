@@ -7,15 +7,108 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		fallback     []string
+		continuation bool
+		suffix       string
+	}{
+		{name: "retry", suffix: "-r1"},
+		{name: "fallback", fallback: []string{"aider"}, suffix: "-fb2"},
+		{name: "continuation", continuation: true, suffix: "-c1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			cfg := testConfig()
+			cfg.Engines.Default = "codex"
+			cfg.Engines.FallbackEngines = tt.fallback
+			client := fake.NewSimpleClientset()
+			jobs := client.BatchV1().Jobs(recoveryNamespace)
+			store := &relaunchInterruptStore{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+			backend := newMockTicketing(nil)
+			newReconciler := func() *Reconciler {
+				return NewReconciler(cfg, testLogger(),
+					WithEngine(&mockEngine{name: "codex"}),
+					WithEngine(&mockEngine{name: "aider"}),
+					WithTaskRunStore(store),
+					WithTicketing(backend),
+					WithK8sClient(client),
+					WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)),
+					WithNamespace(recoveryNamespace),
+				)
+			}
+
+			first := newReconciler()
+			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Fix a bug", RepoURL: "https://github.com/org/repo"}
+			require.NoError(t, first.ProcessTicket(ctx, ticket))
+			tr, ok := first.GetTaskRun("TICKET-1-1")
+			require.True(t, ok)
+			original, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+			require.NoError(t, err)
+			store.interruptRunningSave = true
+			if tt.continuation {
+				require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+				tr.ApprovalGateType = "continuation"
+				require.NoError(t, first.ResolveApproval(ctx, tr.ID, true, "reviewer"))
+			} else {
+				original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+				_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, first.reconcileOnce(ctx))
+			}
+			stored, err := store.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			require.Equal(t, taskrun.StateRetrying, stored.State)
+			replacement, err := jobs.Get(ctx, original.Name+tt.suffix, metav1.GetOptions{})
+			require.NoError(t, err)
+			replacement.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+			_, err = jobs.UpdateStatus(ctx, replacement, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			restarted := newReconciler()
+			require.True(t, restarted.restoreRunningJobs(ctx))
+			require.NoError(t, restarted.reconcileOnce(ctx))
+
+			stored, err = store.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			assert.Equal(t, taskrun.StateSucceeded, stored.State)
+			assert.Equal(t, replacement.Name, stored.JobName)
+			assert.Equal(t, []string{ticket.ID}, backend.markedComplete)
+			assert.Empty(t, backend.markedFailed)
+			allJobs, err := jobs.List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Len(t, allJobs.Items, 2)
+		})
+	}
+}
+
+type relaunchInterruptStore struct {
+	*snapshotStore
+	interruptRunningSave bool
+}
+
+func (s *relaunchInterruptStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if s.interruptRunningSave && tr.State == taskrun.StateRunning {
+		s.interruptRunningSave = false
+		return context.Canceled
+	}
+	return s.snapshotStore.Save(ctx, tr)
+}
 
 // TestRelaunchClearsPreviousResult checks that each way of starting a new
 // Job for a task run drops the result of the attempt it replaces. A kept

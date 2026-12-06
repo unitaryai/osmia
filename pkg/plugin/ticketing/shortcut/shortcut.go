@@ -38,6 +38,7 @@ type scStory struct {
 	Labels          []scLabel            `json:"labels"`
 	ExternalLinks   []string             `json:"external_links"`
 	WorkflowStateID int64                `json:"workflow_state_id"`
+	CreatedAt       time.Time            `json:"created_at"`
 	MovedAt         time.Time            `json:"moved_at"`
 	CustomFields    []scCustomFieldValue `json:"custom_fields"`
 }
@@ -498,7 +499,7 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 // mapping's trigger state, merges the results, deduplicates by story ID, and
 // applies exclusion label filtering. If some—but not all—queries fail, the
 // failures are logged as warnings and the partial results are returned. An
-// error is returned only when every query fails.
+// error is returned when every query fails, or when any query fails in keyed mode.
 func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
 	if len(b.workflowMappings) == 0 && b.workflowStateName == "" && b.workflowStateID == 0 {
 		return nil, fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
@@ -563,7 +564,7 @@ func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Tic
 		}
 	}
 
-	if failCount == len(queries) {
+	if failCount == len(queries) || (b.customFieldName != "" && failCount > 0) {
 		return nil, fmt.Errorf("polling ready tickets: %w", lastErr)
 	}
 
@@ -594,10 +595,15 @@ func (b *ShortcutBackend) storyTicket(story scStory) ticketing.Ticket {
 	for _, label := range story.Labels {
 		labels = append(labels, label.Name)
 	}
+	readyAt := story.MovedAt
+	if readyAt.IsZero() {
+		readyAt = story.CreatedAt
+	}
+
 	ticket := ticketing.Ticket{
 		ID: strconv.Itoa(story.ID), Title: story.Name, Description: story.Description,
 		TicketType: "story", Labels: labels, ExternalURL: story.AppURL,
-		RepoURL: repoURLFromLinks(story.ExternalLinks), ReadyAt: story.MovedAt,
+		RepoURL: repoURLFromLinks(story.ExternalLinks), ReadyAt: readyAt,
 	}
 	for _, field := range story.CustomFields {
 		if b.customFieldID != "" && field.FieldID == b.customFieldID {

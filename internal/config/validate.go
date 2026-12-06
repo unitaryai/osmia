@@ -173,6 +173,12 @@ func (c *Config) Validate() error {
 		if source.CustomField == "" || c.Ticketing.Backend != "shortcut" {
 			return fmt.Errorf("concurrency.key_from requires a custom_field name and the shortcut ticketing backend")
 		}
+		if c.TaskRunStore.Backend != "sqlite" {
+			return fmt.Errorf("concurrency.key_from requires taskrun_store.backend sqlite")
+		}
+		if c.CompetitiveExecution.Enabled {
+			return fmt.Errorf("concurrency.key_from cannot be combined with competitive_execution")
+		}
 	}
 
 	// Reject malformed agent pod annotations at startup. Otherwise the first

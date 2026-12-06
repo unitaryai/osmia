@@ -950,6 +950,7 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 	r.mu.RLock()
 	jobName, engineName, state := tr.JobName, tr.CurrentEngine, tr.State
 	verifying := tr.MergeVerificationURL != ""
+	isRelease := tr.MergeRelease != nil
 	r.mu.RUnlock()
 	if r.k8sClient == nil || jobName == "" || state != taskrun.StateRunning || verifying {
 		return
@@ -963,6 +964,9 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		)
 		return
 	}
+	if isRelease && !releaseOwnsJob(job, tr.ID) {
+		return
+	}
 
 	for _, condition := range job.Status.Conditions {
 		if condition.Status != corev1.ConditionTrue || (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) {
@@ -973,7 +977,7 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		}
 		defer r.releaseJobAttempt(tr.ID)
 		format, emitsStream := r.streamFormatFor(engineName)
-		if tr.MergeRelease != nil {
+		if isRelease {
 			format, emitsStream = adapters.For(engine.StreamFormatCommand)
 		}
 		if emitsStream && format.FinalResult {

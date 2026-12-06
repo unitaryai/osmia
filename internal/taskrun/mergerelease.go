@@ -36,9 +36,6 @@ func (m *MemoryStore) UpdateMergeReleaseTrain(_ context.Context, destination Mer
 	defer m.mu.Unlock()
 	var runs []*TaskRun
 	for _, run := range m.store {
-		if run.MergeRelease != nil && !run.MergeRelease.hasDestination() {
-			return fmt.Errorf("unreadable release %q has no destination", run.ID)
-		}
 		if belongsToMergeReleaseTrain(run, destination) {
 			if run.MergeRelease != nil && !readableRelease(run, run.ID, run.State) {
 				return fmt.Errorf("unreadable release %q blocks destination %q", run.ID, destination.TargetBranch)
@@ -77,7 +74,6 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// A release with no valid destination cannot be scoped safely.
 	rows, err := tx.QueryContext(ctx, `SELECT id, content_json, 0, '' FROM task_runs
 	WHERE json_extract(content_json, '$.verified_merge_request.backend') = ?1
 	  AND json_extract(content_json, '$.verified_merge_request.instance') = ?2
@@ -85,20 +81,11 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 	  AND json_extract(content_json, '$.verified_merge_request.target_branch') = ?4
 	UNION ALL
 	SELECT id, content_json, 1, state FROM task_runs
-	WHERE (json_extract(content_json, '$.merge_release') IS NOT NULL OR id LIKE 'release-%') AND (
-		(json_extract(content_json, '$.merge_release.request.backend') = ?1
-		 AND json_extract(content_json, '$.merge_release.request.instance') = ?2
-		 AND json_extract(content_json, '$.merge_release.request.project_id') = ?3
-		 AND json_extract(content_json, '$.merge_release.request.target_branch') = ?4)
-		OR json_type(content_json, '$.merge_release.request.backend') IS NOT 'text'
-		OR json_type(content_json, '$.merge_release.request.instance') IS NOT 'text'
-		OR json_type(content_json, '$.merge_release.request.project_id') IS NOT 'integer'
-		OR json_type(content_json, '$.merge_release.request.target_branch') IS NOT 'text'
-		OR json_extract(content_json, '$.merge_release.request.backend') = ''
-		OR json_extract(content_json, '$.merge_release.request.instance') = ''
-		OR json_extract(content_json, '$.merge_release.request.project_id') <= 0
-		OR json_extract(content_json, '$.merge_release.request.target_branch') = ''
-	)`, destination.Backend, destination.Instance, destination.ProjectID, destination.TargetBranch)
+	WHERE json_extract(content_json, '$.merge_release.request.backend') = ?1
+	  AND json_extract(content_json, '$.merge_release.request.instance') = ?2
+	  AND json_extract(content_json, '$.merge_release.request.project_id') = ?3
+	  AND json_extract(content_json, '$.merge_release.request.target_branch') = ?4`,
+		destination.Backend, destination.Instance, destination.ProjectID, destination.TargetBranch)
 	if err != nil {
 		return fmt.Errorf("reading merge release train: %w", err)
 	}

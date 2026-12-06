@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -21,67 +22,90 @@ import (
 )
 
 func TestReleaseTrainWaitsForPodsOfMissingJob(t *testing.T) {
-	f := newReleaseFixture(t)
-	store := f.openStore()
-	r, poller, _, stop := f.start(store)
-	first := f.watchTrainOrigin(r, poller, 42, 12, "main")
-	next := f.watchTrainOrigin(r, poller, 43, 12, "main")
-	f.mergeTrainRequest(poller, &first, releaseAttemptFinish)
-	job := f.waitForTrainJob(store, first, taskrun.StateRunning)
-	f.mergeTrainRequest(poller, &next, releaseAttemptFinish.Add(time.Minute))
-	stop()
-
-	id := job.Labels[jobbuilder.LabelTaskRunID]
-	pods := f.kube.CoreV1().Pods(job.Namespace)
-	pod, err := pods.Create(f.ctx, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "still-running", Labels: job.Spec.Template.Labels},
-		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-	}, metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, f.jobs().Delete(f.ctx, job.Name, metav1.DeleteOptions{}))
-
-	store = f.openStore()
-	f.start(store)
-	run, err := store.Get(f.ctx, id)
-	require.NoError(t, err)
-	require.Equal(t, taskrun.StateRunning, run.State)
-	require.Equal(t, 1, f.releaseCreateCount())
-
-	pod.Status.Phase = corev1.PodFailed
-	_, err = pods.UpdateStatus(f.ctx, pod, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	f.waitForRun(store, id, taskrun.StateFailed)
-	f.waitForTrainJob(store, next, taskrun.StateRunning)
-	assert.Equal(t, 2, f.releaseCreateCount())
-}
-
-func TestReleaseTrainRejectsIncompleteClaim(t *testing.T) {
-	for _, field := range []string{"target branch", "merge time"} {
-		t.Run(field, func(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("job name reused %t", replaced), func(t *testing.T) {
 			f := newReleaseFixture(t)
-			f.resultLog = `{"type":"result","success":true,"summary":"released"}`
 			store := f.openStore()
 			r, poller, _, stop := f.start(store)
 			first := f.watchTrainOrigin(r, poller, 42, 12, "main")
 			next := f.watchTrainOrigin(r, poller, 43, 12, "main")
 			f.mergeTrainRequest(poller, &first, releaseAttemptFinish)
 			job := f.waitForTrainJob(store, first, taskrun.StateRunning)
-			completeReleaseTestJob(t, f.kube, job, "release-pod", releaseAttemptFinish)
-			id := job.Labels[jobbuilder.LabelTaskRunID]
-			f.waitForRun(store, id, taskrun.StateSucceeded)
+			f.mergeTrainRequest(poller, &next, releaseAttemptFinish.Add(time.Minute))
 			stop()
-			if field == "merge time" {
-				f.mutateTrainRow("UPDATE task_runs SET content_json = json_remove(content_json, '$.merge_release.merged_at') WHERE id = ?", id)
+
+			id := job.Labels[jobbuilder.LabelTaskRunID]
+			pods := f.kube.CoreV1().Pods(job.Namespace)
+			pod, err := pods.Create(f.ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "still-running", Labels: job.Spec.Template.Labels},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+			if replaced {
+				job.Labels[jobbuilder.LabelTaskRunID] = "different-run"
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+				_, err = f.jobs().Update(f.ctx, &job, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				r.checkRunningJobs(f.ctx)
+				run, err := store.Get(f.ctx, id)
+				require.NoError(t, err)
+				require.Equal(t, taskrun.StateRunning, run.State)
 			} else {
-				f.mutateTrainRow("UPDATE task_runs SET content_json = json_remove(content_json, '$.merge_release.request.target_branch') WHERE id = ?", id)
+				require.NoError(t, f.jobs().Delete(f.ctx, job.Name, metav1.DeleteOptions{}))
 			}
 
-			f.mergeTrainRequest(poller, &next, releaseAttemptFinish.Add(time.Minute))
-			assert.Equal(t, 1, f.releaseCreateCount())
-			_, err := store.Get(f.ctx, id)
-			assert.Error(t, err)
+			store = f.openStore()
+			f.start(store)
+			run, err := store.Get(f.ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, taskrun.StateRunning, run.State)
+			require.Equal(t, 1, f.releaseCreateCount())
+
+			pod.Status.Phase = corev1.PodFailed
+			_, err = pods.UpdateStatus(f.ctx, pod, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			f.waitForRun(store, id, taskrun.StateFailed)
+			f.waitForTrainJob(store, next, taskrun.StateRunning)
+			assert.Equal(t, 2, f.releaseCreateCount())
 		})
 	}
+}
+
+func TestReleaseTrainRejectsClaimWithoutMergeTime(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.resultLog = `{"type":"result","success":true,"summary":"released"}`
+	store := f.openStore()
+	r, poller, _, stop := f.start(store)
+	first := f.watchTrainOrigin(r, poller, 42, 12, "main")
+	next := f.watchTrainOrigin(r, poller, 43, 12, "main")
+	f.mergeTrainRequest(poller, &first, releaseAttemptFinish)
+	job := f.waitForTrainJob(store, first, taskrun.StateRunning)
+	completeReleaseTestJob(t, f.kube, job, "release-pod", releaseAttemptFinish)
+	id := job.Labels[jobbuilder.LabelTaskRunID]
+	f.waitForRun(store, id, taskrun.StateSucceeded)
+	stop()
+	f.mutateTrainRow("UPDATE task_runs SET content_json = json_remove(content_json, '$.merge_release.merged_at') WHERE id = ?", id)
+
+	f.mergeTrainRequest(poller, &next, releaseAttemptFinish.Add(time.Minute))
+	assert.Equal(t, 1, f.releaseCreateCount())
+	_, err := store.Get(f.ctx, id)
+	assert.Error(t, err)
+}
+
+func TestReleaseTrainIgnoresUnscopedClaim(t *testing.T) {
+	f := newReleaseFixture(t)
+	store := f.openStore()
+	r, poller, _, stop := f.start(store)
+	first := f.watchTrainOrigin(r, poller, 42, 12, "main")
+	other := f.watchTrainOrigin(r, poller, 43, 13, "main")
+	f.mergeTrainRequest(poller, &first, releaseAttemptFinish)
+	job := f.waitForTrainJob(store, first, taskrun.StateRunning)
+	stop()
+	f.mutateTrainRow("UPDATE task_runs SET content_json = json_remove(content_json, '$.merge_release.request.target_branch') WHERE id = ?", job.Labels[jobbuilder.LabelTaskRunID])
+
+	f.mergeTrainRequest(poller, &other, releaseAttemptFinish)
+	f.waitForTrainJob(store, other, taskrun.StateRunning)
+	assert.Equal(t, 2, f.releaseCreateCount())
 }
 
 func TestReleaseNoteRequiresOsmiaAuthor(t *testing.T) {

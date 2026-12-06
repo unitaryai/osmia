@@ -181,7 +181,7 @@ func (r *Reconciler) submitMergeReleaseJob(ctx context.Context, tr *taskrun.Task
 	if err != nil {
 		return nil, fmt.Errorf("creating release job: %w", err)
 	}
-	if created == nil || created.Labels[jobbuilder.LabelTaskRunID] != tr.ID {
+	if !releaseOwnsJob(created, tr.ID) {
 		return nil, fmt.Errorf("kubernetes did not confirm the release job identity")
 	}
 	run, err := r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
@@ -251,7 +251,7 @@ func (r *Reconciler) releaseMergeJobFinalizer(ctx context.Context, run *taskrun.
 			return
 		}
 	}
-	if job != nil && job.Labels[jobbuilder.LabelTaskRunID] == run.ID {
+	if releaseOwnsJob(job, run.ID) {
 		if index := slices.Index(job.Finalizers, mergeReleaseJobFinalizer); index >= 0 {
 			// Test the Job identity and finalizer list before removing our entry.
 			patch, err := json.Marshal([]map[string]any{
@@ -294,7 +294,7 @@ func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.Tas
 		expired := !r.mergeReleaseClock.Now().Before(run.MergeRelease.ClaimedAt.Add(mergeReleaseClaimTimeout))
 		jobs := r.k8sClient.BatchV1().Jobs(r.namespace)
 		job, err := jobs.Get(ctx, run.JobName, metav1.GetOptions{})
-		if err == nil && job != nil && job.Labels[jobbuilder.LabelTaskRunID] == run.ID {
+		if err == nil && releaseOwnsJob(job, run.ID) {
 			confirmed = job
 			if run.State == taskrun.StateRunning {
 				return false, nil
@@ -304,25 +304,27 @@ func (r *Reconciler) resolveMergeReleaseJob(ctx context.Context, tr *taskrun.Tas
 		if err != nil && !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("resolving release job: %w", err)
 		}
-		if apierrors.IsNotFound(err) && (run.State == taskrun.StateRunning || expired) {
-			active, err := r.releaseHasActivePods(ctx, run.ID)
-			if err != nil || active {
-				return false, err
-			}
-			if run.State == taskrun.StateLaunching {
-				missingExpired = true
-				return false, nil
-			}
+		if run.State != taskrun.StateRunning && !expired {
+			return false, nil
 		}
-		if run.State == taskrun.StateRunning || expired {
-			return failMergeReleaseLaunch(run, unknownMergeRelease)
+		active, podErr := r.releaseHasActivePods(ctx, run.ID)
+		if podErr != nil || active {
+			return false, podErr
 		}
-		return false, nil
+		if run.State == taskrun.StateLaunching && apierrors.IsNotFound(err) {
+			missingExpired = true
+			return false, nil
+		}
+		return failMergeReleaseLaunch(run, unknownMergeRelease)
 	})
 	if err == nil && confirmed != nil {
 		r.releaseMergeJobFinalizer(ctx, resolved, confirmed)
 	}
 	return resolved, missingExpired, err
+}
+
+func releaseOwnsJob(job *batchv1.Job, runID string) bool {
+	return job != nil && job.Labels[jobbuilder.LabelTaskRunID] == runID
 }
 
 func (r *Reconciler) releaseHasActivePods(ctx context.Context, runID string) (bool, error) {

@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"sort"
-	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -68,7 +67,10 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			r.recoverClaims.Store(true)
 			continue
 		}
-		if tracked, ok := r.GetTaskRun(tr.IdempotencyKey); ok && (tracked.ID == tr.ID || tr.TournamentID == "") {
+		r.mu.RLock()
+		blocked := recoveryBlocked(r.taskRuns[tr.IdempotencyKey], tr)
+		r.mu.RUnlock()
+		if blocked {
 			continue
 		}
 		if tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType != "missing_repo_url" && recoveryJobName(tr) == "" {
@@ -148,6 +150,7 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return nil
 	}
 
+	markInProgress := unconfirmedInitialStory(tr)
 	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
 		return err
 	}
@@ -158,11 +161,20 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return err
 	}
 	if r.adoptTaskRun(tr) {
+		if markInProgress {
+			r.markStoryInProgress(ctx, tr.TicketID)
+		}
 		metrics.ActiveJobs.Inc()
 		r.startStreamReader(ctx, tr)
 		counts.restored++
 	}
 	return nil
+}
+
+func unconfirmedInitialStory(tr *taskrun.TaskRun) bool {
+	return tr.PendingJobName != "" && tr.State != taskrun.StateRetrying &&
+		tr.ParentTicketID == "" && tr.ReviewPRURL == "" && tr.TournamentID == "" &&
+		(tr.UseCase == "" || tr.UseCase == usecase.NameTicketing)
 }
 
 func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) error {
@@ -178,10 +190,9 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 			return err
 		}
 	}
-	needsSecretOwner := !tr.JobCreateAttemptedAt.IsZero()
+	needsSecretOwner := tr.PendingJobName != ""
 	tr.JobName = job.Name
-	tr.PendingJobName = ""
-	tr.JobCreateAttemptedAt = time.Time{}
+	tr.ClearPendingJob()
 	r.mu.Unlock()
 
 	if needsSecretOwner {
@@ -257,16 +268,16 @@ func (r *Reconciler) taskRunJob(ctx context.Context, name string) (*batchv1.Job,
 // adoptTaskRun puts a persisted TaskRun back under tracking, together with
 // its engine fallback chain and the ticket details completion handling reads
 // from the ticket cache. It
-// returns false when the idempotency key is already tracked, so a run this
-// process has started since is never replaced by a stale copy.
+// leaves the same run or an active run in place.
 func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, tracked := r.taskRuns[tr.IdempotencyKey]; tracked {
+	if recoveryBlocked(r.taskRuns[tr.IdempotencyKey], tr) {
 		return false
 	}
 	r.taskRuns[tr.IdempotencyKey] = tr
+	delete(r.engineChains, tr.IdempotencyKey)
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
 		// cannot fall back to another engine if they fail.
@@ -282,6 +293,10 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		}
 	}
 	return true
+}
+
+func recoveryBlocked(tracked, recovered *taskrun.TaskRun) bool {
+	return tracked != nil && (tracked.ID == recovered.ID || !tracked.IsTerminal())
 }
 
 // runningTaskRunsToRestore picks the persisted runs that may still have a

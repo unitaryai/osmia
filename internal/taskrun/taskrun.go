@@ -75,7 +75,9 @@ type TaskRun struct {
 	Result      *engine.TaskResult `json:"result,omitempty"`
 	// PendingJobName identifies a submitted Job whose launch is not yet confirmed.
 	PendingJobName string `json:"pending_job_name,omitempty"`
-	// JobCreateAttemptedAt anchors the wait for an unconfirmed Job.
+	// JobCreateDeadline anchors the wait for an unconfirmed Job.
+	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
+	// JobCreateAttemptedAt is the timestamp stored by controllers before deadlines were recorded.
 	JobCreateAttemptedAt time.Time `json:"job_create_attempted_at,omitzero"`
 	// WatchdogTerminationReason records why the current Job is being deleted.
 	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
@@ -198,6 +200,13 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 		MaxRetries:          1,
 		HeartbeatTTLSeconds: 300,
 	}
+}
+
+// ClearPendingJob removes the launch record after the Job is confirmed or abandoned.
+func (tr *TaskRun) ClearPendingJob() {
+	tr.PendingJobName = ""
+	tr.JobCreateDeadline = time.Time{}
+	tr.JobCreateAttemptedAt = time.Time{}
 }
 
 // Transition attempts to move the TaskRun to the given target state.

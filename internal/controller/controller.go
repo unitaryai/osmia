@@ -76,10 +76,11 @@ type Reconciler struct {
 	taskRunStore   taskrun.TaskRunStore
 	namespace      string
 
-	admissionMu   sync.Mutex
-	launching     map[string]struct{}
-	recoverClaims atomic.Bool
-	startupReady  func()
+	admissionMu          sync.Mutex
+	launching            map[string]struct{}
+	recoverClaims        atomic.Bool
+	startupReady         func()
+	reviewRestorePending bool
 
 	terminalMu    sync.Mutex
 	terminalSaves map[string]taskrun.TaskRun
@@ -585,6 +586,10 @@ func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 		r.sweepOrphanedTaskSecrets(ctx)
 		return false
 	}
+	if r.reviewRestorePending {
+		r.restoreReviewTracking(ctx)
+	}
+
 	if err := r.reconcileOnce(ctx); err != nil {
 		r.logger.ErrorContext(ctx, "reconciliation error", "error", err)
 	}
@@ -847,19 +852,22 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		Task:           task,
 		EngineConfig:   engineCfg,
 		OnLaunched: func(ctx context.Context) {
-			// Mark ticket as in progress.
-			if err := r.ticketing.MarkInProgress(ctx, ticket.ID); err != nil {
-				r.logger.ErrorContext(ctx, "failed to mark ticket in progress",
-					"ticket_id", ticket.ID,
-					"error", err,
-				)
-			}
+			r.markStoryInProgress(ctx, ticket.ID)
 		},
 		LogMessage: "job created",
 		LogFields:  []any{"ticket_id", ticket.ID},
 	})
 	releaseClaim = err != nil
 	return err
+}
+
+func (r *Reconciler) markStoryInProgress(ctx context.Context, ticketID string) {
+	if r.ticketing == nil {
+		return
+	}
+	if err := r.ticketing.MarkInProgress(ctx, ticketID); err != nil {
+		r.logger.ErrorContext(ctx, "failed to mark ticket in progress", "ticket_id", ticketID, "error", err)
+	}
 }
 
 // validateGuardRails checks whether a ticket passes controller-level guard rails.
@@ -1779,7 +1787,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	if _, err := r.createTrackedJob(ctx, tr, job); err != nil {
+	if _, err := r.createJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to create fallback k8s job",
 			"engine", engineName,
 			"task_run", tr.ID,
@@ -1827,11 +1835,15 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 		return
 	}
 	countJob := tr.State != taskrun.StateRetrying || tr.ApprovalGateType == "continuation"
+	markInProgress := unconfirmedInitialStory(tr)
 	if err := r.confirmRecoveredJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to adopt job", "job", name, "error", err)
 		return
 	}
 	r.saveTaskRunOrLog(ctx, tr)
+	if markInProgress {
+		r.markStoryInProgress(ctx, tr.TicketID)
+	}
 	if countJob {
 		metrics.ActiveJobs.Inc()
 	}
@@ -1842,8 +1854,7 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 
 func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.mu.Lock()
-	tr.PendingJobName = ""
-	tr.JobCreateAttemptedAt = time.Time{}
+	tr.ClearPendingJob()
 	r.mu.Unlock()
 	return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
 }
@@ -1855,8 +1866,7 @@ func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) er
 		return err
 	}
 	tr.JobName = jobName
-	tr.PendingJobName = ""
-	tr.JobCreateAttemptedAt = time.Time{}
+	tr.ClearPendingJob()
 	if tr.ApprovalGateType == "continuation" {
 		tr.ApprovalGateType = ""
 	}
@@ -2093,12 +2103,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
 
-	if err := r.ticketing.MarkInProgress(ctx, cachedTicket.ID); err != nil {
-		r.logger.ErrorContext(ctx, "failed to mark ticket in progress after approval",
-			"ticket_id", cachedTicket.ID,
-			"error", err,
-		)
-	}
+	r.markStoryInProgress(ctx, cachedTicket.ID)
 
 	if r.engineEmitsStream(engineName) {
 		r.startStreamReader(ctx, tr)
@@ -2484,7 +2489,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		return
 	}
 
-	if _, err := r.createTrackedJob(ctx, tr, job); err != nil {
+	if _, err := r.createJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to create continuation k8s job", "task_run_id", tr.ID, "error", err)
 		return
 	}
@@ -3290,7 +3295,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	if _, err := r.createTrackedJob(ctx, tr, job); err != nil {
+	if _, err := r.createJob(ctx, tr, job); err != nil {
 		r.logger.ErrorContext(ctx, "failed to create retry k8s job",
 			"engine", tr.CurrentEngine,
 			"task_run_id", tr.ID,
@@ -4069,7 +4074,7 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 	}
 
 	if r.k8sClient != nil {
-		if _, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{}); err != nil {
+		if _, err := r.createJob(ctx, nil, job); err != nil {
 			r.logger.ErrorContext(ctx, "failed to create judge k8s job",
 				"engine", judgeEngineName,
 				"task_run_id", judgeTR.ID,

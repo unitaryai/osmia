@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
@@ -182,4 +183,55 @@ func TestRegisterForReview_FallsBackToTaskRun(t *testing.T) {
 	r.registerForReview(tr, mr256)
 
 	assert.True(t, poller.IsTracked(mr256), "an empty ticket cache must not stop registration")
+}
+
+func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
+	for _, adopts := range []bool{true, false} {
+		name := "claim released"
+		if adopts {
+			name = "job adopted"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			started := time.Now().Add(-time.Minute)
+			origin := succeeded("original", mr256, started.Add(-time.Minute))
+			pending := followUp("pending", mr256, started)
+			pending.State = taskrun.StateQueued
+			pending.Claimed = true
+			pending.ParentTicketID = origin.TicketID
+			pending.JobName = ""
+			pending.PendingJobName = "job-pending"
+			pending.JobCreateAttemptedAt = started
+			store := taskrun.NewMemoryStore()
+			require.NoError(t, store.Save(ctx, origin))
+			require.NoError(t, store.Save(ctx, pending))
+
+			client := fake.NewSimpleClientset()
+			poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
+			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
+				WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(newMockTicketing(nil)))
+			require.True(t, r.restoreRunningJobs(ctx))
+			r.restoreReviewTracking(ctx)
+			assert.False(t, poller.IsTracked(mr256), "the pending follow-up must block review restoration")
+
+			wantCutoff := origin.UpdatedAt
+			wantCount := 0
+			if adopts {
+				require.NoError(t, client.Tracker().Add(agentJob(pending.PendingJobName)))
+				wantCutoff, wantCount = pending.CreatedAt, 1
+			} else {
+				pending.JobCreateAttemptedAt = time.Now().Add(-5 * time.Minute)
+				require.NoError(t, store.Save(ctx, pending))
+			}
+
+			require.True(t, r.tick(ctx, true))
+			assert.True(t, poller.IsTracked(mr256), "monitoring must resume when the follow-up settles")
+			runs, err := store.List(ctx)
+			require.NoError(t, err)
+			restored := reviewTrackingFromTaskRuns(runs, time.Now())
+			require.Len(t, restored, 1)
+			assert.Equal(t, wantCutoff, restored[0].HandledUntil)
+			assert.Equal(t, wantCount, restored[0].FollowUpCount)
+		})
+	}
 }

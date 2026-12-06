@@ -237,38 +237,39 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 // createInitialJob submits an initial Job, preserving any story claim
 // while the cluster's response is uncertain.
 func (r *Reconciler) createInitialJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
-	if r.k8sClient == nil {
-		return job, nil
+	if !tr.Claimed {
+		tr = nil
 	}
-	if tr.Claimed {
-		return r.createTrackedJob(ctx, tr, job)
-	}
-	return r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
+	return r.createJob(ctx, tr, job)
 }
 
+const jobCreateTimeout = 30 * time.Second
+
+// Start settling at the client deadline so the wait exceeds kube-apiserver's default 60-second request timeout.
 const jobCreateSettleWindow = 2 * time.Minute
 
-// createTrackedJob records the intended launch before sending the create.
-// An inconclusive response leaves the record available to the poller and recovery.
-func (r *Reconciler) createTrackedJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
+// createJob records the attempt for tracked launches before sending the create.
+func (r *Reconciler) createJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
 	if r.k8sClient == nil {
 		return job, nil
 	}
-	r.mu.RLock()
-	pending := *tr
-	r.mu.RUnlock()
-	pending.PendingJobName = job.Name
-	pending.JobCreateAttemptedAt = time.Now()
-	if err := r.taskRunStore.Save(ctx, &pending); err != nil {
-		return nil, fmt.Errorf("recording job create attempt: %w", err)
+	createCtx, cancelCreate := context.WithTimeout(ctx, jobCreateTimeout)
+	defer cancelCreate()
+	deadline, _ := createCtx.Deadline()
+	if tr != nil {
+		r.mu.RLock()
+		pending := *tr
+		r.mu.RUnlock()
+		pending.PendingJobName = job.Name
+		pending.JobCreateDeadline = deadline
+		if err := r.taskRunStore.Save(createCtx, &pending); err != nil {
+			return nil, fmt.Errorf("recording job create attempt: %w", err)
+		}
 	}
 
-	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
-	if err == nil {
-		return created, nil
-	}
-	if jobCreateRejected(err) {
-		return nil, err
+	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(createCtx, job, metav1.CreateOptions{})
+	if err == nil || tr == nil || jobCreateRejected(err) {
+		return created, err
 	}
 
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -280,7 +281,7 @@ func (r *Reconciler) createTrackedJob(ctx context.Context, tr *taskrun.TaskRun, 
 
 	r.mu.Lock()
 	tr.PendingJobName = job.Name
-	tr.JobCreateAttemptedAt = pending.JobCreateAttemptedAt
+	tr.JobCreateDeadline = deadline
 	r.mu.Unlock()
 	r.recoverClaims.Store(true)
 	if lookupErr != nil {
@@ -296,6 +297,10 @@ func jobCreateRejected(err error) bool {
 
 func (r *Reconciler) lookupPendingJob(ctx context.Context, tr *taskrun.TaskRun, name string) (*batchv1.Job, bool, error) {
 	job, err := r.taskRunJob(ctx, name)
-	waiting := job == nil && err == nil && time.Since(tr.JobCreateAttemptedAt) < jobCreateSettleWindow
+	deadline := tr.JobCreateDeadline
+	if deadline.IsZero() && !tr.JobCreateAttemptedAt.IsZero() {
+		deadline = tr.JobCreateAttemptedAt.Add(jobCreateTimeout)
+	}
+	waiting := job == nil && err == nil && time.Since(deadline) < jobCreateSettleWindow
 	return job, waiting, err
 }

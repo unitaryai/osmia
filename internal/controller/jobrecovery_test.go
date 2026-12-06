@@ -702,3 +702,27 @@ func TestRecoveredApprovalWaitsForActiveStoryClaim(t *testing.T) {
 	assert.Equal(t, "shared", saved.ConcurrencyKey)
 	assert.Equal(t, taskrun.StateRunning, saved.State)
 }
+
+func TestRecoverUnconfirmedRerunReplacesOlderTerminalEntry(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	store := taskrun.NewMemoryStore()
+	old := runningRun("old", "k1", "old-job", now.Add(-time.Hour))
+	old.State = taskrun.StateSucceeded
+	rerun := runningRun("new", "k1", "", now)
+	rerun.State = taskrun.StateQueued
+	rerun.Claimed = true
+	rerun.PendingJobName = "new-job"
+	rerun.JobCreateAttemptedAt = now
+	require.NoError(t, store.Save(ctx, old))
+	require.NoError(t, store.Save(ctx, rerun))
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset(agentJob(rerun.PendingJobName))), WithNamespace(recoveryNamespace))
+	r.taskRuns[old.IdempotencyKey] = old
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	got, ok := r.GetTaskRun(rerun.IdempotencyKey)
+	require.True(t, ok)
+	assert.Equal(t, rerun.ID, got.ID)
+	assert.Equal(t, taskrun.StateRunning, got.State)
+}

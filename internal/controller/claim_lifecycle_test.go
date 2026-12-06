@@ -348,7 +348,7 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			missing := runs[0]
 			require.False(t, missing.IsTerminal())
 			assert.Equal(t, late.Name, missing.PendingJobName)
-			assert.False(t, missing.JobCreateAttemptedAt.IsZero())
+			require.False(t, missing.JobCreateDeadline.IsZero())
 
 			r = newReconciler()
 			require.True(t, r.restoreRunningJobs(ctx))
@@ -362,6 +362,8 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 				require.True(t, ok)
 				assert.Equal(t, late.Name, tr.JobName)
 				assert.Equal(t, taskrun.StateRunning, tr.State)
+				require.True(t, r.tick(ctx, true))
+				assert.Equal(t, []string{story.ID}, backend.markedProgress)
 				if withSecret {
 					secret, err := client.CoreV1().Secrets("test-ns").Get(ctx, taskSecretName(tr.ID), metav1.GetOptions{})
 					require.NoError(t, err)
@@ -371,13 +373,13 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 				return
 			}
 
-			missing.JobCreateAttemptedAt = time.Now().Add(-110 * time.Second)
+			missing.JobCreateDeadline = time.Now().Add(-100 * time.Second)
 			require.NoError(t, store.Save(ctx, missing))
 			require.True(t, r.tick(ctx, true))
 			require.NoError(t, r.ProcessTicket(ctx, waiting))
 			assert.NotContains(t, backend.markedProgress, waiting.ID, "the settle window is still open")
 
-			missing.JobCreateAttemptedAt = time.Now().Add(-2 * time.Minute)
+			missing.JobCreateDeadline = time.Now().Add(-2 * time.Minute)
 			require.NoError(t, store.Save(ctx, missing))
 			require.True(t, r.tick(ctx, true))
 			require.NoError(t, r.ProcessTicket(ctx, waiting))

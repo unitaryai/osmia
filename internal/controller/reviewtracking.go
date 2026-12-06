@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,12 +60,14 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		r.logger.WarnContext(ctx, "could not restore review monitoring; PRs opened before this restart will not be followed up",
+		r.reviewRestorePending = true
+		r.logger.WarnContext(ctx, "could not restore review monitoring; will retry",
 			"error", err,
 		)
 		return
 	}
 
+	r.reviewRestorePending = slices.ContainsFunc(runs, unconfirmedFollowUp)
 	restored := reviewTrackingFromTaskRuns(runs, time.Now())
 	for _, pr := range restored {
 		r.reviewPoller.Restore(pr)
@@ -73,6 +76,10 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	r.logger.InfoContext(ctx, "restored review monitoring from persisted task runs",
 		"prs", len(restored),
 	)
+}
+
+func unconfirmedFollowUp(tr *taskrun.TaskRun) bool {
+	return tr.ReviewPRURL != "" && tr.JobName == "" && tr.PendingJobName != "" && !tr.IsTerminal()
 }
 
 // reviewTrackingFromTaskRuns works out which PRs to resume watching from the
@@ -90,9 +97,13 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 	origins := make(map[string]*taskrun.TaskRun)
 	followUps := make(map[string]int)
 	lastFollowUp := make(map[string]time.Time)
+	pending := make(map[string]struct{})
 
 	for _, tr := range runs {
 		if tr.ReviewPRURL != "" {
+			if unconfirmedFollowUp(tr) {
+				pending[tr.ReviewPRURL] = struct{}{}
+			}
 			if tr.JobName == "" {
 				continue
 			}
@@ -118,6 +129,10 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 
 	restored := make([]reviewpoller.RestoredPR, 0, len(origins))
 	for prURL, tr := range origins {
+		// Defer watching this PR until its pending Job is confirmed or abandoned.
+		if _, waiting := pending[prURL]; waiting {
+			continue
+		}
 		handledUntil := tr.UpdatedAt
 		if last := lastFollowUp[prURL]; last.After(handledUntil) {
 			handledUntil = last

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -126,6 +127,11 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 		return
 	}
 
+	if err := validateRepositoryURLForStorage(url); err != nil {
+		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, err.Error())
+		return
+	}
+
 	r.logger.InfoContext(ctx, "received repo URL from Slack",
 		"ticket_id", ticket.ID,
 		"repo_url", url,
@@ -162,6 +168,14 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			"error", err,
 		)
 	}
+}
+
+func validateRepositoryURLForStorage(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User != nil || (parsed.Host == "" && strings.Contains(raw, "@")) {
+		return fmt.Errorf("repository URL is malformed or contains userinfo")
+	}
+	return nil
 }
 
 // failRepoURLTaskRun marks the ticket and the TaskRun held at the

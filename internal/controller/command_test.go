@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
+	"github.com/unitaryai/osmia/internal/sessionstore"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/internal/watchdog"
@@ -367,8 +369,9 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 			tb := newMockTicketing(nil)
 			k8s := fake.NewSimpleClientset()
 			store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+			sessions := sessionstore.NewPerTaskRunPVCStore(k8s, "test-ns", "", "", testLogger())
 			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithTicketing(tb),
-				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store))
+				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store), WithSessionStore(sessions))
 			defer r.stopEarly()
 
 			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: tt.repo}
@@ -391,9 +394,54 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 			assert.Equal(t, taskrun.StateFailed, runs[0].State)
 			assert.True(t, runs[0].IsTerminal())
 			assert.Empty(t, runs[0].JobName)
-			assert.Zero(t, len(k8s.Actions()))
+			for _, action := range k8s.Actions() {
+				assert.False(t, action.Matches("create", "persistentvolumeclaims"), "refusal allocated a session PVC")
+				assert.False(t, action.Matches("create", "jobs"), "refusal created a Job")
+			}
 			require.Len(t, tb.failReasons, 1)
 			assert.Contains(t, tb.failReasons[0], "secret")
+		})
+	}
+}
+
+func TestRepositoryUserinfoIsNeverSaved(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		approval bool
+	}{
+		{name: "immediate launch"},
+		{name: "pre-start approval", approval: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig()
+			cfg.Engines.Default = command.Name
+			if tt.approval {
+				cfg.GuardRails.ApprovalGates = []string{"pre_start"}
+			}
+			eng := command.New(command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			})
+			store, err := taskrun.NewSQLiteStore(ctx, filepath.Join(t.TempDir(), "taskruns.db"), testLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			k8s := fake.NewSimpleClientset()
+			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithTicketing(newMockTicketing(nil)),
+				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store))
+			defer r.stopEarly()
+
+			err = r.ProcessTicket(ctx, ticketing.Ticket{
+				ID: "TICKET-1", Title: "Run the tool", RepoURL: "https://example-user:fixture@gitlab.com/team/repo",
+			})
+			runs, listErr := store.List(ctx)
+			require.NoError(t, listErr)
+			require.Len(t, runs, 1)
+			assert.False(t, strings.Contains(runs[0].RepoURL, "@"), "SQLite stored repository userinfo")
+			assert.ErrorIs(t, err, command.ErrNoRepositorySecret)
+			assert.Equal(t, taskrun.StateFailed, runs[0].State)
+			assert.Zero(t, len(k8s.Actions()))
 		})
 	}
 }

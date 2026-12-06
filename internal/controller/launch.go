@@ -131,10 +131,9 @@ func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) 
 }
 
 // launchTaskRun runs the task-launch tail shared by ProcessTicket and
-// ProcessIncidentEvent: prepare session storage, build the execution
-// spec, build and create the Kubernetes Job, transition the TaskRun to
-// Running, record it in the reconciler's in-memory maps, persist it
-// again, update metrics, run any flow-specific post-launch hook, start
+// ProcessIncidentEvent: build the execution spec, prepare session storage,
+// create the Kubernetes Job, transition the TaskRun to Running, record and
+// persist it, update metrics, run any flow-specific post-launch hook, start
 // the stream reader if the engine emits one, and log completion.
 //
 // Everything before this point in either flow — gates, repo-URL
@@ -145,16 +144,15 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr := spec.TaskRun
 	tr.TicketTitle = spec.Task.Title
 	tr.TicketDescription = spec.Task.Description
-	tr.RepoURL = spec.Task.RepoURL
-
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		return nil, fmt.Errorf("preparing session storage: %w", err)
-	}
 
 	execSpec, err := spec.Engine.BuildExecutionSpec(spec.Task, spec.EngineConfig)
 	if err != nil {
 		r.failRepositorySecretLaunch(ctx, tr, err)
 		return nil, fmt.Errorf("building execution spec: %w", err)
+	}
+
+	if err := r.prepareSession(ctx, tr.ID); err != nil {
+		return nil, fmt.Errorf("preparing session storage: %w", err)
 	}
 
 	// Command credentials come from installation configuration.
@@ -245,18 +243,34 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	return tr, nil
 }
 
+func (r *Reconciler) recordLaunchRepository(ctx context.Context, tr *taskrun.TaskRun, repoURL string) error {
+	if err := validateRepositoryURLForStorage(repoURL); err != nil {
+		if tr.Engine == command.Name {
+			err = fmt.Errorf("%w: %w", command.ErrNoRepositorySecret, err)
+		}
+		r.failUnstartedRun(ctx, tr, err.Error())
+		return err
+	}
+	tr.RepoURL = repoURL
+	return nil
+}
+
 func (r *Reconciler) failRepositorySecretLaunch(ctx context.Context, tr *taskrun.TaskRun, cause error) bool {
 	if !errors.Is(cause, command.ErrNoRepositorySecret) {
 		return false
 	}
+	r.failUnstartedRun(ctx, tr, cause.Error())
+	return true
+}
 
+func (r *Reconciler) failUnstartedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
 	replacingActiveJob := tr.State == taskrun.StateRetrying
 	if err := tr.Transition(taskrun.StateFailed); err != nil {
 		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to record repository secret launch refusal",
+		r.logger.ErrorContext(ctx, "failed to record launch refusal",
 			"task_run_id", tr.ID, "error", err)
-		return true
+		return
 	}
 	tr.RetryCount = tr.MaxRetries
 	r.mu.Unlock()
@@ -264,6 +278,5 @@ func (r *Reconciler) failRepositorySecretLaunch(ctx context.Context, tr *taskrun
 	if replacingActiveJob {
 		metrics.ActiveJobs.Dec()
 	}
-	r.finishFailedRun(ctx, tr, cause.Error())
-	return true
+	r.finishFailedRun(ctx, tr, reason)
 }

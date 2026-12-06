@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -899,38 +900,54 @@ var gitlabReservedRoots = map[string]struct{}{
 // the wrong repository.
 func repoURLFromLink(link string) string {
 	u, err := url.Parse(link)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || u.Scheme != "https" || u.User != nil {
 		return ""
 	}
 
-	path := strings.Trim(u.Path, "/")
+	escapedPath := u.EscapedPath()
+	if strings.Count(escapedPath, "/") != strings.Count(u.Path, "/") || strings.Contains(u.Path, "\\") {
+		return ""
+	}
+	path := strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), "/")
+	parts := strings.Split(path, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return ""
+		}
+	}
+
+	kept := len(parts)
 	switch strings.ToLower(u.Host) {
 	case "github.com":
 		// github.com/{owner}/{repo}[/pull/1, /tree/main, ...]
-		parts := strings.Split(path, "/")
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		if len(parts) < 2 {
 			return ""
 		}
 		if _, reserved := githubReservedOwners[strings.ToLower(parts[0])]; reserved {
 			return ""
 		}
-		path = parts[0] + "/" + parts[1]
+		kept = 2
 	case "gitlab.com":
 		// gitlab.com/{group}[/{subgroup}...]/{project}[/-/merge_requests/1, ...]
-		root, _, _ := strings.Cut(path, "/")
-		if _, reserved := gitlabReservedRoots[strings.ToLower(root)]; reserved {
+		if _, reserved := gitlabReservedRoots[strings.ToLower(parts[0])]; reserved {
 			return ""
 		}
-		if i := strings.Index(path, "/-/"); i >= 0 {
-			path = path[:i]
+		if i := slices.Index(parts, "-"); i >= 0 && i < len(parts)-1 {
+			kept = i
 		}
-		if !strings.Contains(path, "/") {
+		if kept < 2 {
 			return ""
 		}
 	default:
 		return ""
 	}
 
-	path = strings.TrimSuffix(path, ".git")
-	return u.Scheme + "://" + u.Host + "/" + path
+	repoName := strings.TrimSuffix(parts[kept-1], ".git")
+	if repoName == "" || repoName == "." || repoName == ".." {
+		return ""
+	}
+	escapedParts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(escapedPath, "/"), "/"), "/")
+	escapedParts = escapedParts[:kept]
+	escapedParts[kept-1] = strings.TrimSuffix(escapedParts[kept-1], ".git")
+	return "https://" + u.Host + "/" + strings.Join(escapedParts, "/")
 }

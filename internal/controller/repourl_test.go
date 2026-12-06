@@ -142,12 +142,18 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 			wantState: taskrun.StateFailed,
 			wantJobs:  0,
 		},
+		{
+			name:      "userinfo is refused even if the URL matches the allow-list",
+			slackURL:  "https://example-user@github.com/org/repo",
+			wantState: taskrun.StateFailed,
+			wantJobs:  0,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testConfig()
-			cfg.GuardRails.AllowedRepos = []string{"https://github.com/org/*"}
+			cfg.GuardRails.AllowedRepos = []string{"https://github.com/org/*", "https://example-user@github.com/org/*"}
 			k8s := fake.NewSimpleClientset()
 			tb := newMockTicketing(nil)
 			store := taskrun.NewMemoryStore()
@@ -160,7 +166,7 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 
 			r := &Reconciler{
 				config:        cfg,
-				logger:        testLogger(),
+				logger:        slog.New(slog.DiscardHandler),
 				k8sClient:     k8s,
 				ticketing:     tb,
 				engines:       map[string]engine.ExecutionEngine{"claude-code": &mockEngine{name: "claude-code"}},
@@ -189,6 +195,7 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 				saved, err := store.Get(ctx, tr.ID)
 				require.NoError(t, err)
 				assert.Equal(t, taskrun.StateFailed, saved.State)
+				assert.True(t, saved.RepoURL == "", "refused repository URL must not be stored")
 			}
 		})
 	}

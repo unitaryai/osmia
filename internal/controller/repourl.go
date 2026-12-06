@@ -122,7 +122,7 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			reason = fmt.Sprintf("slack repo URL request failed: %v", err)
 		}
 		r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, reason)
+		r.failRepoURLTaskRun(ctx, taskRunID, reason)
 		return
 	}
 
@@ -140,7 +140,7 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			"ticket_id", ticket.ID,
 			"reason", err,
 		)
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
+		r.failRepoURLTaskRun(ctx, taskRunID, fmt.Sprintf("guard rail violation: %v", err))
 		return
 	}
 
@@ -167,22 +167,29 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 // TaskRun terminal. Otherwise IsTerminal reports it as retryable, so
 // activeJobCount counts it against MaxConcurrentJobs although no job exists,
 // and enough of them stop the controller polling for new tickets.
-func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID, reason string) {
-	_ = r.markTicketFailed(ctx, ticketID, reason)
-
-	var failed *taskrun.TaskRun
+func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason string) {
 	r.mu.Lock()
+	var target *taskrun.TaskRun
 	for _, tr := range r.taskRuns {
 		if tr.ID == taskRunID {
-			_ = tr.Transition(taskrun.StateFailed)
-			tr.RetryCount = tr.MaxRetries
-			failed = tr
+			target = tr
 			break
 		}
 	}
+	if target == nil || target.State != taskrun.StateNeedsHuman {
+		r.mu.Unlock()
+		return
+	}
+	if err := target.Transition(taskrun.StateFailed); err != nil {
+		r.mu.Unlock()
+		r.logger.ErrorContext(ctx, "failed to fail repo URL task run", "task_run_id", taskRunID, "error", err)
+		return
+	}
+	target.RetryCount = target.MaxRetries
 	r.mu.Unlock()
 
-	if failed != nil && r.taskRunStore != nil {
-		r.saveTaskRunOrLog(ctx, failed)
+	if r.taskRunStore != nil {
+		r.saveTaskRunOrLog(ctx, target)
 	}
+	_ = r.markTicketFailed(ctx, target.TicketID, reason)
 }

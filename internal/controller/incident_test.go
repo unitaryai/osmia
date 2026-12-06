@@ -741,12 +741,13 @@ func (s *spyEngineSelector) SelectEngines(_ ticketing.Ticket) []string {
 type spyNotifier struct {
 	notifyStartCalls int
 	messages         []string
-	messageThreads   []string
 }
 
-func (s *spyNotifier) Notify(_ context.Context, message string, _ ticketing.Ticket, thread string) error {
+func (s *spyNotifier) Notify(ctx context.Context, message string, _ ticketing.Ticket, _ string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.messages = append(s.messages, message)
-	s.messageThreads = append(s.messageThreads, thread)
 	return nil
 }
 

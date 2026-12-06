@@ -245,7 +245,7 @@ For workspaces with multiple workflows, use the `workflows` array instead of the
 | `MarkFailed` | Adds `osmia-failed` and comments with the failure reason. With either failure option set, removes the Osmia bot, adds `failure_owner` if set, and moves the story to `failure_state_name` if set |
 | `AddComment` | `POST /api/v3/stories/{id}/comments` |
 
-The state name is looked up in the story’s own workflow. Use the same name in each workflow that should receive failed stories. Osmia preserves other owners when it removes the bot, which is identified by `owner_mention_name` or the API token’s member. The controller also sends the same failure reason to each configured notification channel.
+The state name is looked up in the story’s own workflow. Use the same name in each workflow that should receive failed stories. Either failure option requires `owner_mention_name` to name the Osmia bot. Osmia removes that member and preserves other owners. The controller also sends the same failure reason to each configured notification channel.
 
 ### Required permissions
 

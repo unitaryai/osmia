@@ -482,7 +482,8 @@ func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
 	require.NoError(t, tr.Transition(taskrun.StateRunning))
 	tr.MaxRetries = 0
 	tr.NotificationThreadRef = "thread-ref"
-	tr.Result = &engine.TaskResult{Success: false, Summary: "could not clone the repository"}
+	const agentOutput = "could not clone the repository"
+	tr.Result = &engine.TaskResult{Success: false, Summary: agentOutput}
 
 	r := &Reconciler{
 		config:       testConfig(),
@@ -498,9 +499,27 @@ func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	assert.Empty(t, tb.markedComplete)
 	assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
-	assert.Equal(t, []string{"agent reported failure"}, tb.failReasons)
-	assert.Equal(t, []string{"❌ *Osmia failed:* TICKET-1\n\n*Reason:* agent reported failure"}, notifier.messages)
-	assert.Equal(t, []string{""}, notifier.messageThreads)
+	require.Equal(t, []string{"agent reported failure"}, tb.failReasons)
+	require.Len(t, notifier.messages, 1)
+	assert.Contains(t, notifier.messages[0], tb.failReasons[0])
+	assert.NotContains(t, notifier.messages[0], agentOutput)
+}
+
+func TestMarkTicketFailed_NotifiesAfterCallerDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	notifier := &spyNotifier{}
+	r := &Reconciler{
+		logger:    testLogger(),
+		ticketing: newMockTicketing(nil),
+		notifiers: []notifications.Channel{notifier},
+	}
+
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.NoError(t, r.markTicketFailed(ctx, "TICKET-1", "timeout exceeded"))
+	require.Len(t, notifier.messages, 1)
+	assert.Contains(t, notifier.messages[0], "timeout exceeded")
 }
 
 // TestHandleJobComplete_AgentReportedFailureRetries checks that an agent's

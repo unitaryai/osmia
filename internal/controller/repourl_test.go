@@ -12,6 +12,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/plugin/notifications"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -190,6 +191,46 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, taskrun.StateFailed, saved.State)
 			}
+		})
+	}
+}
+
+func TestRepoURLAndApprovalTimeoutsReportFailureOnce(t *testing.T) {
+	for _, watchdogFirst := range []bool{true, false} {
+		name := "poller first"
+		if watchdogFirst {
+			name = "watchdog first"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			ticket := ticketing.Ticket{ID: "TICKET-1"}
+			tr := taskrun.New("tr-1", "key-1", ticket.ID, "claude-code")
+			require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+			tr.ApprovalGateType = "missing_repo_url"
+
+			tb := newMockTicketing(nil)
+			notifier := &spyNotifier{}
+			r := &Reconciler{
+				logger:        testLogger(),
+				ticketing:     tb,
+				notifiers:     []notifications.Channel{notifier},
+				taskRunStore:  taskrun.NewMemoryStore(),
+				taskRuns:      map[string]*taskrun.TaskRun{"key-1": tr},
+				repoURLPoller: stubRepoURLPoller{},
+			}
+
+			if watchdogFirst {
+				r.failUnansweredApproval(ctx, tr, "timed out")
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+			} else {
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+				r.failUnansweredApproval(ctx, tr, "timed out")
+			}
+
+			assert.True(t, tr.IsTerminal())
+			require.Equal(t, []string{ticket.ID}, tb.markedFailed)
+			require.Len(t, notifier.messages, 1)
+			assert.Contains(t, notifier.messages[0], tb.failReasons[0])
 		})
 	}
 }

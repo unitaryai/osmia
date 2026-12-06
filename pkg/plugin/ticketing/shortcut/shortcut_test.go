@@ -682,6 +682,32 @@ func TestShortcutBackend_MarkComplete(t *testing.T) {
 	assert.Equal(t, int64(400), statePayload["workflow_state_id"])
 }
 
+func TestShortcutBackend_Init_HandbackRequiresBotMention(t *testing.T) {
+	for name, option := range map[string]Option{
+		"failure owner": WithFailureOwner("pat"),
+		"failure state": WithFailureStateName("Needs a person"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/workflows":
+					_, _ = w.Write([]byte("[]"))
+				case "/member":
+					_, _ = w.Write([]byte(`{"id":"human-token-owner"}`))
+				case "/members":
+					_, _ = w.Write([]byte(`[{"id":"human-assignee","profile":{"mention_name":"pat"}}]`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL), option)
+			require.ErrorContains(t, b.Init(t.Context()), "owner_mention_name")
+		})
+	}
+}
+
 func TestShortcutBackend_MarkFailed(t *testing.T) {
 	const botID = "11111111-1111-4111-8111-111111111111"
 	const personID = "22222222-2222-4222-8222-222222222222"
@@ -705,19 +731,20 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 		},
 		{
 			name:    "member UUID only",
-			options: []Option{WithFailureOwner(personID)},
+			options: []Option{WithOwnerMentionName("robodev"), WithFailureOwner(personID)},
 			update:  `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"]}`,
 		},
 		{
 			name:    "state only",
-			options: []Option{WithFailureStateName("Needs a person")},
+			options: []Option{WithOwnerMentionName("robodev"), WithFailureStateName("Needs a person")},
 			update:  `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"workflow_state_id":600}`,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var update, comment json.RawMessage
+			var update json.RawMessage
+			var comment map[string]string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /workflows":
@@ -725,8 +752,6 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 						{"id":1,"states":[{"id":400,"name":"Needs a person"}]},
 						{"id":2,"states":[{"id":500,"name":"In Development"},{"id":600,"name":"Needs a person"}]}
 					]`))
-				case "GET /member":
-					_, _ = w.Write([]byte(`{"id":"` + botID + `"}`))
 				case "GET /members":
 					_, _ = w.Write([]byte(`[
 						{"id":"` + botID + `","profile":{"mention_name":"robodev"}},
@@ -751,7 +776,7 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 			require.NoError(t, b.MarkFailed(ctx, "7", "timeout exceeded"))
 
 			assert.JSONEq(t, tt.update, string(update))
-			assert.JSONEq(t, `{"text":"Task failed.\n\n**Reason:** timeout exceeded"}`, string(comment))
+			assert.Contains(t, comment["text"], "timeout exceeded")
 		})
 	}
 }

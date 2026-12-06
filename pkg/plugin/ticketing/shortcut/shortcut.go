@@ -244,6 +244,10 @@ func NewShortcutBackend(token string, workflowStateID int64, logger *slog.Logger
 // workflowStateName / inProgressStateName fields are set, Init synthesises a
 // single mapping so that the rest of the code only deals with workflowMappings.
 func (b *ShortcutBackend) Init(ctx context.Context) error {
+	if b.handbackEnabled() && b.ownerMentionName == "" {
+		return errors.New("failure handback requires owner_mention_name for the Osmia bot")
+	}
+
 	// Always fetch and cache workflows — needed both for state name resolution
 	// and for per-story runtime lookups in MarkInProgress/MarkComplete.
 	var err error
@@ -394,38 +398,34 @@ func findStateID(workflows []scWorkflow, name string) (int64, error) {
 }
 
 func (b *ShortcutBackend) initOwners(ctx context.Context) error {
-	var members []scMember
-	if b.ownerMentionName != "" || b.failureOwner != "" {
-		body, err := b.doGet(ctx, b.baseURL+"/members")
-		if err != nil {
-			return fmt.Errorf("fetching members: %w", err)
-		}
-		if err := json.Unmarshal(body, &members); err != nil {
-			return fmt.Errorf("decoding members response: %w", err)
-		}
-	}
-
-	if b.ownerMentionName != "" {
-		b.ownerMemberID = memberID(members, b.ownerMentionName)
-		if b.ownerMemberID == "" {
-			return fmt.Errorf("no member with mention_name %q found", b.ownerMentionName)
-		}
-		b.logger.Info("resolved owner member",
-			slog.String("mention_name", b.ownerMentionName),
-			slog.String("member_id", b.ownerMemberID),
-		)
-	}
-
-	if !b.handbackEnabled() {
+	if b.ownerMentionName == "" {
 		return nil
 	}
-	if b.ownerMemberID == "" {
-		id, err := b.currentMemberID(ctx)
-		if err != nil {
-			return fmt.Errorf("resolving Osmia bot owner: %w", err)
-		}
-		b.ownerMemberID = id
+	body, err := b.doGet(ctx, b.baseURL+"/members")
+	if err != nil {
+		return fmt.Errorf("fetching members: %w", err)
 	}
+	var members []scMember
+	if err := json.Unmarshal(body, &members); err != nil {
+		return fmt.Errorf("decoding members response: %w", err)
+	}
+
+	var ownerMemberID string
+	for _, member := range members {
+		if strings.EqualFold(member.Profile.MentionName, b.ownerMentionName) {
+			ownerMemberID = member.ID
+			break
+		}
+	}
+	if ownerMemberID == "" {
+		return fmt.Errorf("no member with mention_name %q found", b.ownerMentionName)
+	}
+	b.ownerMemberID = ownerMemberID
+	b.logger.Info("resolved owner member",
+		slog.String("mention_name", b.ownerMentionName),
+		slog.String("member_id", b.ownerMemberID),
+	)
+
 	if b.failureOwner != "" {
 		b.failureOwnerID = memberID(members, b.failureOwner)
 		if b.failureOwnerID == "" {
@@ -445,21 +445,6 @@ func memberID(members []scMember, nameOrID string) string {
 		}
 	}
 	return ""
-}
-
-func (b *ShortcutBackend) currentMemberID(ctx context.Context) (string, error) {
-	body, err := b.doGet(ctx, b.baseURL+"/member")
-	if err != nil {
-		return "", err
-	}
-	var member scMember
-	if err := json.Unmarshal(body, &member); err != nil {
-		return "", fmt.Errorf("decoding current member response: %w", err)
-	}
-	if member.ID == "" {
-		return "", errors.New("current member response has no ID")
-	}
-	return member.ID, nil
 }
 
 // searchResponse is the wrapper returned by the Shortcut search API.
@@ -808,11 +793,15 @@ func (b *ShortcutBackend) updateFailedStory(ctx context.Context, storyID int64) 
 
 	var stateErr error
 	if b.failureStateName != "" {
+		wf, err := b.storyWorkflow(ctx, strconv.FormatInt(storyID, 10))
 		var stateID int64
-		stateID, stateErr = b.failureStateID(ctx, strconv.FormatInt(storyID, 10))
-		if stateErr == nil {
+		if err == nil {
+			stateID, err = findStateInWorkflow(wf, b.failureStateName)
+		}
+		if err == nil {
 			payload["workflow_state_id"] = stateID
 		}
+		stateErr = err
 	}
 
 	// The bulk endpoint adds and removes specific labels and owners without
@@ -821,14 +810,6 @@ func (b *ShortcutBackend) updateFailedStory(ctx context.Context, storyID int64) 
 		return errors.Join(stateErr, fmt.Errorf("updating failed story %d: %w", storyID, err))
 	}
 	return stateErr
-}
-
-func (b *ShortcutBackend) failureStateID(ctx context.Context, ticketID string) (int64, error) {
-	wf, err := b.storyWorkflow(ctx, ticketID)
-	if err != nil {
-		return 0, err
-	}
-	return findStateInWorkflow(wf, b.failureStateName)
 }
 
 // AddComment posts a comment on the given story.

@@ -2991,7 +2991,7 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason stri
 
 	message := fmt.Sprintf("❌ *Osmia failed:* %s\n\n*Reason:* %s", ticketID, reason)
 	for _, n := range r.notifiers {
-		notifyCtx, cancel := context.WithTimeout(ctx, timeout)
+		notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		err := n.Notify(notifyCtx, message, ticket, "")
 		cancel()
 		if err != nil {

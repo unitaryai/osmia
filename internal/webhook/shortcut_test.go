@@ -57,7 +57,9 @@ func TestHandleShortcutDispatchesEligibleFullStory(t *testing.T) {
 		{"id":1,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
 		{"id":2,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
 		{"id":3,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
-		{"id":4,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}}
+		{"id":4,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":5,"entity_type":"story","action":"update","changes":{"description":{"old":"a","new":"b"}}},
+		{"id":6,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":999}}}
 	]}`)
 
 	response := httptest.NewRecorder()

@@ -473,6 +473,9 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	if r.taskRunStore == nil {
 		r.taskRunStore = taskrun.NewMemoryStore()
 	}
+	if r.reviewPoller != nil {
+		r.reviewPoller.WithFollowUpValidator(r.validateReviewFollowUp)
+	}
 	r.useCases = newUseCaseRegistry()
 
 	// Work started before Run needs a context that Run can cancel.
@@ -543,6 +546,9 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	// Resume watching the PRs/MRs that were being monitored before this
 	// process started; that list is otherwise held only in memory.
 	r.restoreReviewTracking(ctx)
+	if r.reviewPoller != nil {
+		go r.reviewPoller.Start(ctx)
+	}
 
 	// Re-adopt agent Jobs that were still running when the previous process
 	// stopped, so their results are collected. Retried on later ticks if a
@@ -1343,13 +1349,6 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	tr.PriorBranchName = branch
 	tr.PriorMergeRequestURL = req.PRURL
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save review follow-up task run",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
-
 	task := engine.Task{
 		ID:                   ticket.ID,
 		TicketID:             req.TicketID,
@@ -1378,14 +1377,6 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
 
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		r.logger.ErrorContext(ctx, "failed to prepare session storage for review follow-up",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		return
-	}
-
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to build execution spec for review follow-up",
@@ -1409,8 +1400,28 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		return
 	}
 
-	if task.ReviewCommentsPath != "" {
+	commentsFile := task.ReviewCommentsPath != ""
+	if commentsFile {
 		mountReviewComments(job, req)
+	}
+	if err := validateFollowUpSize(job, spec.Command, commentsFile); err != nil {
+		r.logger.WarnContext(ctx, "review follow-up input exceeds transport limit", "pr_url", req.PRURL, "error", err)
+		return
+	}
+
+	if err := r.prepareSession(ctx, tr.ID); err != nil {
+		r.logger.ErrorContext(ctx, "failed to prepare session storage for review follow-up",
+			"task_run_id", tr.ID,
+			"error", err,
+		)
+		return
+	}
+
+	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		r.logger.ErrorContext(ctx, "failed to save review follow-up task run",
+			"task_run_id", tr.ID,
+			"error", err,
+		)
 	}
 
 	if r.k8sClient != nil {

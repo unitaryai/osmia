@@ -17,11 +17,12 @@ import (
 // Poller monitors open pull/merge requests created by Osmia and emits
 // FollowUpRequests when actionable review comments are found.
 type Poller struct {
-	scmBackend scm.Backend       // non-nil when using a single backend
-	scmRouter  *scmrouter.Router // non-nil when using multi-backend routing
-	classifier Classifier
-	cfg        config.ReviewResponseConfig
-	logger     *slog.Logger
+	scmBackend       scm.Backend       // non-nil when using a single backend
+	scmRouter        *scmrouter.Router // non-nil when using multi-backend routing
+	classifier       Classifier
+	validateFollowUp func(context.Context, FollowUpRequest) (retry bool, err error)
+	cfg              config.ReviewResponseConfig
+	logger           *slog.Logger
 
 	pollMu    sync.Mutex
 	mu        sync.Mutex
@@ -58,6 +59,12 @@ func (p *Poller) WithSCMBackend(b scm.Backend) *Poller {
 func (p *Poller) WithSCMRouter(r *scmrouter.Router) *Poller {
 	p.scmRouter = r
 	return p
+}
+
+// WithFollowUpValidator checks a request before acknowledging it or spending a slot.
+// Configure it before starting the poller. A retryable refusal leaves feedback eligible.
+func (p *Poller) WithFollowUpValidator(validate func(context.Context, FollowUpRequest) (retry bool, err error)) {
+	p.validateFollowUp = validate
 }
 
 // Register begins monitoring a pull/merge request for review comments. If
@@ -248,16 +255,25 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		Comments:            actionable,
 		FailedPipeline:      pipeline,
 	}
-	const maxFeedbackBytes = 200 * 1024
-	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
-		if pipeline != nil {
-			p.mu.Lock()
-			pr.HandledPipelineID = pipeline.ID
-			p.mu.Unlock()
+	if p.validateFollowUp != nil {
+		retry, err := p.validateFollowUp(ctx, req)
+		if err != nil {
+			if !retry {
+				p.markDeclinedBatch(pr, req)
+			}
+			p.logger.Warn("review follow-up declined", "pr_url", prURL, "error", err)
+			return
 		}
+	}
+
+	const maxFeedbackBytes = 100 * 1024
+	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
+		p.markDeclinedBatch(pr, req)
 		p.logger.Warn("review feedback exceeds size limit, skipping follow-up", "pr_url", prURL, "bytes", size, "limit_bytes", maxFeedbackBytes)
 		return
 	}
+
+	p.markActionableProcessed(pr, actionable)
 	if !p.takeFollowUpSlot(prURL, pr, pipeline) {
 		return
 	}
@@ -277,8 +293,8 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 	)
 }
 
-// actionableComments lists the PR's comments, marks every new one as
-// processed, and returns those that ask for a change.
+// actionableComments handles ignored comments and returns eligible ones.
+// The caller marks eligible comments once it decides how to handle the batch.
 func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, prURL string, pr *TrackedPR) ([]ClassifiedComment, error) {
 	comments, err := backend.ListReviewComments(ctx, prURL)
 	if err != nil {
@@ -336,10 +352,8 @@ func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, pr
 		}
 
 		classified, err := p.classifier.Classify(ctx, comment)
-		// Mark as processed regardless of the outcome, so a comment that
-		// fails to classify is not retried forever.
-		p.markProcessed(pr, comment.ID)
 		if err != nil {
+			p.markProcessed(pr, comment.ID)
 			p.logger.Warn("comment classification failed",
 				"pr_url", prURL,
 				"comment_id", comment.ID,
@@ -348,11 +362,8 @@ func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, pr
 			continue
 		}
 
-		if classified.Classification != ClassificationRequiresAction {
-			continue
-		}
-
-		if !meetsMinSeverity(classified.Severity, minSeverity) {
+		if classified.Classification != ClassificationRequiresAction || !meetsMinSeverity(classified.Severity, minSeverity) {
+			p.markProcessed(pr, comment.ID)
 			continue
 		}
 
@@ -449,6 +460,23 @@ func (p *Poller) acknowledgeComments(ctx context.Context, backend scm.Backend, p
 		threadIDs = append(threadIDs, c.ThreadID)
 	}
 	return replyIDs, threadIDs
+}
+
+func (p *Poller) markDeclinedBatch(pr *TrackedPR, req FollowUpRequest) {
+	p.markActionableProcessed(pr, req.Comments)
+	if req.FailedPipeline != nil {
+		p.mu.Lock()
+		pr.HandledPipelineID = req.FailedPipeline.ID
+		p.mu.Unlock()
+	}
+}
+
+func (p *Poller) markActionableProcessed(pr *TrackedPR, comments []ClassifiedComment) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, comment := range comments {
+		pr.ProcessedIDs[comment.ID] = true
+	}
 }
 
 // markProcessed records a comment as handled.

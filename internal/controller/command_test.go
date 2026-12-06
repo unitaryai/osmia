@@ -391,6 +391,7 @@ type commandReviewSCM struct {
 	scm.Backend
 	comments []scm.ReviewComment
 	status   scm.PullRequest
+	replies  []string
 }
 
 func (b commandReviewSCM) ListReviewComments(context.Context, string) ([]scm.ReviewComment, error) {
@@ -399,6 +400,11 @@ func (b commandReviewSCM) ListReviewComments(context.Context, string) ([]scm.Rev
 
 func (b commandReviewSCM) GetPullRequestStatus(context.Context, string) (*scm.PullRequest, error) {
 	return &b.status, nil
+}
+
+func (b *commandReviewSCM) ReplyToComment(_ context.Context, _, commentID, _, _ string) error {
+	b.replies = append(b.replies, commentID)
+	return nil
 }
 
 func TestTournamentJudgeRefusesCommand(t *testing.T) {

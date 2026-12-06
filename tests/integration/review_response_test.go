@@ -377,57 +377,40 @@ func TestPoller_MaxFollowUpLimit(t *testing.T) {
 // once its state transitions to merged.
 func TestPoller_UntracksMergedPR(t *testing.T) {
 	t.Parallel()
-	logger := reviewTestLogger()
-	cfg := reviewPollerCfg(3)
+	const prURL = "https://github.com/test/repo/pull/2"
+	mock := &mockSCMBackend{}
+	poller := reviewpoller.New(reviewPollerCfg(3), reviewpoller.NewRuleBasedClassifier(nil), reviewTestLogger()).WithSCMBackend(mock)
+	poller.Register(prURL, "TICKET-3", "Merged feature", "Already merged.", "https://github.com/test/repo")
+	poller.PollOnce(context.Background())
+	require.True(t, poller.IsTracked(prURL))
 
-	mock := &mockSCMBackend{
-		prState: "merged",
-	}
-
-	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), logger)
-	poller.WithSCMBackend(mock)
-	poller.Register("https://github.com/test/repo/pull/2", "TICKET-3",
-		"Merged feature", "Already merged.", "https://github.com/test/repo")
-
-	// Before any poll, one PR is tracked (internal, verified via behaviour).
-	// After a poll that sees merged state, DrainFollowUps should be empty
-	// and no further comments are returned.
-	initial := poller.DrainFollowUps()
-	assert.Empty(t, initial)
+	mock.prState = "merged"
+	mock.reviewComments = []scm.ReviewComment{actionableComment("c1", "frank", "fix the error handling")}
+	poller.PollOnce(context.Background())
+	assert.False(t, poller.IsTracked(prURL))
+	assert.Empty(t, poller.DrainFollowUps())
+	assert.Empty(t, mock.replyToCommentCalls)
 }
 
-// TestPoller_RepliesOnAction verifies that when ReplyToComments is true the
-// mock SCM backend receives a ReplyToComment call for an actionable comment.
+// TestPoller_RepliesOnAction verifies that actionable feedback gets an SCM reply.
 func TestPoller_RepliesOnAction(t *testing.T) {
 	t.Parallel()
-	logger := reviewTestLogger()
-	cfg := reviewPollerCfg(3)
-	cfg.ReplyToComments = true
-
-	// Verify the mock correctly implements scm.Backend.
+	const prURL = "https://github.com/test/repo/pull/3"
 	mock := &mockSCMBackend{
-		reviewComments: []scm.ReviewComment{
-			actionableComment("r1", "frank", "fix the error handling"),
-		},
+		reviewComments: []scm.ReviewComment{actionableComment("r1", "frank", "fix the error handling")},
 	}
-	var _ scm.Backend = mock // compile-time interface check
+	poller := reviewpoller.New(reviewPollerCfg(3), reviewpoller.NewRuleBasedClassifier(nil), reviewTestLogger()).WithSCMBackend(mock)
+	poller.Register(prURL, "TICKET-4", "Error handling", "Improve error handling.", "https://github.com/test/repo")
 
-	// Classify directly to confirm the path is RequiresAction.
-	classified, err := reviewpoller.NewRuleBasedClassifier(nil).Classify(
-		context.Background(),
-		actionableComment("r1", "frank", "fix the error handling"),
-	)
-	require.NoError(t, err)
-	assert.Equal(t, reviewpoller.ClassificationRequiresAction, classified.Classification)
-
-	// Verify the poller is constructed and accepts the mock backend.
-	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), logger)
-	poller.WithSCMBackend(mock)
-	poller.Register("https://github.com/test/repo/pull/3", "TICKET-4",
-		"Error handling", "Improve error handling.", "https://github.com/test/repo")
-
-	initial := poller.DrainFollowUps()
-	assert.Empty(t, initial)
+	poller.PollOnce(context.Background())
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	assert.Equal(t, []string{"r1"}, requests[0].ReplyCommentIDs)
+	require.Len(t, mock.replyToCommentCalls, 1)
+	reply := mock.replyToCommentCalls[0]
+	assert.Equal(t, prURL, reply.prURL)
+	assert.Equal(t, "r1", reply.commentID)
+	assert.Contains(t, reply.body, "addressing this feedback")
 }
 
 // TestConfig_ReviewResponseValidation verifies that the config validation

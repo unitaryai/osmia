@@ -590,7 +590,7 @@ func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
 	cfg := baseCfg()
 	cfg.MaxFollowUpJobs = 1
 	large := fakeComment("large")
-	large.Body = strings.Repeat("é", 100*1024) + "x"
+	large.Body = strings.Repeat("é", 50*1024) + "x"
 	backend := &fakeSCMBackend{comments: []scm.ReviewComment{large}}
 	p := New(cfg, requiresActionClassifier(), testLogger()).WithSCMBackend(backend)
 	p.Register("https://example.com/pr/1", "T-1", "Title", "Description", "https://example.com/repo")
@@ -599,7 +599,7 @@ func TestPollOnceOversizedFeedbackDoesNotSpendSlot(t *testing.T) {
 	assert.True(t, len(p.DrainFollowUps()) == 0, "oversized feedback must not emit a follow-up")
 
 	boundary := fakeComment("boundary")
-	boundary.Body = strings.Repeat("é", 100*1024)
+	boundary.Body = strings.Repeat("é", 50*1024)
 	backend.comments = []scm.ReviewComment{boundary}
 	p.PollOnce(ctx)
 	followUps := p.DrainFollowUps()

@@ -122,7 +122,8 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 					Annotations: MergePodAnnotations(b.podAnnotations, nil),
 				},
 				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
+					RestartPolicy:      corev1.RestartPolicyNever,
+					ServiceAccountName: spec.ServiceAccountName,
 					SecurityContext: &corev1.PodSecurityContext{
 						FSGroup: &fsGroup,
 					},

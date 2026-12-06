@@ -153,8 +153,9 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 					Annotations: jobbuilder.MergePodAnnotations(b.podAnnotations, podAnnotations),
 				},
 				Spec: corev1.PodSpec{
-					RuntimeClassName: &runtimeClass,
-					RestartPolicy:    corev1.RestartPolicyNever,
+					ServiceAccountName: spec.ServiceAccountName,
+					RuntimeClassName:   &runtimeClass,
+					RestartPolicy:      corev1.RestartPolicyNever,
 					Tolerations: []corev1.Toleration{
 						{
 							Key:      taintKey,

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/distribution/reference"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 )
@@ -17,7 +18,7 @@ import (
 // Name identifies the command engine in configuration and ticket labels.
 const Name = "command"
 
-// Config defines the executable and its container settings.
+// Config defines the executable and its Job settings.
 type Config struct {
 	Image                 string                         `yaml:"image"`
 	Command               []string                       `yaml:"command"`
@@ -26,9 +27,10 @@ type Config struct {
 	ResourceRequests      engine.Resources               `yaml:"resource_requests,omitempty"`
 	ResourceLimits        engine.Resources               `yaml:"resource_limits,omitempty"`
 	ActiveDeadlineSeconds int                            `yaml:"active_deadline_seconds,omitempty"`
+	ServiceAccountName    string                         `yaml:"service_account_name,omitempty"`
 }
 
-// Validate checks that the container can be configured with an image and argv.
+// Validate checks the command engine's Job settings.
 func (c Config) Validate() error {
 	if c.Image == "" {
 		return fmt.Errorf("image is required")
@@ -46,6 +48,9 @@ func (c Config) Validate() error {
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
+	}
+	if c.ServiceAccountName != "" && len(validation.IsDNS1123Subdomain(c.ServiceAccountName)) != 0 {
+		return fmt.Errorf("service_account_name must be a valid DNS-1123 subdomain")
 	}
 	for name := range (engine.Task{}).Environment() {
 		if _, exists := c.Env[name]; exists {
@@ -98,5 +103,6 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		ResourceRequests:      e.config.ResourceRequests,
 		ResourceLimits:        e.config.ResourceLimits,
 		ActiveDeadlineSeconds: deadline,
+		ServiceAccountName:    e.config.ServiceAccountName,
 	}, nil
 }

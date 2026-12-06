@@ -80,7 +80,8 @@ type Backend interface {
 
 	// ReplyToComment posts a reply to an existing comment on a pull or
 	// merge request. When threadID is non-empty, the reply is posted
-	// directly to that discussion. With only commentID, it looks up the thread.
+	// directly to that discussion thread (most reliable for DiffNotes).
+	// With only commentID, it looks up the thread.
 	// With no matching thread, including when both IDs are empty, it posts a standalone note.
 	ReplyToComment(ctx context.Context, prURL string, commentID string, threadID string, body string) error
 

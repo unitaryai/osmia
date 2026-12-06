@@ -159,6 +159,10 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 
 	// Command credentials come from installation configuration.
 	var secretPlan *taskSecrets
+	// Task-scoped secrets are resolved after the engine has built its spec,
+	// so that a task cannot shadow an environment variable the engine sets
+	// for itself. Resolution is fail-closed: a policy violation aborts the
+	// launch rather than starting the agent without the secret.
 	if spec.EngineName != command.Name {
 		secretPlan, err = r.resolveTaskSecrets(ctx, spec.Task)
 		if err != nil {

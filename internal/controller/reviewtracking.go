@@ -81,6 +81,9 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	)
 }
 
+// reviewTrackingFromTaskRuns works out which PRs to resume watching from the
+// persisted TaskRuns, and how much of each PR's history was already handled.
+//
 // A watermark prevents replay when an attempt lacks exact feedback IDs.
 func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []reviewpoller.RestoredPR {
 	origins := make(map[string]*taskrun.TaskRun)

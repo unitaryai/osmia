@@ -342,6 +342,7 @@ func TestReviewPoller_IgnoresProcessed(t *testing.T) {
 	require.Len(t, requests[0].Comments, 1)
 	assert.Equal(t, "c1", requests[0].Comments[0].ID)
 
+	// ProcessedIDs guarantees idempotency across polls.
 	poller.FinishFollowUp(requests[0], false)
 	poller.PollOnce(ctx)
 	assert.Empty(t, poller.DrainFollowUps())
@@ -360,6 +361,8 @@ func TestReviewPoller_UntracksMergedPR(t *testing.T) {
 
 	mock.prState = "merged"
 	mock.reviewComments = []scm.ReviewComment{actionableComment("c1", "frank", "fix the error handling")}
+	// After a poll that sees merged state, DrainFollowUps should be empty
+	// and no further comments are returned.
 	poller.PollOnce(context.Background())
 	assert.False(t, poller.IsTracked(prURL))
 	assert.Empty(t, poller.DrainFollowUps())

@@ -167,6 +167,8 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	tr.PriorMergeRequestURL = req.PRURL
 
 	task := engine.Task{
+		// Labels choose the engine's plugin profiles; without them a
+		// follow-up would run without the plugins the original task had.
 		ID:                   ticketID,
 		TicketID:             req.TicketID,
 		TaskRunID:            tr.ID,

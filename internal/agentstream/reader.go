@@ -179,7 +179,10 @@ func readLine(br *bufio.Reader, maxBytes int) (line []byte, tooLong bool, err er
 	}
 }
 
-// ReadPodLogs follows a container's logs until the container exits or the context is cancelled.
+// ReadPodLogs connects to a running Kubernetes pod's log stream and reads
+// NDJSON events from the specified container. It delegates to ReadStream
+// for the actual parsing. The follow option is set so that the stream
+// remains open until the container exits or the context is cancelled.
 func (r *Reader) ReadPodLogs(
 	ctx context.Context,
 	client kubernetes.Interface,

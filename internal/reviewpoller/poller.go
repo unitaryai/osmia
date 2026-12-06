@@ -139,8 +139,9 @@ func (p *Poller) IsTracked(prURL string) bool {
 	return ok
 }
 
-// DrainFollowUps hands pending requests to the reconciler. It must call
-// FinishFollowUp for each request to release that PR for polling.
+// DrainFollowUps returns and clears the accumulated list of follow-up
+// requests. The caller is responsible for submitting jobs for each request.
+// It must call FinishFollowUp for each request to release that PR for polling.
 func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()

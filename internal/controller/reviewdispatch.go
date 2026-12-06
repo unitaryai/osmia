@@ -22,6 +22,9 @@ const (
 	reviewCreateRecoveryGrace = 30 * time.Second
 )
 
+// processFollowUpTask creates and launches a K8s Job for a review follow-up
+// request. Unlike ProcessTicket, it skips ticketing backend calls (no
+// MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
 	launched, retry, err := r.dispatchReviewFollowUp(ctx, req)
 	if err != nil {

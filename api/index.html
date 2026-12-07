@@ -1503,6 +1503,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#review-task-http-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Review task HTTP API
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#callback-http-api" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1548,6 +1559,34 @@
     
   
     Webhook API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="review-tasks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Review Task API
   
 
     
@@ -1863,6 +1902,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#review-task-http-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Review task HTTP API
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#callback-http-api" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1910,7 +1960,7 @@
 
 
 <h1 id="api-reference">API reference<a class="headerlink" href="#api-reference" title="Permanent link">&para;</a></h1>
-<p>Osmia has three API surfaces:</p>
+<p>Osmia has four API surfaces:</p>
 <table>
 <thead>
 <tr>
@@ -1924,6 +1974,11 @@
 <td>Webhook HTTP API</td>
 <td>An HTTP server that receives events from GitHub, GitLab, Shortcut, Slack, incident.io and generic sources and passes them to the controller as tickets.</td>
 <td><a href="webhooks/">Webhook API</a></td>
+</tr>
+<tr>
+<td>Review task HTTP API</td>
+<td>A signed endpoint on the webhook server through which an external system asks for a read-only review of a repository at a given ref.</td>
+<td><a href="review-tasks/">Review task API</a></td>
 </tr>
 <tr>
 <td>Callback HTTP API</td>
@@ -1952,6 +2007,16 @@ reconciles. Each source has its own endpoint under <code>/webhooks/</code>:</p>
 body. The generic endpoint is the exception: its check depends on its
 <code>auth_mode</code>. See <a href="webhooks/">Webhook API</a> for the
 full reference.</p>
+<h2 id="review-task-http-api">Review task HTTP API<a class="headerlink" href="#review-task-http-api" title="Permanent link">&para;</a></h2>
+<p>When <code>review_tasks</code> is enabled, the webhook server also accepts review tasks:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>POST /api/v1/review-tasks
+</code></pre></div>
+<p>A review task names a repository, a commit or ref, review instructions and a
+callback URL. Osmia checks the repository out read-only, runs the agent, and
+sends the result to the callback URL. Requests are signed with HMAC-SHA256
+over a timestamp and the body, the same way callbacks are. See
+<a href="review-tasks/">Review task API</a> for the request, the responses and how to
+sign it.</p>
 <h2 id="callback-http-api">Callback HTTP API<a class="headerlink" href="#callback-http-api" title="Permanent link">&para;</a></h2>
 <p>When a run whose task carried a callback URL ends, Osmia sends one <code>POST</code>
 there with the run's status, the agent's structured output and its usage,
@@ -1962,7 +2027,7 @@ signed with HMAC-SHA256 under a shared secret. See
 the source of truth. The generated Go stubs and client/server wrappers live in
 <code>pkg/plugin/</code>. SDKs for Go, Python and TypeScript are in <code>sdk/</code> and can be
 regenerated with:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>make<span class="w"> </span>sdk-gen
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>make<span class="w"> </span>sdk-gen
 </code></pre></div>
 <p>See <a href="plugins/">Plugin gRPC API</a> for the full service reference, including
 all RPCs and message types.</p>

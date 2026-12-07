@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://unitaryai.github.io/osmia/api/callbacks/">
       
       
-        <link rel="prev" href="../webhooks/">
+        <link rel="prev" href="../review-tasks/">
       
       
         <link rel="next" href="../plugins/">
@@ -1485,6 +1485,34 @@
                 
   
   
+  
+  
+    <li class="md-nav__item">
+      <a href="../review-tasks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Review Task API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
     
   
   
@@ -2054,8 +2082,9 @@ when a run has ended and makes sure it calls back once; see
 <div class="admonition note">
 <p class="admonition-title">Where the callback URL comes from</p>
 <p>The URL is the <code>CallbackURL</code> field of the task (<code>engine.Task</code>), recorded
-on the run when it is launched. No built-in ticketing backend sets it
-yet; it is meant for task sources that create tasks directly.</p>
+on the run when it is launched. <a href="../review-tasks/">Review tasks</a> always
+carry one, given by the system that submits them. No built-in ticketing
+backend sets it.</p>
 </div>
 <hr />
 <h2 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h2>
@@ -2150,7 +2179,7 @@ controller after rotating it.</p>
 <tr>
 <td><code>task_id</code></td>
 <td>string</td>
-<td>The task the run was started for.</td>
+<td>The task the run was started for. For a <a href="../review-tasks/">review task</a>, its <code>request_id</code>.</td>
 </tr>
 <tr>
 <td><code>task_run_id</code></td>

@@ -1634,6 +1634,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../api/review-tasks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Review Task API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../api/callbacks/" class="md-nav__link">
         
   
@@ -2049,8 +2077,11 @@ section 5 is implemented in <code>pkg/engine</code> (<code>engine.ExecutionMode<
 engine honours <code>read_only</code>. The <code>callback</code> result handler of section 6 is
 implemented in <code>internal/callback</code> and registered on every <code>Definition</code> as
 <code>Definition.Callback</code>; the controller dispatches it for runs that carry a
-callback URL. Gate dispatch, the other result handlers, and shadow mode are
-not yet implemented.
+callback URL. A third use case, <code>review</code>, is registered: review tasks
+submitted over HTTP run <code>read_only</code> and report only through their callback
+(see the implementation note in section 6). Of the gates, only
+<code>Gates.TicketLifecycle</code> is consulted; the rest of gate dispatch, the other
+result handlers, and shadow mode are not yet implemented.
 Owner: controller team.
 Related: <a href="../../roadmap/#24-non-standard-task-types-analysis-reporting-review">roadmap item 24</a>.</p>
 <h2 id="1-context-and-motivation">1. Context and motivation<a class="headerlink" href="#1-context-and-motivation" title="Permanent link">&para;</a></h2>
@@ -2344,9 +2375,9 @@ to every engine's <code>BuildPrompt</code>. Concretely:</p>
 cannot import <code>internal/</code> and are the code that branches on the mode. It
 infers <code>api_read</code> for an empty <code>RepoURL</code>, settling the open choice in the
 sketch above. A use case's mode is meant to reach engines by being copied
-onto <code>engine.Task.ExecutionMode</code> when the task is built; no controller path
-does that yet, so today only a caller that sets the field explicitly gets
-<code>read_only</code>. Every built-in engine's <code>BuildPrompt</code> and <code>BuildExecutionSpec</code>
+onto <code>engine.Task.ExecutionMode</code> when the task is built; the review use
+case is the only controller path that does so today, setting <code>read_only</code> on
+every task it builds. Every built-in engine's <code>BuildPrompt</code> and <code>BuildExecutionSpec</code>
 now branch on the resolved mode instead of <code>task.RepoURL != ""</code> directly,
 and the inferred default leaves existing callers' prompts and specs
 unchanged. A run's <code>ExecutionMode</code> and <code>CheckoutRef</code> are recorded on its
@@ -2367,10 +2398,10 @@ ticket ID that never has a cache entry, record their task on the <code>TaskRun</
 too. A retry the failure diagnosis gives corrective instructions to replaces
 the description with those instructions; fallbacks and continuations keep
 the ticket's description. Labels are recorded from this change on, so a run
-saved before it has none to fall back to. The mode and ref are recorded per run rather than
-derived from <code>Definition</code>, because <code>CheckoutRef</code> varies per task, and
-because an explicit mode would change the behaviour of runs that today
-leave it unset.</p>
+saved before it has none to fall back to. The mode and ref are recorded per
+run rather than derived from <code>Definition</code>, because <code>CheckoutRef</code> varies per
+task, and because an explicit mode would change the behaviour of runs that
+today leave it unset.</p>
 <h2 id="6-result-handler-taxonomy">6. Result-handler taxonomy<a class="headerlink" href="#6-result-handler-taxonomy" title="Permanent link">&para;</a></h2>
 <p>Four handlers, one already implicit, one fixing existing warts, two new:</p>
 <ul>
@@ -2433,6 +2464,28 @@ structured output (<code>TaskResult.RawStructured</code>, captured from the stre
 result event), the one channel by which an agent's structured result
 already reaches the controller; Osmia checks only that it is valid JSON
 within a size limit and does not interpret its shape.</p>
+<p>Implementation note on the <code>review</code> use case: review tasks are submitted
+by an external system to <code>POST /api/v1/review-tasks</code> on the webhook server
+(see <a href="../../api/review-tasks/">the Review task API reference</a>), authenticated
+with the same HMAC-SHA256 and timestamp scheme as outgoing callbacks.
+<code>SubmitReviewTask</code> builds the <code>engine.Task</code> with <code>ExecutionMode: read_only</code>,
+the requested <code>CheckoutRef</code> and <code>CallbackURL</code>, and the review instructions
+as its description, and launches it through the shared <code>launchTaskRun</code>
+tail, so the task is recorded on the run for retries and restarts like any
+other. Its <code>Definition</code> has no ticket, so rather than a <code>Results</code> handler it
+leaves the new <code>Gates.TicketLifecycle</code> unset. That gate covers every step
+<code>handleJobComplete</code> and <code>finishFailedRun</code> take on a run's ticket once its
+Job ends: the continuation prompt, the pre-merge approval hold, the
+code-review gate, <code>ticketing.MarkComplete</code> and <code>MarkFailed</code>, completion and
+failure notifications, review-comment monitoring and memory extraction. A
+review run skips all of them, so it never calls the ticketing backend with
+its request ID; its only result handling is its callback. Nor does it ever
+read the ticket cache: its later attempts take their task only from what
+was recorded on the <code>TaskRun</code>, and job recovery does not seed a cache entry
+for it, since its request ID could match a real ticket's ID. Ticketing sets
+the gate. Incident triage also still sets it, which preserves its current
+behaviour, including the <code>MarkComplete</code> wart described above; clearing it
+for incident triage is the fix, left to a change of its own.</p>
 <p><strong>Behaviour tightening to flag explicitly:</strong> today, because
 <code>handleJobComplete</code> is shared code with no use-case awareness, incident
 runs pass through the exact same pre-merge approval gate check as ticketing

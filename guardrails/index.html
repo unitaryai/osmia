@@ -1674,6 +1674,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../api/review-tasks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Review Task API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../api/callbacks/" class="md-nav__link">
         
   
@@ -2177,7 +2205,7 @@
 </tr>
 <tr>
 <td><code>max_concurrent_jobs</code></td>
-<td>Queues new tickets when limit is reached</td>
+<td>Leaves polled tickets and review follow-ups for a later poll, and refuses webhook tickets and review tasks with <code>429</code>, when the limit is reached</td>
 </tr>
 <tr>
 <td><code>max_job_duration_minutes</code></td>

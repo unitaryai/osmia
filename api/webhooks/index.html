@@ -16,7 +16,7 @@
         <link rel="prev" href="../">
       
       
-        <link rel="next" href="../callbacks/">
+        <link rel="next" href="../review-tasks/">
       
       
         
@@ -1531,6 +1531,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#concurrent-job-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Concurrent job limit
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#github" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2006,6 +2017,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../review-tasks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Review Task API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../callbacks/" class="md-nav__link">
         
   
@@ -2294,6 +2333,17 @@
     <span class="md-ellipsis">
       
         Configuration
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#concurrent-job-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Concurrent job limit
       
     </span>
   </a>
@@ -2822,6 +2872,48 @@ the plugin gRPC API; see <a href="../plugins/">Plugin gRPC API</a> for the plugi
 </table>
 <p>A health-check endpoint is available at <code>GET /healthz</code> and returns <code>200 OK</code>
 with body <code>ok</code>. This is suitable for Kubernetes liveness and readiness probes.</p>
+<p>When <code>review_tasks.enabled</code> is set, the same server also serves
+<code>POST /api/v1/review-tasks</code>, through which an external system submits a
+read-only review task directly, without a ticket. See the
+<a href="../review-tasks/">Review task API reference</a>.</p>
+<hr />
+<h2 id="concurrent-job-limit">Concurrent job limit<a class="headerlink" href="#concurrent-job-limit" title="Permanent link">&para;</a></h2>
+<p>Tickets delivered by GitHub, GitLab, Shortcut, Slack or Generic webhooks are
+admitted the same way as polled tickets and review tasks, against
+<code>guardrails.max_concurrent_jobs</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>200 OK</code></td>
+<td>The tickets were accepted. A ticket whose run is still in progress is accepted without starting another run, even at the limit.</td>
+</tr>
+<tr>
+<td><code>429 Too Many Requests</code></td>
+<td>The controller is already running <code>guardrails.max_concurrent_jobs</code> jobs. Deliver the event again after the number of seconds in the <code>Retry-After</code> header (60). Nothing is queued.</td>
+</tr>
+<tr>
+<td><code>503 Service Unavailable</code></td>
+<td>The controller has just started and is still adopting the Jobs a previous process left running. Deliver the event again after the number of seconds in the <code>Retry-After</code> header (30).</td>
+</tr>
+<tr>
+<td><code>500 Internal Server Error</code></td>
+<td>A ticket could not be processed for another reason.</td>
+</tr>
+</tbody>
+</table>
+<p>The bodies of these answers are plain text. In an event with several
+tickets, the tickets are admitted in order, and the first one refused with
+<code>429</code> or <code>503</code> stops the rest. When the event is delivered again, tickets
+that were launched the first time are skipped as in progress.</p>
+<p>A sender that does not redeliver events after a <code>429</code> or <code>503</code> loses those
+tickets, unless the configured ticketing backend also returns them when it
+is next polled.</p>
 <hr />
 <h2 id="github">GitHub<a class="headerlink" href="#github" title="Permanent link">&para;</a></h2>
 <h3 id="endpoint">Endpoint<a class="headerlink" href="#endpoint" title="Permanent link">&para;</a></h3>

@@ -259,6 +259,21 @@ sidecars enabled (the `SidecarContainers` feature gate where available). The
 controller checks the API server version at startup. Installations without
 sidecars still support Kubernetes 1.28.
 
+!!! warning "Worker node version"
+    The start-up check covers the API server only. Version skew allows a 1.28
+    worker node under a 1.29 API server, and such a node ignores
+    `restartPolicy: Always` on init containers: the sidecar then runs as a
+    plain init container, blocks the agent from starting, and the pod hangs
+    until its deadline. Keep every node that can run agent pods on 1.29 or
+    later.
+
+!!! warning "AWS role"
+    Every container in the pod, sidecars included, receives the pod's IRSA
+    role; `automountServiceAccountToken: false` does not stop the EKS webhook
+    injecting it. Either give the pod role nothing a sidecar must not have, or
+    exclude the sidecar with the `eks.amazonaws.com/skip-containers` pod
+    annotation through `execution.pod_annotations`.
+
 ```yaml
 engines:
   command:

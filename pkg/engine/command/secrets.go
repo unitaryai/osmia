@@ -80,8 +80,10 @@ func (c Config) validateSecretRefs(refs map[string]engine.SecretKeyRef) error {
 			return fmt.Errorf("secret_key_refs.%s must omit secret_name when per_repository is true", name)
 		case ref.PerRepository && len(c.RepositorySecrets) == 0:
 			return fmt.Errorf("secret_key_refs.%s requires non-empty repository_secrets", name)
-		case !ref.PerRepository && ref.SecretName == "":
-			return fmt.Errorf("secret_key_refs.%s requires secret_name", name)
+		case !ref.PerRepository && strings.TrimSpace(ref.SecretName) == "":
+			return fmt.Errorf("secret_key_refs.%s.secret_name is required", name)
+		case strings.TrimSpace(ref.Key) == "":
+			return fmt.Errorf("secret_key_refs.%s.key is required", name)
 		}
 	}
 	return nil

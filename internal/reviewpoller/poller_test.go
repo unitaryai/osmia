@@ -496,21 +496,21 @@ func TestBuildEnrichedDescription(t *testing.T) {
 
 	t.Run("single comment without FilePath", func(t *testing.T) {
 		comments := []ClassifiedComment{
-			{ReviewComment: scm.ReviewComment{Author: "bob", Body: "please improve this"}},
+			{ReviewComment: scm.ReviewComment{Author: "reviewer", Body: "please improve this"}},
 		}
 		got := buildEnrichedDescription("Original description.", comments, nil)
-		assert.Contains(t, got, "Comment from @bob")
+		assert.Contains(t, got, "Comment from @reviewer")
 		assert.NotContains(t, got, ".go:")
 	})
 
 	t.Run("multiple comments use a separator between entries", func(t *testing.T) {
 		comments := []ClassifiedComment{
 			{ReviewComment: scm.ReviewComment{Author: "alice", Body: "first comment"}},
-			{ReviewComment: scm.ReviewComment{Author: "bob", Body: "second comment"}},
+			{ReviewComment: scm.ReviewComment{Author: "reviewer", Body: "second comment"}},
 		}
 		got := buildEnrichedDescription("Original description.", comments, nil)
 		assert.Contains(t, got, "Comment from @alice")
-		assert.Contains(t, got, "Comment from @bob")
+		assert.Contains(t, got, "Comment from @reviewer")
 		assert.Contains(t, got, "\n---\n")
 	})
 }

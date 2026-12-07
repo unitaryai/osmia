@@ -1837,15 +1837,16 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	}
 	tr.JobName = job.Name
 	clearPreviousAttemptResult(tr)
+	r.mu.Unlock()
 
-	// Persist the new state and Job name. Without this the store kept the
-	// Retrying state and the previous Job, so a controller restart could not
-	// find the fallback Job to re-adopt.
+	// Save before following the logs. The attempt claim keeps completion and
+	// watchdog termination from advancing the run during the write.
 	r.saveTaskRunOrLog(ctx, tr)
 	if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
+		r.mu.Lock()
 		r.startStreamReaderLocked(tr, format)
+		r.mu.Unlock()
 	}
-	r.mu.Unlock()
 
 	r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
 		fmt.Sprintf("\U0001F504 *Switching engine:* %s", engineName))

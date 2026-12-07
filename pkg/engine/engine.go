@@ -98,6 +98,17 @@ type Task struct {
 	// Code session via --resume. Set by the controller on retry jobs when
 	// session persistence is enabled.
 	SessionID string `json:"session_id,omitempty"`
+	// ExecutionMode, when non-empty, chooses how the agent treats the
+	// repository (see ExecutionMode). When empty, engines infer it from
+	// RepoURL; use ResolveExecutionMode rather than reading it directly.
+	ExecutionMode ExecutionMode `json:"execution_mode,omitempty"`
+	// CheckoutRef is the git ref a read_only task inspects, for example a
+	// merge request's source branch or refs/merge-requests/12/head. Empty
+	// means the repository's default branch. Ignored in other modes.
+	CheckoutRef string `json:"checkout_ref,omitempty"`
+	// CallbackURL, when non-empty, is where the controller posts the run's
+	// result once the run has ended. Engines do not use it.
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 // EngineConfig holds engine-specific configuration.
@@ -112,6 +123,10 @@ type EngineConfig struct {
 	ToolBlacklist      []string          `json:"tool_blacklist,omitempty"`
 	JSONSchema         string            `json:"json_schema,omitempty"`
 	AppendSystemPrompt string            `json:"append_system_prompt,omitempty"`
+	// Model, when non-empty, is the model the agent uses for this run in
+	// place of the engine's own default. Only engines that implement
+	// ModelSelector honour it; callers must check that before setting it.
+	Model string `json:"model,omitempty"`
 	// StreamingEnabled enables streaming output mode (stream-json) even
 	// without a JSON schema. When true, the engine uses --output-format
 	// stream-json and --verbose for richer event data.

@@ -141,9 +141,7 @@ func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) 
 // launchSpec; spec.Task and spec.EngineConfig arrive fully formed.
 func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskrun.TaskRun, error) {
 	tr := spec.TaskRun
-	tr.TicketTitle = spec.Task.Title
-	tr.TicketDescription = spec.Task.Description
-	tr.RepoURL = spec.Task.RepoURL
+	recordTaskOnRun(tr, spec.Task)
 
 	if err := r.prepareSession(ctx, tr.ID); err != nil {
 		return nil, fmt.Errorf("preparing session storage: %w", err)
@@ -204,7 +202,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr.JobName = job.Name
 
 	r.mu.Lock()
-	r.taskRuns[spec.IdempotencyKey] = tr
+	r.trackRun(spec.IdempotencyKey, tr)
 	r.engineChains[spec.IdempotencyKey] = spec.EngineChain
 	tr.EngineChain = spec.EngineChain
 	r.mu.Unlock()

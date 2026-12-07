@@ -2,12 +2,13 @@ package config
 
 import (
 	"fmt"
-	apivalidation "k8s.io/apimachinery/pkg/api/validation"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // validateNonNegativeFloat returns an error if v < 0.
@@ -42,6 +43,50 @@ func validateStorePath(name, path string) error {
 				return fmt.Errorf("%s contains directory traversal component %q", name, "..")
 			}
 		}
+	}
+	return nil
+}
+
+// validateCallbacks refuses negative limits, allowed hosts that are not bare
+// host names, which would never match a callback URL's host, and allowed hosts
+// without a signing secret, which would never be sent a callback.
+func validateCallbacks(cb CallbacksConfig) error {
+	limits := []struct {
+		name  string
+		value int
+	}{
+		{"callbacks.max_attempts", cb.MaxAttempts},
+		{"callbacks.max_findings_bytes", cb.MaxFindingsBytes},
+		{"callbacks.request_timeout_seconds", cb.RequestTimeoutSeconds},
+	}
+	for _, l := range limits {
+		if l.value < 0 {
+			return fmt.Errorf("%s must not be negative, got %d", l.name, l.value)
+		}
+	}
+	for _, host := range cb.AllowedHosts {
+		if strings.TrimSpace(host) == "" || strings.ContainsAny(host, "/:@ ") {
+			return fmt.Errorf("callbacks.allowed_hosts entry %q must be a bare host name, without scheme, port or path", host)
+		}
+	}
+	if cb.SigningSecretKey != "" && cb.SigningSecret == "" {
+		return fmt.Errorf("callbacks.signing_secret_key is set but callbacks.signing_secret is not")
+	}
+	return validateCallbacksComplete(cb)
+}
+
+// validateCallbacksComplete refuses callbacks that are only half configured.
+// A callback needs both a signing secret and an allowed host, so with only
+// one of them every callback would be refused, which an operator who asked
+// for callbacks would easily miss. Setting neither turns callbacks off.
+func validateCallbacksComplete(cb CallbacksConfig) error {
+	hasSecret := cb.SigningSecret != ""
+	hasHosts := len(cb.AllowedHosts) > 0
+	if hasHosts && !hasSecret {
+		return fmt.Errorf("callbacks.allowed_hosts is set but callbacks.signing_secret is not")
+	}
+	if hasSecret && !hasHosts {
+		return fmt.Errorf("callbacks.signing_secret is set but callbacks.allowed_hosts is empty")
 	}
 	return nil
 }
@@ -110,9 +155,9 @@ func validateClaudeCodeNotBedrock(cc *ClaudeCodeEngineConfig) error {
 
 // validateOnlyClaudeCodeEngine refuses every setting that could give a task
 // to an engine other than Claude Code: the default, the fallback chain, the
-// tournament judge, the incident triage engine, and any other engine's block,
-// since a registered engine can be chosen by a ticket label, by routing or as
-// a tournament candidate.
+// tournament judge, the incident triage engine, the engines review tasks may
+// ask for, and any other engine's block, since a registered engine can be
+// chosen by a ticket label, by routing or as a tournament candidate.
 func validateOnlyClaudeCodeEngine(c *Config) error {
 	if d := c.Engines.Default; d != "" && d != claudeCodeEngine {
 		return otherEngineError("engines.default")
@@ -128,6 +173,11 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 	}
 	if e := c.IncidentTriage.Engine; e != "" && e != claudeCodeEngine {
 		return otherEngineError("incident_triage.engine")
+	}
+	for i, name := range c.ReviewTasks.AllowedEngines {
+		if c.ReviewTasks.Enabled && name != claudeCodeEngine {
+			return otherEngineError(fmt.Sprintf("review_tasks.allowed_engines[%d]", i))
+		}
 	}
 	blocks := []struct {
 		field string
@@ -191,6 +241,14 @@ func (c *Config) Validate() error {
 		if err := validateFraction("memory.prune_threshold", c.Memory.PruneThreshold); err != nil {
 			return err
 		}
+	}
+
+	if err := validateCallbacks(c.Callbacks); err != nil {
+		return err
+	}
+
+	if err := validateReviewTasks(c); err != nil {
+		return err
 	}
 
 	if c.CompetitiveExecution.DefaultCandidates != 0 && c.CompetitiveExecution.DefaultCandidates < 2 {
@@ -293,6 +351,11 @@ func (c *Config) Validate() error {
 		trimClaudeCodeModelSettings(cc)
 		if err := validateClaudeCodeBedrock(cc); err != nil {
 			return err
+		}
+		if cc.Auth.Method == AuthMethodBedrock && c.ReviewTasks.Enabled {
+			if err := validateReviewTasksBedrock(c); err != nil {
+				return err
+			}
 		}
 		if cc.Auth.Method == AuthMethodBedrock && !cc.Auth.AllowOtherEngines {
 			if err := validateOnlyClaudeCodeEngine(c); err != nil {

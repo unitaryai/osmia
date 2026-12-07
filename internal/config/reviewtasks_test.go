@@ -138,6 +138,12 @@ func TestValidate_ReviewTasksOnBedrock(t *testing.T) {
 			},
 			wantErr: "review_tasks.allowed_engines[1] lets an engine other than",
 		},
+		{
+			name: "disabled with other engines and models",
+			change: func(c *Config) {
+				c.ReviewTasks.Enabled = false
+			},
+		},
 	}
 
 	for _, tt := range tests {

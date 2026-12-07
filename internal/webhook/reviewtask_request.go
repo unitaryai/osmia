@@ -23,6 +23,11 @@ const (
 	maxReviewCallbackLength  = 2048
 	maxReviewLabels          = 20
 	maxReviewLabelLength     = 100
+	// maxReviewPromptBytes bounds the prompt. An engine may pass the prompt,
+	// with its own instructions around it, to the agent as one command-line
+	// argument, and Linux limits a single argument to 128 KiB; half that
+	// leaves room for the rest, so an accepted task never fails to start.
+	maxReviewPromptBytes = 64 << 10
 )
 
 // reviewRequestIDPattern is the character set of a request ID: it is logged
@@ -144,6 +149,9 @@ func (b *reviewTaskBody) validateText() error {
 	}
 	if !utf8.ValidString(b.Prompt) {
 		return fmt.Errorf("prompt must be valid UTF-8")
+	}
+	if len(b.Prompt) > maxReviewPromptBytes {
+		return fmt.Errorf("prompt must be at most %d bytes", maxReviewPromptBytes)
 	}
 	if utf8.RuneCountInString(b.Title) > maxReviewTitleLength {
 		return fmt.Errorf("title must be at most %d characters", maxReviewTitleLength)

@@ -135,7 +135,9 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	}
 
-	if _, cached := r.ticketCache[tr.TicketID]; !cached {
+	// Only a run that works on a ticket stands in for one in the ticket
+	// cache; any other run's TicketID is an ID of its own.
+	if _, cached := r.ticketCache[tr.TicketID]; !cached && r.hasTicketLifecycle(tr) {
 		r.ticketCache[tr.TicketID] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,

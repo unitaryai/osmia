@@ -36,7 +36,8 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 // the ticket as last polled, and otherwise from the copy recorded on the run
 // at launch, which is all a controller has after a restart empties the
 // cache. The ticket URL is not recorded on the run, so it is only set from
-// the cache. Callers must not hold r.mu.
+// the cache. A run whose use case has no ticket lifecycle never reads the
+// cache. Callers must not hold r.mu.
 func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -53,6 +54,13 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		ExecutionMode: tr.ExecutionMode,
 		CheckoutRef:   tr.CheckoutRef,
 		CallbackURL:   tr.CallbackURL,
+	}
+	// Only a run that works on a ticket reads the ticket cache. Any other
+	// run's TicketID is an ID of its own, such as a review task's request
+	// ID, which a ticket may happen to share, so its task comes only from
+	// what was recorded on it.
+	if !r.hasTicketLifecycle(tr) {
+		return task
 	}
 	if cached, ok := r.ticketCache[tr.TicketID]; ok {
 		task.Title = cached.Title

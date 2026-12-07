@@ -16,7 +16,8 @@ started by `SubmitReviewTask` in `internal/controller/review.go`.
 The endpoint is served by the [webhook server](webhooks.md), next to the
 `/webhooks/*` routes, because that is the server an external system can
 already reach. It is off by default: when `review_tasks.enabled` is not
-`true`, the route does not exist and answers `404`.
+`true`, the route does not exist, and the webhook server answers `404`
+with a plain-text body.
 
 Review tasks send their results through [callbacks](callbacks.md), so
 callbacks must be configured too. A minimal configuration:
@@ -94,7 +95,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `guardrails.allowed_repos` when that list is set. |
 | `checkout_ref` | string | Yes | The commit or ref to review: a full 40- or 64-character commit ID, a branch name, or a ref such as `refs/merge-requests/12/head`. Abbreviated commit IDs cannot be fetched and are refused. |
 | `title` | string | No | A short title for the task, at most 256 characters. Defaults to `Review <checkout_ref>`. |
-| `prompt` | string | Yes | The review instructions. They become the task's description. |
+| `prompt` | string | Yes | The review instructions, at most 64 KiB. They become the task's description. |
 | `engine` | string | No | The engine to run. Must be in `review_tasks.allowed_engines` and registered with the controller. Defaults to `review_tasks.default_engine`. |
 | `model` | string | No | The model to run, for this task only. Must be in `review_tasks.allowed_models`, and the engine must support choosing a model (currently `claude-code`). Defaults to the engine's own. |
 | `context_repos` | array | No | Reserved for additional repositories to give the agent as context. Not supported yet: it must be empty or omitted. |
@@ -186,7 +187,9 @@ curl -sS -X POST "https://osmia.example.com/api/v1/review-tasks" \
 
 ## Responses
 
-Every response body is JSON.
+When the endpoint is enabled, every response it sends has a JSON body. The
+`404` and `405` answers come from the webhook server's router before the
+endpoint is reached, so their bodies are plain text.
 
 | Status | Body | Meaning |
 |---|---|---|
@@ -194,11 +197,13 @@ Every response body is JSON.
 | `200 OK` | `{"task_run_id": "...", "status": "duplicate"}` | A run for the same `request_id` is still in progress; no new run was started. `task_run_id` is that run. |
 | `400 Bad Request` | `{"error": "..."}` | The task can never be accepted as sent: a field is missing, malformed or unknown, `context_repos` is not empty, the prompt or labels request a secret, or the repository, engine, model, checkout ref or callback URL is not allowed. Do not retry it unchanged. |
 | `401 Unauthorized` | `{"error": "..."}` | A signature or timestamp header is missing or malformed, the timestamp is outside the replay window, or the signature does not match. |
-| `404 Not Found` | | Review tasks are not enabled. |
+| `404 Not Found` | Plain text | Review tasks are not enabled. |
+| `405 Method Not Allowed` | Plain text | The request used a method other than `POST`. |
 | `413 Content Too Large` | `{"error": "..."}` | The body is larger than 1 MiB. |
 | `415 Unsupported Media Type` | `{"error": "..."}` | `Content-Type` is not `application/json`. |
 | `429 Too Many Requests` | `{"error": "..."}` | The controller is already running `guardrails.max_concurrent_jobs` jobs (5 when unset). Retry after the number of seconds in the `Retry-After` header. Nothing is queued. |
 | `500 Internal Server Error` | `{"error": "internal error"}` | The run could not be started, for example because its Job could not be created. It is safe to retry with the same `request_id`. |
+| `503 Service Unavailable` | `{"error": "..."}` | The controller has just started and is still adopting the Jobs a previous process left running, so it cannot yet count how many are active. Retry after the number of seconds in the `Retry-After` header. |
 
 Error messages never contain the signing secret, the signature or the
 callback URL's path or query.
@@ -228,7 +233,10 @@ The run is a `read_only` run (see
 the repository, checks out `checkout_ref` without creating a branch, and
 reports in `result.json`. It never branches, commits, pushes or opens a merge
 request. A failed attempt is retried like any other run, with the same
-checkout ref, prompt, model and callback URL.
+checkout ref, prompt and callback URL. A retry on the same engine keeps the
+task's model; when the run falls back to another engine, that engine runs
+with its own default model, since a model name only means something to the
+engine it was chosen for.
 
 No ticketing backend is involved: the run is never marked in progress,
 complete or failed on a ticket, sends no ticket notifications, is not held at

@@ -28,6 +28,10 @@ const maxReviewTaskBodyBytes = 1 << 20
 // reviewTaskRetryAfterSeconds is the Retry-After sent with a 429 answer.
 const reviewTaskRetryAfterSeconds = 60
 
+// reviewTaskNotReadyRetryAfterSeconds is the Retry-After sent with a 503
+// answer while the controller is still recovering running jobs.
+const reviewTaskNotReadyRetryAfterSeconds = 30
+
 // Errors a ReviewTaskHandler wraps to choose the HTTP status of its answer.
 // The wrapping error's message is sent to the caller, so it must never
 // carry a secret or a callback URL.
@@ -39,6 +43,12 @@ var (
 	// controller is running as many jobs as it may. It is answered with 429
 	// and a Retry-After header.
 	ErrReviewTaskAtCapacity = errors.New("at the concurrent job limit")
+
+	// ErrReviewTaskNotReady marks a review task refused because the
+	// controller has not finished recovering the jobs a previous process
+	// left running, so it cannot yet tell whether it has capacity. It is
+	// answered with 503 and a Retry-After header.
+	ErrReviewTaskNotReady = errors.New("the controller is still starting up")
 )
 
 // ReviewTaskRequest is a review task as submitted. Its fields have passed
@@ -196,6 +206,11 @@ func (s *Server) writeReviewTaskError(w http.ResponseWriter, requestID string, e
 			slog.String("request_id", requestID))
 		w.Header().Set("Retry-After", strconv.Itoa(reviewTaskRetryAfterSeconds))
 		writeJSONError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, ErrReviewTaskNotReady):
+		s.logger.Info("review task refused: controller still recovering running jobs",
+			slog.String("request_id", requestID))
+		w.Header().Set("Retry-After", strconv.Itoa(reviewTaskNotReadyRetryAfterSeconds))
+		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		s.logger.Error("failed to start review task",
 			slog.String("request_id", requestID),

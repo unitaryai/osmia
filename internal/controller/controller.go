@@ -210,10 +210,17 @@ type Reconciler struct {
 	// resumed. Only the reconcile loop reads or writes it.
 	callbacksResumed bool
 
-	// reviewSubmitMu serialises SubmitReviewTask, so that two review tasks
-	// can neither both pass the capacity check nor both start a run for
-	// the same request ID.
-	reviewSubmitMu sync.Mutex
+	// admissionMu serialises admitting new work against the concurrent job
+	// limit: SubmitReviewTask, and each ticket launch in reconcileOnce. Each
+	// holds it from its capacity check until the run it starts is tracked,
+	// so two launches can never both pass the check for the last slot, and
+	// two review tasks can never both start a run for the same request ID.
+	admissionMu sync.Mutex
+
+	// jobsRecovered reports whether the agent Jobs left running by a
+	// previous process have all been re-adopted. Until then the active job
+	// count can undercount them, so SubmitReviewTask refuses new work.
+	jobsRecovered atomic.Bool
 }
 
 // ReconcilerOption configures the Reconciler.
@@ -579,6 +586,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	// stopped, so their results are collected. Retried on later ticks if a
 	// store or API error stopped it finishing.
 	jobsRecovered := r.restoreRunningJobs(ctx)
+	r.jobsRecovered.Store(jobsRecovered)
 
 	// Send the callbacks of runs that ended before the previous process
 	// stopped, but whose callback it never finished. Retried on later ticks
@@ -613,6 +621,7 @@ func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 
 	if !jobsRecovered {
 		jobsRecovered = r.restoreRunningJobs(ctx)
+		r.jobsRecovered.Store(jobsRecovered)
 	}
 	if !jobsRecovered {
 		r.checkRunningJobs(ctx)
@@ -674,21 +683,38 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	r.logger.InfoContext(ctx, "polled ready tickets", "count", len(tickets))
 
 	for _, ticket := range tickets {
-		if activeCount >= maxConcurrent {
+		if !r.admitTicket(ctx, ticket) {
 			break
 		}
-
-		if err := r.ProcessTicket(ctx, ticket); err != nil {
-			r.logger.ErrorContext(ctx, "failed to process ticket",
-				"ticket_id", ticket.ID,
-				"error", err,
-			)
-			continue
-		}
-		activeCount++
 	}
 
 	return nil
+}
+
+// admitTicket processes ticket if the controller is below its concurrent
+// job limit, and reports whether it was. The limit is checked again, with
+// a fresh count, under admissionMu, which is held until the ticket's run is
+// tracked: a review task submitted while the tickets were being polled may
+// have taken a slot, and must not be able to take one between this check
+// and the launch.
+func (r *Reconciler) admitTicket(ctx context.Context, ticket ticketing.Ticket) bool {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
+	if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); active >= limit {
+		r.logger.InfoContext(ctx, "at concurrent job limit, leaving remaining tickets for a later poll",
+			"active", active,
+			"max", limit,
+		)
+		return false
+	}
+	if err := r.ProcessTicket(ctx, ticket); err != nil {
+		r.logger.ErrorContext(ctx, "failed to process ticket",
+			"ticket_id", ticket.ID,
+			"error", err,
+		)
+	}
+	return true
 }
 
 // ProcessTicket handles a single ticket: validates guard rails, creates

@@ -98,6 +98,7 @@ func newReviewHarness(t *testing.T, cfg *config.Config, opts ...ReconcilerOption
 		WithCallbackHandler(testCallbackHandler(callbackSecret)),
 	}
 	h.r = NewReconciler(cfg, testLogger(), append(base, opts...)...)
+	h.r.jobsRecovered.Store(true)
 
 	srv, err := webhook.NewServer(testLogger(), nil, webhook.WithReviewTasks(webhook.ReviewTaskConfig{
 		Secret:       []byte(reviewSigningSecret),

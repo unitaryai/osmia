@@ -175,7 +175,7 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 		return otherEngineError("incident_triage.engine")
 	}
 	for i, name := range c.ReviewTasks.AllowedEngines {
-		if name != claudeCodeEngine {
+		if c.ReviewTasks.Enabled && name != claudeCodeEngine {
 			return otherEngineError(fmt.Sprintf("review_tasks.allowed_engines[%d]", i))
 		}
 	}
@@ -343,7 +343,7 @@ func (c *Config) Validate() error {
 		if err := validateClaudeCodeBedrock(cc); err != nil {
 			return err
 		}
-		if cc.Auth.Method == AuthMethodBedrock {
+		if cc.Auth.Method == AuthMethodBedrock && c.ReviewTasks.Enabled {
 			if err := validateReviewTasksBedrock(c); err != nil {
 				return err
 			}

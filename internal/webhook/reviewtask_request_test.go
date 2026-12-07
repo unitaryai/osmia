@@ -76,6 +76,7 @@ func TestParseReviewTaskRequestRejectsInvalidTask(t *testing.T) {
 		{name: "missing checkout_ref", change: func(f map[string]any) { delete(f, "checkout_ref") }, wantErr: "checkout_ref is required"},
 		{name: "missing prompt", change: func(f map[string]any) { delete(f, "prompt") }, wantErr: "prompt is required"},
 		{name: "blank prompt", change: func(f map[string]any) { f["prompt"] = "  \n" }, wantErr: "prompt is required"},
+		{name: "prompt too long", change: func(f map[string]any) { f["prompt"] = strings.Repeat("p", 64<<10+1) }, wantErr: "prompt must be at most 65536 bytes"},
 		{name: "title too long", change: func(f map[string]any) { f["title"] = strings.Repeat("t", 257) }, wantErr: "title must be at most"},
 		{name: "title with a newline", change: func(f map[string]any) { f["title"] = "a\nb" }, wantErr: "title must not contain control characters"},
 		{name: "engine with whitespace", change: func(f map[string]any) { f["engine"] = "claude code" }, wantErr: "engine must be"},

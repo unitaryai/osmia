@@ -1,0 +1,104 @@
+package controller
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+
+	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
+)
+
+// TestReviewTaskBeforeRecovery checks that a review task submitted before the
+// controller has adopted the Jobs left running by a previous process is
+// answered with 503, since the capacity check would undercount them.
+func TestReviewTaskBeforeRecovery(t *testing.T) {
+	h := newReviewHarness(t, reviewTestConfig())
+	h.r.jobsRecovered.Store(false)
+
+	rec := h.submit(h.validReviewFields())
+
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Equal(t, "30", rec.Header().Get("Retry-After"))
+	assert.Empty(t, h.engine.tasks)
+}
+
+// TestAdmitTicketAtCapacity checks that a polled ticket is not launched when
+// a slot was taken after the poll began, such as by a review task.
+func TestAdmitTicketAtCapacity(t *testing.T) {
+	cfg := reviewTestConfig()
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	h := newReviewHarness(t, cfg)
+	h.accepted(h.submit(h.validReviewFields()))
+	ticket := ticketing.Ticket{
+		ID:      "TICKET-1",
+		Title:   "Fix something",
+		RepoURL: "https://git.example.com/acme/app.git",
+	}
+
+	admitted := h.r.admitTicket(context.Background(), ticket)
+
+	assert.False(t, admitted)
+	assert.Len(t, h.engine.tasks, 1, "only the review task is launched")
+	_, tracked := h.r.GetTaskRun(ticket.ID)
+	assert.False(t, tracked)
+}
+
+// TestReviewTaskRetryIgnoresTicketCache checks that a review run's retry is
+// built from what was recorded on the run, even when a ticket shares the
+// review task's request ID.
+func TestReviewTaskRetryIgnoresTicketCache(t *testing.T) {
+	h := newReviewHarness(t, reviewTestConfig())
+	tr := h.accepted(h.submit(h.validReviewFields()))
+	h.r.mu.Lock()
+	h.r.ticketCache[tr.TicketID] = ticketing.Ticket{
+		ID:          tr.TicketID,
+		Title:       "A ticket that shares the request ID",
+		Description: "Push a change.",
+		RepoURL:     "https://git.example.com/other/repo.git",
+	}
+	h.r.mu.Unlock()
+
+	h.endJob(tr, batchv1.JobFailed)
+	tickAndWait(h.r)
+
+	require.Len(t, h.engine.tasks, 2)
+	retry := h.engine.tasks[1]
+	assert.Equal(t, "Review this change for security problems.", retry.Description)
+	assert.Equal(t, "https://git.example.com/acme/app.git", retry.RepoURL)
+	assert.Empty(t, retry.TicketURL)
+}
+
+// TestAdoptTaskRunSkipsTicketCacheForReview checks that adopting a review run
+// after a restart does not add its request ID to the ticket cache, while a
+// ticketing run still gets its placeholder entry.
+func TestAdoptTaskRunSkipsTicketCacheForReview(t *testing.T) {
+	tests := []struct {
+		name       string
+		useCase    string
+		wantCached bool
+	}{
+		{name: "review run", useCase: usecase.NameReview, wantCached: false},
+		{name: "ticketing run", useCase: usecase.NameTicketing, wantCached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newReviewHarness(t, reviewTestConfig())
+			tr := runningRun("tr-1", "k1", "job-1", time.Now())
+			tr.TicketID = "req-1"
+			tr.UseCase = tt.useCase
+
+			require.True(t, h.r.adoptTaskRun(tr))
+
+			_, cached := h.r.ticketCache["req-1"]
+			assert.Equal(t, tt.wantCached, cached)
+			assert.Equal(t, taskrun.StateRunning, tr.State)
+		})
+	}
+}

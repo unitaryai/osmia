@@ -55,8 +55,8 @@ var _ webhook.ReviewTaskHandler = (*Reconciler)(nil)
 // neither both pass the capacity check nor both start a run for the same
 // request ID.
 func (r *Reconciler) SubmitReviewTask(ctx context.Context, req webhook.ReviewTaskRequest) (webhook.ReviewTaskResult, error) {
-	r.reviewSubmitMu.Lock()
-	defer r.reviewSubmitMu.Unlock()
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
 
 	idempotencyKey := reviewIdempotencyPrefix + req.RequestID
 	if existingID, ok := r.unfinishedRunID(idempotencyKey); ok {
@@ -76,6 +76,11 @@ func (r *Reconciler) SubmitReviewTask(ctx context.Context, req webhook.ReviewTas
 		return webhook.ReviewTaskResult{}, err
 	}
 
+	// Until the Jobs a previous process left running are re-adopted, the
+	// active count can miss them, so the capacity check cannot be trusted.
+	if !r.jobsRecovered.Load() {
+		return webhook.ReviewTaskResult{}, webhook.ErrReviewTaskNotReady
+	}
 	if r.activeJobCount() >= r.maxConcurrentJobs() {
 		return webhook.ReviewTaskResult{}, webhook.ErrReviewTaskAtCapacity
 	}

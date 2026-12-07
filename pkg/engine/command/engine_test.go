@@ -76,3 +76,13 @@ func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {
 	assert.Empty(t, spec.SecretEnv)
 	assert.Equal(t, 60, spec.ActiveDeadlineSeconds)
 }
+
+func TestBuildExecutionSpecRejectsReadOnly(t *testing.T) {
+	eng := command.New(command.Config{Image: "tool:v1", Command: []string{"tool"}})
+	spec, err := eng.BuildExecutionSpec(engine.Task{
+		RepoURL:       "https://gitlab.com/team/repo",
+		ExecutionMode: engine.ModeReadOnly,
+	}, engine.EngineConfig{})
+	require.ErrorContains(t, err, "read_only")
+	assert.Nil(t, spec)
+}

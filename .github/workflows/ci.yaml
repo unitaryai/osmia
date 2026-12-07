@@ -27,9 +27,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bufbuild/buf-setup-action@v1
+      # setup_only installs buf without the action's default lint, format,
+      # breaking and BSR push steps; the lint step below runs buf itself. The
+      # action authenticates its GitHub API calls with the job token, so the
+      # shared runner IP's anonymous rate limit no longer fails the install.
+      - uses: bufbuild/buf-action@v1
         with:
-          version: latest
+          setup_only: true
+          # renovate: datasource=github-releases depName=bufbuild/buf
+          version: "1.75.0"
       - name: Lint protobuf definitions
         run: buf lint proto/
 

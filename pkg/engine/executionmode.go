@@ -155,8 +155,9 @@ func (t Task) validateCheckoutRef() error {
 		return fmt.Errorf("checkout ref %q is not a plain git ref", ref)
 	}
 	if isAbbreviatedCommitID(ref) {
-		return fmt.Errorf("checkout ref %q looks like an abbreviated commit ID; "+
-			"use the full %d- or %d-character object ID", ref, sha1HexLength, sha256HexLength)
+		return fmt.Errorf("checkout ref %q looks like an abbreviated commit ID; use the full "+
+			"%d- or %d-character object ID, or refs/heads/%s for a branch of that name",
+			ref, sha1HexLength, sha256HexLength, ref)
 	}
 	return nil
 }
@@ -177,7 +178,9 @@ func isValidGitRefName(ref string) bool {
 }
 
 // isAbbreviatedCommitID reports whether ref looks like a commit ID that is too
-// short to fetch from a remote.
+// short to fetch from a remote. A bare hex name is ambiguous, so a branch
+// such as "deadbeef" must be given as refs/heads/deadbeef; the '/' keeps a
+// full ref from matching.
 func isAbbreviatedCommitID(ref string) bool {
 	if len(ref) < minAbbrevLength || !hexPattern.MatchString(ref) {
 		return false

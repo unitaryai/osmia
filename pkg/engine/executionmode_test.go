@@ -93,9 +93,21 @@ func TestResolveExecutionMode(t *testing.T) {
 			want: ModeReadOnly,
 		},
 		{
-			name:    "read_only rejects an abbreviated commit ID",
-			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "3f2a9c1e"},
-			wantErr: `checkout ref "3f2a9c1e" looks like an abbreviated commit ID; use the full 40- or 64-character object ID`,
+			name: "read_only rejects an abbreviated commit ID",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "3f2a9c1e"},
+			wantErr: `checkout ref "3f2a9c1e" looks like an abbreviated commit ID; use the full ` +
+				`40- or 64-character object ID, or refs/heads/3f2a9c1e for a branch of that name`,
+		},
+		{
+			name: "read_only rejects a bare branch name that looks like an abbreviated commit ID",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "deadbeef"},
+			wantErr: `checkout ref "deadbeef" looks like an abbreviated commit ID; use the full ` +
+				`40- or 64-character object ID, or refs/heads/deadbeef for a branch of that name`,
+		},
+		{
+			name: "read_only with a hex-looking branch given as a full ref",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "refs/heads/deadbeef"},
+			want: ModeReadOnly,
 		},
 		{
 			name:    "read_only requires a repository",

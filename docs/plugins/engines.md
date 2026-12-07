@@ -51,6 +51,8 @@ type Task struct {
     MemoryContext   string            // Prior-knowledge injected from episodic memory.
     PriorBranchName string            // Git branch from a previous attempt (git-based continuation).
     SessionID       string            // Claude Code session ID for --resume (session-persistence continuation).
+    ExecutionMode   ExecutionMode     // clone_push_mr, read_only or api_read; inferred from RepoURL when empty.
+    CheckoutRef     string            // Git ref a read_only task inspects (e.g. refs/merge-requests/12/head).
 }
 ```
 
@@ -62,6 +64,25 @@ type Task struct {
 | `SessionID` | Session persistence (opt-in) | Controller, on retry jobs only | `--resume <id>` restores the full conversation; the `## Continuation` prompt section is suppressed |
 
 On first attempts, the controller does not set either field. When session persistence is enabled, the engine itself derives a deterministic session ID from `TaskRunID` and launches Claude Code with `--session-id <id>`. On subsequent retries the controller passes the known session ID via `SessionID`, and the engine switches to `--resume <id>` to continue the prior conversation.
+
+#### Execution modes
+
+`Task.ExecutionMode` says how the agent treats the repository. Every built-in engine reads it through `Task.ResolveExecutionMode()`, which also rejects a task that does not fit its mode (an unknown mode, a missing `RepoURL`, or a `CheckoutRef` that is not a plain git ref).
+
+| Mode | What the agent does | Selected when |
+|---|---|---|
+| `clone_push_mr` | Clones the repository, branches, commits, pushes and opens a merge request | `ExecutionMode` is empty and `RepoURL` is set (the ticketing default), or set explicitly |
+| `read_only` | Clones the repository and checks out `CheckoutRef` detached, then reports in `result.json`. It never branches, commits, pushes or opens a merge request | Set explicitly; requires `RepoURL` |
+| `api_read` | Works in `/workspace` with no checkout and only calls SCM or ticketing APIs (incident triage) | `ExecutionMode` is empty and `RepoURL` is empty, or set explicitly |
+
+Leaving `ExecutionMode` empty keeps the prompts and specs every engine produced before modes existed. An explicitly set mode is passed to the agent container as `OSMIA_EXECUTION_MODE`, after the engine configuration's own environment so it cannot be overridden.
+
+How each engine enforces `read_only`:
+
+- **All engines**: the prompt's instructions are replaced by the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.
+- **Claude Code**: the job spec also denies `git push`, `git commit`, `git checkout -b`, `git switch -c`, `glab mr create` and `gh pr create` through `--disallowedTools`, after any configured `tool_blacklist`. These rules match by command prefix, so they stop the usual spellings rather than every one.
+
+The agent still clones with whatever SCM token the deployment injects. For a guarantee that does not depend on the agent, give `read_only` work a token with read-only scope.
 
 ### EngineConfig
 

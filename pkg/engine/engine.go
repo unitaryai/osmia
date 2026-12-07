@@ -98,6 +98,14 @@ type Task struct {
 	// Code session via --resume. Set by the controller on retry jobs when
 	// session persistence is enabled.
 	SessionID string `json:"session_id,omitempty"`
+	// ExecutionMode, when non-empty, chooses how the agent treats the
+	// repository (see ExecutionMode). When empty, engines infer it from
+	// RepoURL; use ResolveExecutionMode rather than reading it directly.
+	ExecutionMode ExecutionMode `json:"execution_mode,omitempty"`
+	// CheckoutRef is the git ref a read_only task inspects, for example a
+	// merge request's source branch or refs/merge-requests/12/head. Empty
+	// means the repository's default branch. Ignored in other modes.
+	CheckoutRef string `json:"checkout_ref,omitempty"`
 }
 
 // EngineConfig holds engine-specific configuration.

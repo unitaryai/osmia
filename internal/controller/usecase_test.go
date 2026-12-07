@@ -13,6 +13,7 @@ import (
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 func TestUseCaseFor(t *testing.T) {
@@ -55,7 +56,7 @@ func TestNewUseCaseRegistry(t *testing.T) {
 
 	ticketing, ok := reg.Get(usecase.NameTicketing)
 	assert.True(t, ok)
-	assert.Equal(t, usecase.ModeClonePushMR, ticketing.ExecutionMode)
+	assert.Equal(t, engine.ModeClonePushMR, ticketing.ExecutionMode)
 	assert.Equal(t, usecase.Gates{
 		ApprovalGates:   true,
 		CostEstimation:  true,
@@ -70,7 +71,7 @@ func TestNewUseCaseRegistry(t *testing.T) {
 
 	incident, ok := reg.Get(usecase.NameIncidentTriage)
 	assert.True(t, ok)
-	assert.Equal(t, usecase.ModeAPIRead, incident.ExecutionMode)
+	assert.Equal(t, engine.ModeAPIRead, incident.ExecutionMode)
 	assert.Equal(t, usecase.Gates{}, incident.Gates)
 }
 

@@ -1,6 +1,11 @@
 # Design: Use-Case Abstraction and Shadow Mode
 
-Status: proposed, no code changes yet.
+Status: partially implemented. `internal/usecase` holds the `Definition`
+registry and `TaskRun.UseCase` tagging; the execution-mode taxonomy of
+section 5 is implemented in `pkg/engine` (`engine.ExecutionMode`,
+`Task.ExecutionMode`, `Task.ResolveExecutionMode`), and every built-in
+engine honours `read_only`. Gate and result-handler dispatch, and shadow
+mode, are not yet implemented.
 Owner: controller team.
 Related: [roadmap item 24](../roadmap.md#24-non-standard-task-types-analysis-reporting-review).
 
@@ -186,8 +191,11 @@ satisfy roadmap item 24.
 Roadmap item 24 already names the three modes needed:
 
 - `clone_push_mr`: today's default. Clone, branch, commit, push, open an MR.
-- `read_only`: no git clone; the agent works against a live checkout or
-  read-only mirror, or does not touch a repository filesystem at all.
+- `read_only`: the agent checks out the repository read-only (for a
+  merge request review, its head ref, detached) and never branches,
+  commits, pushes, or opens an MR. As implemented, the agent clones the
+  repository itself; mounting a pre-cloned, read-only checkout instead is a
+  later change that keeps the same mode.
 - `api_read`: no workspace, no clone; the agent only calls SCM/ticketing
   APIs (for example, "list open MRs needing review").
 
@@ -225,14 +233,19 @@ func effectiveMode(task engine.Task, def *Definition) ExecutionMode {
 }
 ```
 
-Each engine's `BuildPrompt` and `BuildExecutionSpec` would eventually branch
-on `effectiveMode()` instead of `task.RepoURL != ""` directly, but the
-inferred default for existing callers does not change, so this can land
-without touching every engine implementation in the same PR. This taxonomy
-should be coordinated with any parallel engine-parity work on the prompt
-contract (for example Codex/Aider `BuildPrompt` equivalents), since
-`read_only` and `api_read` prompts need equivalent treatment in every
-engine, not only claude-code.
+Implementation note: the helper landed as `Task.ResolveExecutionMode()` in
+`pkg/engine`, not in `internal/usecase`, because public engine packages
+cannot import `internal/` and are the code that branches on the mode. It
+infers `api_read` for an empty `RepoURL`, settling the open choice in the
+sketch above. A use case's mode is meant to reach engines by being copied
+onto `engine.Task.ExecutionMode` when the task is built; no controller path
+does that yet, so today only a caller that sets the field explicitly gets
+`read_only`. Every built-in engine's `BuildPrompt` and `BuildExecutionSpec`
+now branch on the resolved mode instead of `task.RepoURL != ""` directly,
+and the inferred default leaves existing callers' prompts and specs
+unchanged. Retry, fallback, and continuation paths in the controller
+rebuild `engine.Task` from the ticket, so they must carry `ExecutionMode`
+and `CheckoutRef` forward before any use case dispatches `read_only` work.
 
 ## 6. Result-handler taxonomy
 

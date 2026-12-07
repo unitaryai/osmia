@@ -6,8 +6,10 @@
 //
 // This package currently implements only the subset of the design doc's
 // section 4 model needed to register descriptors and tag TaskRuns with
-// their use case: ExecutionMode, Gates, the ResultHandler interface, and
-// a minimal Definition holding Name/ExecutionMode/Gates/Results. It is
+// their use case: Gates, the ResultHandler interface, and a minimal
+// Definition holding Name/ExecutionMode/Gates/Results. The execution-mode
+// taxonomy itself lives in pkg/engine as engine.ExecutionMode, because
+// engines branch on it when building prompts and execution specs. It is
 // intentionally inert: nothing in the controller consumes a Definition's
 // Gates or Results yet, and ResultHandler has no implementation. The
 // function-valued hooks from the design doc's fuller Definition shape
@@ -23,28 +25,6 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
-)
-
-// ExecutionMode names the shape of a use case's execution: whether it
-// clones a repository and opens a merge request, works read-only against
-// existing state, or only calls SCM/ticketing APIs. See section 5 of
-// docs/designs/use-case-abstraction.md for the full taxonomy. The
-// engine.Task field that lets this vary per task instance, rather than
-// per use case, is not added in this PR; today the mode lives only on
-// Definition.
-type ExecutionMode string
-
-const (
-	// ModeClonePushMR clones a repository, branches, commits, pushes, and
-	// opens a merge request. This is today's ticketing default.
-	ModeClonePushMR ExecutionMode = "clone_push_mr"
-	// ModeReadOnly works against a live checkout or read-only mirror, or
-	// does not touch a repository filesystem at all, without opening a
-	// merge request.
-	ModeReadOnly ExecutionMode = "read_only"
-	// ModeAPIRead has no workspace and no clone: the agent only calls
-	// SCM/ticketing APIs. This is incident triage's mode today.
-	ModeAPIRead ExecutionMode = "api_read"
 )
 
 // Gates is a boolean set describing which optional pipeline steps a use
@@ -104,8 +84,8 @@ type Definition struct {
 	// key and as the value persisted in TaskRun.UseCase.
 	Name string
 	// ExecutionMode is the execution-mode taxonomy value for this use
-	// case (see ExecutionMode).
-	ExecutionMode ExecutionMode
+	// case (see engine.ExecutionMode).
+	ExecutionMode engine.ExecutionMode
 	// Gates records which optional pipeline steps this use case opts
 	// into.
 	Gates Gates

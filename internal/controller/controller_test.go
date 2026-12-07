@@ -1057,7 +1057,7 @@ func TestResolveApproval_Rejection(t *testing.T) {
 		taskRunStore: store,
 	}
 
-	err := r.ResolveApproval(context.Background(), "tr-rej", false, "bob")
+	err := r.ResolveApproval(context.Background(), "tr-rej", false, "reviewer")
 	require.NoError(t, err)
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	assert.Contains(t, tb.markedFailed, "TICKET-REJ")
@@ -1411,7 +1411,7 @@ func TestResolveContinuationApproval_Rejected(t *testing.T) {
 		taskRunStore: store,
 	}
 
-	err := r.ResolveApproval(context.Background(), "tr-cr", false, "bob")
+	err := r.ResolveApproval(context.Background(), "tr-cr", false, "reviewer")
 	require.NoError(t, err)
 
 	assert.Equal(t, taskrun.StateFailed, tr.State)

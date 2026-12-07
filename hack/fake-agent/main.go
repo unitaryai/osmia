@@ -16,18 +16,18 @@ import (
 
 func main() {
 	scenario := os.Getenv("OSMIA_SCENARIO")
-	if line, ok := bobResultLines[scenario]; ok {
+	if line, ok := driverResultLines[scenario]; ok {
 		emit(line)
 		return
 	}
 
 	switch scenario {
-	case "bob_no_result":
+	case "driver_no_result":
 		return
-	case "bob_malformed_result":
+	case "driver_malformed_result":
 		emit(`{"type":"result","success":true,"summary":`)
-	case "bob_published_nonzero":
-		emit(bobResultLines["bob_published"])
+	case "driver_published_nonzero":
+		emit(driverResultLines["driver_published"])
 		os.Exit(1)
 	case "success":
 		runSuccess()
@@ -48,11 +48,11 @@ func main() {
 	}
 }
 
-var bobResultLines = map[string]string{
-	"bob_published":         `{"type":"result","success":true,"summary":"bob fix (abcdef123456)\n\nhttps://gitlab.com/team/repo/-/merge_requests/42","branch_name":"tool/check","merge_request_url":"https://gitlab.com/team/repo/-/merge_requests/42"}`,
-	"bob_shadow_diff":       `{"type":"result","success":true,"shadow":true,"summary":"bob fix (abcdef123456)\n\nSession-reported outcome\n\nFixed the bug.","diff_path":"/workspace/shadow/fix.diff","diff":"diff --git a/fix.txt b/fix.txt\n--- a/fix.txt\n+++ b/fix.txt\n@@ -1 +1 @@\n-before\n+after\n"}`,
-	"bob_shadow_stat":       `{"type":"result","success":true,"shadow":true,"summary":"bob fix (abcdef123456)\n\nSession-reported outcome\n\nFixed the bug.","diff_path":"/workspace/shadow/fix.diff","diff_truncated":true,"diff_stat":" fix.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"}`,
-	"bob_admission_refused": `{"type": "result", "success": false, "summary": "admission_refused"}`,
+var driverResultLines = map[string]string{
+	"driver_published":         `{"type":"result","success":true,"summary":"driver fix (abcdef123456)\n\nhttps://gitlab.com/team/repo/-/merge_requests/42","branch_name":"tool/check","merge_request_url":"https://gitlab.com/team/repo/-/merge_requests/42"}`,
+	"driver_shadow_diff":       `{"type":"result","success":true,"shadow":true,"summary":"driver fix (abcdef123456)\n\nSession-reported outcome\n\nFixed the bug.","diff_path":"/workspace/shadow/fix.diff","diff":"diff --git a/fix.txt b/fix.txt\n--- a/fix.txt\n+++ b/fix.txt\n@@ -1 +1 @@\n-before\n+after\n"}`,
+	"driver_shadow_stat":       `{"type":"result","success":true,"shadow":true,"summary":"driver fix (abcdef123456)\n\nSession-reported outcome\n\nFixed the bug.","diff_path":"/workspace/shadow/fix.diff","diff_truncated":true,"diff_stat":" fix.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"}`,
+	"driver_admission_refused": `{"type": "result", "success": false, "summary": "admission_refused"}`,
 }
 
 func emit(line string) {

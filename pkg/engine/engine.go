@@ -63,9 +63,8 @@ type VolumeMount struct {
 type Task struct {
 	ID       string `json:"id"`
 	TicketID string `json:"ticket_id"`
-	// TaskRunID uniquely identifies this execution attempt. Multiple retries
-	// of the same ticket produce different TaskRunIDs. Used by the session
-	// store to isolate per-run storage paths.
+	// TaskRunID uniquely identifies a task run and stays the same across its retries.
+	// The session store uses it to isolate per-run storage paths.
 	TaskRunID   string `json:"task_run_id,omitempty"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
@@ -103,9 +102,10 @@ type Task struct {
 // Environment returns the task identifiers and repository passed to the pod.
 func (t Task) Environment() map[string]string {
 	return map[string]string{
-		"OSMIA_TASK_ID":   t.ID,
-		"OSMIA_TICKET_ID": t.TicketID,
-		"OSMIA_REPO_URL":  t.RepoURL,
+		"OSMIA_TASK_ID":     t.ID,
+		"OSMIA_TASK_RUN_ID": t.TaskRunID,
+		"OSMIA_TICKET_ID":   t.TicketID,
+		"OSMIA_REPO_URL":    t.RepoURL,
 	}
 }
 

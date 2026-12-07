@@ -159,7 +159,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	}
 
 	cacheKey := ticketCacheKey(tr)
-	if _, cached := r.ticketCache[cacheKey]; !cached {
+	if _, cached := r.ticketCache[cacheKey]; !cached && r.hasTicketLifecycle(tr) {
 		r.ticketCache[cacheKey] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,

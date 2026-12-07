@@ -183,8 +183,7 @@ func (s *Server) handleGeneric(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.handler.HandleWebhookEvent(r.Context(), "generic", []ticketing.Ticket{ticket}); err != nil {
-		s.logger.Error("failed to handle generic webhook event", slog.String("error", err.Error()))
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.writeEventError(w, "generic", err)
 		return
 	}
 

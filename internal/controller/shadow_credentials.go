@@ -100,6 +100,7 @@ func (r *Reconciler) controllerCredentialSecrets() map[string]struct{} {
 		addConfig(channel.Config)
 	}
 	add(cfg.Callbacks.SigningSecret)
+	add(cfg.ReviewTasks.SigningSecret)
 	add(cfg.CodeReview.TokenSecret)
 	add(cfg.IncidentTriage.IncidentIOAPIKeySecret)
 	add(cfg.IncidentTriage.SlackTokenSecret)

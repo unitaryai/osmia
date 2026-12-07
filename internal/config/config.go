@@ -50,6 +50,7 @@ type Config struct {
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
 	Callbacks            CallbacksConfig            `yaml:"callbacks"`
+	ReviewTasks          ReviewTasksConfig          `yaml:"review_tasks"`
 }
 
 // CallbacksConfig configures the callbacks that send a run's result to the

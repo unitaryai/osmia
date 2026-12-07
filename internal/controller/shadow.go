@@ -67,7 +67,6 @@ type shadowStore interface {
 
 type shortcutShadowSource interface {
 	WorkspaceID(context.Context) (string, error)
-	GetReadyTicket(context.Context, string) (ticketing.Ticket, bool, error)
 }
 
 func (r *Reconciler) shadowRunID(ctx context.Context, provider string, ticket ticketing.Ticket) (string, error) {

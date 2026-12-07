@@ -81,7 +81,6 @@ import (
 	crreview "github.com/unitaryai/osmia/pkg/plugin/review/coderabbit"
 
 	// Webhook event bridge.
-	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 
 	// Register metrics with the default Prometheus registry.
 	_ "github.com/unitaryai/osmia/internal/metrics"
@@ -891,9 +890,6 @@ func main() {
 		if cfg.Webhook.Slack != nil {
 			whOpts = append(whOpts, webhook.WithSecret("slack", cfg.Webhook.Slack.Secret))
 		}
-		if cfg.Webhook.Shortcut != nil {
-			whOpts = append(whOpts, webhook.WithSecret("shortcut", cfg.Webhook.Shortcut.Secret))
-		}
 		if cfg.Webhook.Generic != nil {
 			whOpts = append(whOpts, webhook.WithGenericConfig(&webhook.GenericConfig{
 				AuthMode:        webhook.GenericAuthMode(cfg.Webhook.Generic.AuthMode),
@@ -910,16 +906,21 @@ func main() {
 			incidentHandler := &incidentAdapter{reconciler: reconciler, logger: logger}
 			whOpts = append(whOpts, webhook.WithIncidentHandler(incidentHandler))
 		}
-		if scBackend != nil && scBackend.WorkflowStateID() != 0 {
-			whOpts = append(whOpts, webhook.WithShortcutTargetStateID(scBackend.WorkflowStateID()))
+		reviewOpt, err := reviewTasksOption(ctx, cfg.ReviewTasks, reconciler, k8sClient, *namespace)
+		if err != nil {
+			logger.Error("failed to set up review tasks", "error", err)
+			os.Exit(1)
+		}
+		if reviewOpt != nil {
+			whOpts = append(whOpts, reviewOpt)
+			logger.Info("review task endpoint enabled", "path", webhook.ReviewTasksPath)
 		}
 
 		approvalHandler := &approvalAdapter{reconciler: reconciler, logger: logger}
 		whOpts = append(whOpts, webhook.WithApprovalHandler(approvalHandler))
 
 		whHandler := &webhookAdapter{reconciler: reconciler, logger: logger}
-		var err error
-		webhookSrv, err = webhook.NewServer(logger, whHandler, whOpts...)
+		webhookSrv, err = initWebhookServer(cfg.Webhook, logger, whHandler, scBackend, whOpts...)
 		if err != nil {
 			logger.Error("failed to create webhook server", "error", err)
 			os.Exit(1)
@@ -1152,10 +1153,20 @@ func initGitHubBackend(cfg *config.Config, k8sClient kubernetes.Interface, names
 	return ghticket.NewGitHubBackend(owner, repo, labels, token, logger, opts...), nil
 }
 
+func initWebhookServer(cfg config.WebhookConfig, logger *slog.Logger, handler webhook.EventHandler, shortcut *scticket.ShortcutBackend, opts ...webhook.Option) (*webhook.Server, error) {
+	if cfg.Shortcut != nil {
+		opts = append(opts, webhook.WithSecret("shortcut", cfg.Shortcut.Secret))
+	}
+	if shortcut != nil {
+		opts = append(opts, webhook.WithShortcutBackend(shortcut))
+	}
+	return webhook.NewServer(logger, handler, opts...)
+}
+
 // initShortcutBackend creates and returns a Shortcut ticketing backend from
 // the controller configuration. It calls Init to resolve human-readable
 // state names and owner mention names to their Shortcut API identifiers.
-func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, namespace string, logger *slog.Logger) (*scticket.ShortcutBackend, error) {
+func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, namespace string, logger *slog.Logger, opts ...scticket.Option) (*scticket.ShortcutBackend, error) {
 	m := cfg.Ticketing.Config
 
 	tokenSecret, err := configString(m, "token_secret")
@@ -1167,8 +1178,6 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 	if err != nil {
 		return nil, fmt.Errorf("reading shortcut token: %w", err)
 	}
-
-	var opts []scticket.Option
 
 	if stateName, ok, err := configStringOptional(m, "workflow_state_name"); err != nil {
 		return nil, err
@@ -1192,6 +1201,12 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 		return nil, err
 	} else if ok {
 		opts = append(opts, scticket.WithOwnerMentionName(ownerName))
+	}
+
+	if labels, err := configStringSlice(m, "labels"); err != nil {
+		return nil, err
+	} else if len(labels) > 0 {
+		opts = append(opts, scticket.WithLabels(labels))
 	}
 
 	if excludeLabels, err := configStringSlice(m, "exclude_labels"); err != nil {
@@ -1257,38 +1272,6 @@ func initLocalBackend(cfg *config.Config, logger *slog.Logger) (*localticket.Bac
 		StorePath: storePath,
 		SeedFile:  seedFile,
 	}, logger)
-}
-
-// webhookAdapter wraps the controller's Reconciler to satisfy the
-// webhook.EventHandler interface, bridging webhook events into the
-// controller's ticket processing pipeline.
-type webhookAdapter struct {
-	reconciler *controller.Reconciler
-	logger     *slog.Logger
-}
-
-// HandleWebhookEvent feeds parsed webhook tickets into the controller.
-// An error is returned if any ticket fails to process so that the webhook
-// server responds with a non-2xx status and the sender can retry.
-func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, tickets []ticketing.Ticket) error {
-	a.logger.Info("processing webhook event",
-		"source", source,
-		"ticket_count", len(tickets),
-	)
-	var firstErr error
-	for i := range tickets {
-		if err := a.reconciler.ProcessWebhookTicket(ctx, source, tickets[i]); err != nil {
-			a.logger.Error("failed to process webhook ticket",
-				"source", source,
-				"ticket_id", tickets[i].ID,
-				"error", err,
-			)
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	return firstErr
 }
 
 // approvalAdapter wraps the controller's Reconciler to satisfy the

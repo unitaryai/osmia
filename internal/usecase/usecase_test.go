@@ -17,5 +17,6 @@ func TestGates_ZeroValueIsGateFree(t *testing.T) {
 	assert.False(t, g.MemoryQuery)
 	assert.False(t, g.NotifyStart)
 	assert.False(t, g.RepoURLRequired)
+	assert.False(t, g.TicketLifecycle)
 	assert.False(t, g.Tournament)
 }

@@ -51,10 +51,10 @@ func TestShadowTicketOutcome(t *testing.T) {
 			reviewer := &shadowTestReviewer{}
 			r := newShadowTestReconciler(backend, store, k8s, WithNotifier(notifier), WithReviewBackend(reviewer))
 
-			require.NoError(t, r.reconcileOnce(ctx))
+			require.True(t, r.tick(ctx, false))
 			setShadowJobOutcome(t, k8s, batchv1.JobComplete, tt.payload)
 
-			require.NoError(t, r.reconcileOnce(ctx))
+			require.True(t, r.tick(ctx, false))
 			runs, err := store.ListByTicketID(ctx, ticket.ID)
 			require.NoError(t, err)
 			require.Len(t, runs, 1)
@@ -129,7 +129,7 @@ func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
 		assert.Equal(t, job.Name, reservationAtCreate.JobName)
 		return false, nil, nil
 	})
-	require.NoError(t, r.reconcileOnce(ctx))
+	require.True(t, r.tick(ctx, false))
 	require.NotNil(t, reservationAtCreate)
 	// Restore the state that would survive a crash immediately after Job creation.
 	require.NoError(t, store.Save(ctx, reservationAtCreate))
@@ -530,19 +530,19 @@ func TestShadowTicketIdentityMatchesNativeIntakeAndSeparatesProviders(t *testing
 	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	polled := ticketing.Ticket{ID: "42", Title: "Check logs", TicketType: "story", RepoURL: "https://github.com/org/repo", ExternalURL: "https://app.shortcut.com/team/story/42/old-title"}
-	backend := &namedShadowTicketing{mockTicketing: newMockTicketing([]ticketing.Ticket{polled}), workspace: "team-id", story: polled}
+	backend := &namedShadowTicketing{mockTicketing: newMockTicketing([]ticketing.Ticket{polled}), workspace: "team-id"}
 	reconciler := newShadowTestReconciler(backend, store, k8s)
 	require.True(t, reconciler.tick(t.Context(), false))
 
-	webhook := ticketing.Ticket{ID: polled.ID}
-	require.NoError(t, reconciler.ProcessWebhookTicket(t.Context(), "shortcut", webhook))
+	require.NoError(t, reconciler.AdmitWebhookTicket(t.Context(), "shortcut", polled))
 	runs, err := store.List(t.Context())
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
-	other := &namedShadowTicketing{mockTicketing: newMockTicketing(nil), workspace: "other-team-id", story: polled}
+	other := &namedShadowTicketing{mockTicketing: newMockTicketing(nil), workspace: "other-team-id"}
 	otherReconciler := newShadowTestReconciler(other, store, k8s)
-	require.NoError(t, otherReconciler.ProcessWebhookTicket(t.Context(), "shortcut", webhook))
-	require.NoError(t, reconciler.ProcessWebhookTicket(t.Context(), "generic", polled))
+	require.True(t, otherReconciler.tick(t.Context(), false))
+	require.NoError(t, otherReconciler.AdmitWebhookTicket(t.Context(), "shortcut", polled))
+	require.NoError(t, reconciler.AdmitWebhookTicket(t.Context(), "generic", polled))
 
 	runs, err = store.List(t.Context())
 	require.NoError(t, err)
@@ -552,15 +552,10 @@ func TestShadowTicketIdentityMatchesNativeIntakeAndSeparatesProviders(t *testing
 type namedShadowTicketing struct {
 	*mockTicketing
 	workspace string
-	story     ticketing.Ticket
 }
 
 func (b *namedShadowTicketing) WorkspaceID(context.Context) (string, error) {
 	return b.workspace, nil
-}
-
-func (b *namedShadowTicketing) GetReadyTicket(context.Context, string) (ticketing.Ticket, bool, error) {
-	return b.story, true, nil
 }
 
 func (*namedShadowTicketing) Name() string { return "shortcut" }
@@ -593,43 +588,6 @@ func TestShadowRecoversJobWhenCreateResponseIsLost(t *testing.T) {
 	assert.Equal(t, "created despite timeout", runs[0].Result.Summary)
 }
 
-func TestShadowShortcutWebhookAppliesPollingFilters(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v3/member":
-			_, _ = fmt.Fprint(w, `{"workspace2":{"id":"team-id"}}`)
-		case "/api/v3/members":
-			_, _ = fmt.Fprint(w, `[{"id":"assigned","profile":{"mention_name":"osmia"}}]`)
-		case "/api/v3/workflows":
-			_, _ = fmt.Fprint(w, `[{"id":1,"states":[{"id":500,"name":"Ready"}]}]`)
-		case "/api/v3/stories/1":
-			_, _ = fmt.Fprint(w, `{"id":1,"workflow_state_id":500,"owner_ids":["assigned"],"labels":[{"name":"osmia-failed"}],"description":"https://github.com/org/repo"}`)
-		case "/api/v3/stories/2":
-			_, _ = fmt.Fprint(w, `{"id":2,"workflow_state_id":501,"owner_ids":["assigned"],"description":"https://github.com/org/repo"}`)
-		case "/api/v3/stories/3":
-			_, _ = fmt.Fprint(w, `{"id":3,"workflow_state_id":500,"owner_ids":["another"],"description":"https://github.com/org/repo"}`)
-		case "/api/v3/stories/4":
-			_, _ = fmt.Fprint(w, `{"id":4,"workflow_state_id":500,"owner_ids":["assigned"],"description":"https://github.com/org/repo"}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	backend := shortcut.NewShortcutBackend("test", 500, testLogger(),
-		shortcut.WithBaseURL(server.URL+"/api/v3"), shortcut.WithOwnerMentionName("osmia"))
-	require.NoError(t, backend.Init(t.Context()))
-	store := newShadowTestStore(t)
-	r := newShadowTestReconciler(backend, store, fake.NewSimpleClientset())
-
-	for _, id := range []string{"1", "2", "3", "4"} {
-		require.NoError(t, r.ProcessWebhookTicket(t.Context(), "shortcut", ticketing.Ticket{ID: id}))
-	}
-	runs, err := store.List(t.Context())
-	require.NoError(t, err)
-	require.Len(t, runs, 1)
-	assert.Equal(t, "4", runs[0].TicketID)
-}
-
 func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	const firstStory = "https://app.shortcut.com/team/story/1/first"
 	cursors := make(chan string, 3)
@@ -646,9 +604,9 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 		cursors <- cursor
 		switch cursor {
 		case "":
-			_, _ = fmt.Fprintf(w, `{"data":[{"id":1,"app_url":%q}],"next":"/api/v3/search/stories?cursor=second"}`, firstStory)
+			_, _ = fmt.Fprintf(w, `{"data":[{"id":1,"workflow_state_id":500,"app_url":%q}],"next":"/api/v3/search/stories?cursor=second"}`, firstStory)
 		case "second":
-			_, _ = fmt.Fprint(w, `{"data":[{"id":2,"name":"next task","app_url":"https://app.shortcut.com/team/story/2/next","description":"https://github.com/org/repo"}],"next":"/api/v3/search/stories?cursor=third"}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":2,"workflow_state_id":500,"name":"next task","app_url":"https://app.shortcut.com/team/story/2/next","description":"https://github.com/org/repo"}],"next":"/api/v3/search/stories?cursor=third"}`)
 		default:
 			t.Error("polled beyond the filled launch slot")
 		}
@@ -659,7 +617,12 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	k8s := fake.NewSimpleClientset()
 	r := newShadowTestReconciler(backend, store, k8s)
 	r.config.GuardRails.MaxConcurrentJobs = 1
-	require.NoError(t, r.ProcessWebhookTicket(t.Context(), "shortcut", ticketing.Ticket{ID: "1"}))
+	ticket, err := backend.ReadyTicket(t.Context(), 1)
+	require.NoError(t, err)
+	require.NotNil(t, ticket)
+	r.jobsRecovered.Store(true)
+	require.NoError(t, r.AdmitWebhookTicket(t.Context(), "shortcut", *ticket))
+	require.NoError(t, r.AdmitWebhookTicket(t.Context(), "shortcut", *ticket))
 	setShadowJobOutcome(t, k8s, batchv1.JobComplete, `{"success":true,"summary":"done"}`)
 	require.True(t, r.tick(t.Context(), true))
 	require.True(t, r.tick(t.Context(), true))

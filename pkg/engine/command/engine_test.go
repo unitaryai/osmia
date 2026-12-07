@@ -33,11 +33,12 @@ func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {
 `), 0o600))
 	cfg, err := config.Load(path)
 	require.NoError(t, err)
-	spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{}, engine.EngineConfig{
+	spec, err := command.New(*cfg.Engines.Command).BuildExecutionSpec(engine.Task{TaskRunID: "tr-1"}, engine.EngineConfig{
 		APIKeySecret:  "model-auth",
 		SecretKeyRefs: map[string]engine.SecretKeyRef{"GITLAB_TOKEN": {SecretName: "scm-auth", Key: "token"}},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]engine.SecretKeyRef{"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"}}, spec.SecretKeyRefs)
+	assert.Equal(t, "tr-1", spec.Env["OSMIA_TASK_RUN_ID"])
 	assert.Empty(t, spec.SecretEnv)
 }

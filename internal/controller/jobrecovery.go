@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -127,7 +128,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if _, tracked := r.taskRuns[tr.IdempotencyKey]; tracked {
 		return false
 	}
-	r.taskRuns[tr.IdempotencyKey] = tr
+	r.trackRun(tr.IdempotencyKey, tr)
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
 		// cannot fall back to another engine if they fail.
@@ -140,6 +141,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}
 	return true

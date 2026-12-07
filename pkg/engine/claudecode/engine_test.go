@@ -655,6 +655,36 @@ func TestBuildExecutionSpec(t *testing.T) {
 				assert.NotContains(t, spec.Command, "--disallowedTools")
 			},
 		},
+		{
+			name: "read_only mode denies git write commands after the configured blacklist",
+			task: engine.Task{
+				ID:            "task-review",
+				Title:         "Review merge request",
+				RepoURL:       "https://gitlab.com/org/repo",
+				ExecutionMode: engine.ModeReadOnly,
+			},
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+				ToolBlacklist:  []string{"WebFetch"},
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				assert.Contains(t, spec.Command, "WebFetch,Bash(gh pr create:*),Bash(git checkout -B:*),Bash(git checkout -b:*),"+
+					"Bash(git commit:*),Bash(git push:*),Bash(git switch --create:*),"+
+					"Bash(git switch --force-create:*),Bash(git switch -C:*),Bash(git switch -c:*),"+
+					"Bash(glab mr create:*)")
+				assert.Equal(t, "read_only", spec.Env[engine.ExecutionModeEnvVar])
+			},
+		},
+		{
+			name: "unset execution mode adds no mode env var",
+			task: baseTask,
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				assert.NotContains(t, spec.Env, engine.ExecutionModeEnvVar)
+			},
+		},
 		// --- Skill injection tests ---
 
 		{

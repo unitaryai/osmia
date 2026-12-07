@@ -457,6 +457,14 @@ func main() {
 		opts = append(opts, controller.WithTaskRunStore(taskRunStore))
 	}
 
+	// --- Run result callbacks ---
+	callbackHandler, err := buildCallbackHandler(ctx, cfg.Callbacks, k8sClient, *namespace, logger)
+	if err != nil {
+		logger.Error("failed to set up run result callbacks", "error", err)
+		os.Exit(1)
+	}
+	opts = append(opts, controller.WithCallbackHandler(callbackHandler))
+
 	// --- Session cleaner (background) ---
 	if sessionCleaner != nil {
 		go sessionCleaner.Run(ctx)

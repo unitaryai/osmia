@@ -298,6 +298,15 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Ticketing.Backend == "shortcut" {
+		labels, _ := c.Ticketing.Config["labels"].([]any)
+		for _, l := range labels {
+			if s, ok := l.(string); ok && strings.TrimSpace(s) == "" {
+				return fmt.Errorf("ticketing.config.labels on the shortcut backend must not contain a blank entry, which would match no story")
+			}
+		}
+	}
+
 	if c.Engines.ClaudeCode != nil {
 		sp := c.Engines.ClaudeCode.SessionPersistence
 		if sp.Enabled {

@@ -50,12 +50,7 @@ type Server struct {
 	// them as tickets.
 	approvalHandler ApprovalHandler
 
-	// shortcutTargetStateID, when non-zero, restricts Shortcut webhook
-	// processing to story_update events where the workflow state changed to
-	// this specific ID. Events that do not represent this transition are
-	// acknowledged but not forwarded to the controller, preventing log noise
-	// from unrelated story edits.
-	shortcutTargetStateID int64
+	shortcutBackend ShortcutBackend
 
 	// githubTriggerLabels, when non-empty, restricts GitHub webhook processing
 	// to issues that carry at least one of these labels. This mirrors the
@@ -122,13 +117,10 @@ func WithIncidentHandler(h IncidentHandler) Option {
 	}
 }
 
-// WithShortcutTargetStateID restricts Shortcut webhook handling to story
-// updates where the workflow state transitioned to id. Set this to the same
-// workflow state ID configured on the Shortcut ticketing backend so that only
-// relevant state transitions trigger task processing.
-func WithShortcutTargetStateID(id int64) Option {
+// WithShortcutBackend configures story lookup and eligibility checks for Shortcut deliveries.
+func WithShortcutBackend(backend ShortcutBackend) Option {
 	return func(s *Server) error {
-		s.shortcutTargetStateID = id
+		s.shortcutBackend = backend
 		return nil
 	}
 }

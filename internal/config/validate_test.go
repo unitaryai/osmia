@@ -345,3 +345,77 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 		})
 	}
 }
+
+// TestValidate_Callbacks pins that callback limits cannot be negative and that
+// an allowed host written as a URL or with a port is refused at startup: it
+// would never match a callback URL's host, so every callback would be refused.
+func TestValidate_Callbacks(t *testing.T) {
+	tests := []struct {
+		name      string
+		callbacks CallbacksConfig
+		wantErr   string
+	}{
+		{name: "not configured"},
+		{
+			name: "fully configured",
+			callbacks: CallbacksConfig{
+				SigningSecret:         "osmia-callbacks",
+				SigningSecretKey:      "hmac_key",
+				AllowedHosts:          []string{"hooks.example.com", "10.0.0.7"},
+				RequestTimeoutSeconds: 5,
+				MaxAttempts:           3,
+				MaxFindingsBytes:      65536,
+			},
+		},
+		{
+			name:      "allowed host with a scheme",
+			callbacks: CallbacksConfig{AllowedHosts: []string{"https://hooks.example.com"}},
+			wantErr:   "callbacks.allowed_hosts entry \"https://hooks.example.com\" must be a bare host name",
+		},
+		{
+			name:      "allowed host with a port",
+			callbacks: CallbacksConfig{AllowedHosts: []string{"hooks.example.com:443"}},
+			wantErr:   "must be a bare host name",
+		},
+		{
+			name:      "empty allowed host",
+			callbacks: CallbacksConfig{AllowedHosts: []string{" "}},
+			wantErr:   "must be a bare host name",
+		},
+		{
+			name:      "negative attempts",
+			callbacks: CallbacksConfig{MaxAttempts: -1},
+			wantErr:   "callbacks.max_attempts must not be negative",
+		},
+		{
+			name:      "negative findings limit",
+			callbacks: CallbacksConfig{MaxFindingsBytes: -1},
+			wantErr:   "callbacks.max_findings_bytes must not be negative",
+		},
+		{
+			name:      "negative timeout",
+			callbacks: CallbacksConfig{RequestTimeoutSeconds: -1},
+			wantErr:   "callbacks.request_timeout_seconds must not be negative",
+		},
+		{
+			name:      "secret key without a secret",
+			callbacks: CallbacksConfig{SigningSecretKey: "hmac_key"},
+			wantErr:   "callbacks.signing_secret_key is set but callbacks.signing_secret is not",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Callbacks: tt.callbacks}
+
+			err := cfg.Validate()
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}

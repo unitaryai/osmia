@@ -270,11 +270,14 @@ func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
 	}
 }
 
-const readOnlyRef = "refs/merge-requests/12/head"
+const (
+	readOnlyRef     = "refs/merge-requests/12/head"
+	testCallbackURL = "https://hooks.example.com/results"
+)
 
 // TestRelaunchKeepsExecutionMode checks that every path which builds a task
-// for an existing run gives the engine the execution mode and checkout ref
-// the run was launched with. The ticket does not carry them, so a path that
+// for an existing run gives the engine the execution mode, checkout ref and
+// callback URL the run was launched with. The ticket does not carry them, so a path that
 // rebuilt the task from the ticket alone would send a read_only run through
 // the clone, branch, push and merge request flow. A run launched without an
 // explicit mode must stay without one, so its mode is still inferred.
@@ -314,12 +317,13 @@ func TestRelaunchKeepsExecutionMode(t *testing.T) {
 		},
 	}
 	executions := []struct {
-		name    string
-		mode    engine.ExecutionMode
-		ref     string
-		wantRef string
+		name        string
+		mode        engine.ExecutionMode
+		ref         string
+		wantRef     string
+		callbackURL string
 	}{
-		{name: "read_only", mode: engine.ModeReadOnly, ref: readOnlyRef, wantRef: readOnlyRef},
+		{name: "read_only", mode: engine.ModeReadOnly, ref: readOnlyRef, wantRef: readOnlyRef, callbackURL: testCallbackURL},
 		{name: "unset", mode: "", ref: "", wantRef: ""},
 	}
 
@@ -329,6 +333,7 @@ func TestRelaunchKeepsExecutionMode(t *testing.T) {
 				tr := path.run()
 				tr.ExecutionMode = execution.mode
 				tr.CheckoutRef = execution.ref
+				tr.CallbackURL = execution.callbackURL
 				r := relaunchReconciler(tr, fake.NewSimpleClientset())
 				r.ticketing = newMockTicketing(nil)
 				eng := &capturingEngine{mockEngine: mockEngine{name: "claude-code"}}
@@ -339,6 +344,8 @@ func TestRelaunchKeepsExecutionMode(t *testing.T) {
 				require.NotEmpty(t, tr.JobName, "the new Job was not launched")
 				assert.Equal(t, execution.mode, eng.lastTask.ExecutionMode)
 				assert.Equal(t, execution.wantRef, eng.lastTask.CheckoutRef)
+				assert.Equal(t, execution.callbackURL, eng.lastTask.CallbackURL)
+				assert.Equal(t, execution.callbackURL, tr.CallbackURL)
 				assert.Equal(t, tr.ID, eng.lastTask.TaskRunID)
 				assert.Equal(t, tr.TicketID, eng.lastTask.TicketID)
 			})
@@ -372,6 +379,7 @@ func TestRetryAfterRestartKeepsExecutionMode(t *testing.T) {
 			RepoURL:       "https://github.com/org/repo",
 			ExecutionMode: engine.ModeReadOnly,
 			CheckoutRef:   readOnlyRef,
+			CallbackURL:   testCallbackURL,
 		},
 		LogMessage: "job created",
 	})
@@ -391,6 +399,8 @@ func TestRetryAfterRestartKeepsExecutionMode(t *testing.T) {
 	require.NotEmpty(t, stored.JobName, "the retry Job was not launched")
 	assert.Equal(t, engine.ModeReadOnly, eng.lastTask.ExecutionMode)
 	assert.Equal(t, readOnlyRef, eng.lastTask.CheckoutRef)
+	assert.Equal(t, testCallbackURL, eng.lastTask.CallbackURL)
+	assert.Equal(t, testCallbackURL, stored.CallbackURL)
 }
 
 // heldTaskRun returns a run held at the pre-start approval gate, before its

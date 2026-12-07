@@ -106,6 +106,9 @@ type Task struct {
 	// merge request's source branch or refs/merge-requests/12/head. Empty
 	// means the repository's default branch. Ignored in other modes.
 	CheckoutRef string `json:"checkout_ref,omitempty"`
+	// CallbackURL, when non-empty, is where the controller posts the run's
+	// result once the run has ended. Engines do not use it.
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 // EngineConfig holds engine-specific configuration.

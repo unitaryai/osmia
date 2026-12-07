@@ -189,6 +189,15 @@ type Reconciler struct {
 	// — TaskRuns are only tagged with the matching Definition's name
 	// today.
 	useCases *usecase.Registry
+
+	// callbackHandler is the result handler registered on every use case
+	// for runs that carry a callback URL. Nil when callbacks are not set
+	// up; see WithCallbackHandler.
+	callbackHandler usecase.ResultHandler
+
+	// callbacksInFlight counts callback deliveries still running in the
+	// background; see dispatchRunCallbacks.
+	callbacksInFlight sync.WaitGroup
 }
 
 // ReconcilerOption configures the Reconciler.
@@ -462,7 +471,7 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	if r.taskRunStore == nil {
 		r.taskRunStore = taskrun.NewMemoryStore()
 	}
-	r.useCases = newUseCaseRegistry()
+	r.useCases = newUseCaseRegistry(r.callbackHandler)
 
 	// Work started before Run needs a context that Run can cancel.
 	earlyCtx, stopEarly := context.WithCancel(context.Background())
@@ -477,9 +486,10 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 // docs/designs/use-case-abstraction.md section 4: ticketing opts into
 // every gate, matching its current unconditional behaviour; incident
 // triage opts into none, matching the gates ProcessIncidentEvent already
-// skips (see incident.go's package doc). This registry is inert in this
-// PR — nothing dispatches through Gates or Results yet.
-func newUseCaseRegistry() *usecase.Registry {
+// skips (see incident.go's package doc). Nothing dispatches through Gates
+// or Results yet. callbacks, which may be nil, is registered on both as
+// the handler for runs that carry a callback URL.
+func newUseCaseRegistry(callbacks usecase.ResultHandler) *usecase.Registry {
 	reg := usecase.NewRegistry()
 
 	// Registration only fails for a nil or unnamed Definition, neither of
@@ -499,11 +509,13 @@ func newUseCaseRegistry() *usecase.Registry {
 			RepoURLRequired: true,
 			Tournament:      true,
 		},
+		Callback: callbacks,
 	})
 	_ = reg.Register(&usecase.Definition{
 		Name:          usecase.NameIncidentTriage,
 		ExecutionMode: engine.ModeAPIRead,
 		Gates:         usecase.Gates{},
+		Callback:      callbacks,
 	})
 
 	return reg
@@ -538,6 +550,10 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	// store or API error stopped it finishing.
 	jobsRecovered := r.restoreRunningJobs(ctx)
 
+	// Send the callbacks of runs that ended before the previous process
+	// stopped, but whose callback it never finished.
+	r.resumeRunCallbacks(ctx)
+
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
@@ -557,6 +573,10 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 // tracked, so the concurrency limit would undercount them: the Jobs that are
 // tracked keep moving, but no new work is taken on.
 func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
+	// Runs after the job checks below, so a run that ends on this tick
+	// calls back on this tick.
+	defer r.dispatchRunCallbacks(ctx)
+
 	if !jobsRecovered {
 		jobsRecovered = r.restoreRunningJobs(ctx)
 	}
@@ -945,6 +965,7 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 			}
 		case batchv1.JobFailed:
 			if condition.Status == corev1.ConditionTrue {
+				r.recordJobFailureReason(tr, condition.Reason)
 				r.handleJobFailed(ctx, tr, condition.Message)
 				return
 			}
@@ -1619,6 +1640,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 	// This run gets no further attempt, even when diagnosis stopped it with
 	// retries left, so mark them spent and let it count as finished.
 	tr.RetryCount = tr.MaxRetries
+	tr.FailureReason = reason
 	r.mu.Unlock()
 
 	r.finishFailedRun(ctx, tr, reason)
@@ -1666,9 +1688,13 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	// run is not terminal, and it would block new triggers for its ticket
 	// and count as an active job.
 	tr.RetryCount = tr.MaxRetries
+	reason := attempt + " could not be started"
+	tr.FailureReason = reason
+	// The attempt that hit its deadline is not the one that ended the run.
+	tr.DeadlineExceeded = false
 	r.mu.Unlock()
 
-	r.finishFailedRun(ctx, tr, attempt+" could not be started")
+	r.finishFailedRun(ctx, tr, reason)
 }
 
 // finishFailedRun records a task run that has reached the Failed state for
@@ -2168,6 +2194,7 @@ func clearPreviousAttemptResult(tr *taskrun.TaskRun) {
 		tr.PriorMergeRequestURL = mrURL
 	}
 	tr.Result = nil
+	tr.DeadlineExceeded = false
 }
 
 // completedResult is the result to record for a run that succeeded: the

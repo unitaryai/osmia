@@ -2,12 +2,13 @@ package config
 
 import (
 	"fmt"
-	apivalidation "k8s.io/apimachinery/pkg/api/validation"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // validateNonNegativeFloat returns an error if v < 0.
@@ -42,6 +43,33 @@ func validateStorePath(name, path string) error {
 				return fmt.Errorf("%s contains directory traversal component %q", name, "..")
 			}
 		}
+	}
+	return nil
+}
+
+// validateCallbacks refuses negative limits and allowed hosts that are not
+// bare host names, which would never match a callback URL's host.
+func validateCallbacks(cb CallbacksConfig) error {
+	limits := []struct {
+		name  string
+		value int
+	}{
+		{"callbacks.max_attempts", cb.MaxAttempts},
+		{"callbacks.max_findings_bytes", cb.MaxFindingsBytes},
+		{"callbacks.request_timeout_seconds", cb.RequestTimeoutSeconds},
+	}
+	for _, l := range limits {
+		if l.value < 0 {
+			return fmt.Errorf("%s must not be negative, got %d", l.name, l.value)
+		}
+	}
+	for _, host := range cb.AllowedHosts {
+		if strings.TrimSpace(host) == "" || strings.ContainsAny(host, "/:@ ") {
+			return fmt.Errorf("callbacks.allowed_hosts entry %q must be a bare host name, without scheme, port or path", host)
+		}
+	}
+	if cb.SigningSecretKey != "" && cb.SigningSecret == "" {
+		return fmt.Errorf("callbacks.signing_secret_key is set but callbacks.signing_secret is not")
 	}
 	return nil
 }
@@ -191,6 +219,10 @@ func (c *Config) Validate() error {
 		if err := validateFraction("memory.prune_threshold", c.Memory.PruneThreshold); err != nil {
 			return err
 		}
+	}
+
+	if err := validateCallbacks(c.Callbacks); err != nil {
+		return err
 	}
 
 	if c.CompetitiveExecution.DefaultCandidates != 0 && c.CompetitiveExecution.DefaultCandidates < 2 {

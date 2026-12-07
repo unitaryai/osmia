@@ -39,6 +39,39 @@ type Config struct {
 	Audit                AuditConfig                `yaml:"audit"`
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
+	Callbacks            CallbacksConfig            `yaml:"callbacks"`
+}
+
+// CallbacksConfig configures the callbacks that send a run's result to the
+// callback URL its task carried, once the run has ended. Callbacks are signed
+// with a shared secret read from a Kubernetes Secret; with no secret, or no
+// allowed host, every callback is refused and logged. See
+// docs/api/callbacks.md for the payload and how to verify it.
+type CallbacksConfig struct {
+	// SigningSecret names the Kubernetes Secret holding the HMAC key
+	// callbacks are signed with.
+	SigningSecret string `yaml:"signing_secret,omitempty"`
+	// SigningSecretKey is the key within SigningSecret. Default:
+	// "signing_secret".
+	SigningSecretKey string `yaml:"signing_secret_key,omitempty"`
+	// AllowedHosts are the only hosts callbacks may be sent to, matched
+	// exactly and without regard to case. A callback to any other host is
+	// refused and recorded on the run.
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty"`
+	// AllowInsecureHTTP also allows http callback URLs. Only for local
+	// testing: the result and its signature would cross the network in
+	// clear text.
+	AllowInsecureHTTP bool `yaml:"allow_insecure_http,omitempty"`
+	// RequestTimeoutSeconds bounds each callback request. Default: 10.
+	RequestTimeoutSeconds int `yaml:"request_timeout_seconds,omitempty"`
+	// MaxAttempts is the most requests made for one callback. Network
+	// errors and 5xx answers are retried with exponential backoff; any other
+	// answer is final. Default: 5.
+	MaxAttempts int `yaml:"max_attempts,omitempty"`
+	// MaxFindingsBytes is the largest structured output sent as the
+	// callback's findings; larger output is replaced by null and a reason.
+	// Default: 1048576 (1 MiB).
+	MaxFindingsBytes int `yaml:"max_findings_bytes,omitempty"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.

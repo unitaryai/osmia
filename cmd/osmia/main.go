@@ -447,6 +447,10 @@ func main() {
 		opts = append(opts, controller.WithTaskRunStore(taskRunStore))
 	}
 
+	// --- Run result callbacks ---
+	opts = append(opts, controller.WithCallbackHandler(
+		buildCallbackHandler(ctx, cfg.Callbacks, k8sClient, *namespace, logger)))
+
 	// --- Session cleaner (background) ---
 	if sessionCleaner != nil {
 		go sessionCleaner.Run(ctx)

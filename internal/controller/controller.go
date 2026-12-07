@@ -1392,6 +1392,10 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		// follow-up would run without the plugins the original task had.
 		task.Labels = parentTicket.Labels
 	}
+	// Record the task on the run, as launchTaskRun does, so its retries and
+	// fallbacks keep the repository, prompt and labels: the run's synthetic
+	// ticket ID never has a ticket cache entry of its own.
+	recordTaskOnRun(tr, task)
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
 

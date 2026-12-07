@@ -267,10 +267,10 @@ ticket ID that never has a cache entry, record their task on the `TaskRun`
 too. A retry the failure diagnosis gives corrective instructions to replaces
 the description with those instructions; fallbacks and continuations keep
 the ticket's description. Labels are recorded from this change on, so a run
-saved before it has none to fall back to. The mode and ref are recorded per run rather than
-derived from `Definition`, because `CheckoutRef` varies per task, and
-because an explicit mode would change the behaviour of runs that today
-leave it unset.
+saved before it has none to fall back to. The mode and ref are recorded per
+run rather than derived from `Definition`, because `CheckoutRef` varies per
+task, and because an explicit mode would change the behaviour of runs that
+today leave it unset.
 
 ## 6. Result-handler taxonomy
 
@@ -349,7 +349,10 @@ Job ends: the continuation prompt, the pre-merge approval hold, the
 code-review gate, `ticketing.MarkComplete` and `MarkFailed`, completion and
 failure notifications, review-comment monitoring and memory extraction. A
 review run skips all of them, so it never calls the ticketing backend with
-its request ID; its only result handling is its callback. Ticketing sets
+its request ID; its only result handling is its callback. Nor does it ever
+read the ticket cache: its later attempts take their task only from what
+was recorded on the `TaskRun`, and job recovery does not seed a cache entry
+for it, since its request ID could match a real ticket's ID. Ticketing sets
 the gate. Incident triage also still sets it, which preserves its current
 behaviour, including the `MarkComplete` wart described above; clearing it
 for incident triage is the fix, left to a change of its own.

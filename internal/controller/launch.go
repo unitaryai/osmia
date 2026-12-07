@@ -181,6 +181,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		if err := r.restrictShadowCredentials(spec.Task, spec.EngineName, execSpec); err != nil {
 			return nil, err
 		}
+		execSpec.Shadow = true
 	}
 
 	// Command credentials come from installation configuration.

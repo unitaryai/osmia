@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type scStory struct {
 	Labels          []scLabel `json:"labels"`
 	ExternalLinks   []string  `json:"external_links"`
 	WorkflowStateID int64     `json:"workflow_state_id"`
+	OwnerIDs        []string  `json:"owner_ids"`
 }
 
 // scLabel is the subset of a Shortcut label response we parse.
@@ -446,11 +448,6 @@ func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visi
 		return fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
 	}
 
-	// Build exclusion set for client-side filtering.
-	excludeSet := make(map[string]struct{}, len(b.excludeLabels))
-	for _, label := range b.excludeLabels {
-		excludeSet[label] = struct{}{}
-	}
 	seen := make(map[int]struct{})
 	var lastErr error
 	readPage := false
@@ -465,7 +462,7 @@ func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visi
 				return true
 			}
 			seen[story.ID] = struct{}{}
-			if hasExcludedLabel(story.Labels, excludeSet) {
+			if b.hasExcludedLabel(story.Labels) {
 				return true
 			}
 			return visit(storyTicket(story))
@@ -592,35 +589,51 @@ func (b *ShortcutBackend) WorkspaceID(ctx context.Context) (string, error) {
 	return b.workspaceID, nil
 }
 
-// GetTicket loads a Shortcut story from the authenticated workspace.
-func (b *ShortcutBackend) GetTicket(ctx context.Context, id string) (ticketing.Ticket, error) {
+// GetReadyTicket loads a Shortcut story and checks whether polling would accept it.
+func (b *ShortcutBackend) GetReadyTicket(ctx context.Context, id string) (ticketing.Ticket, bool, error) {
 	storyID, err := strconv.Atoi(id)
 	if err != nil || storyID <= 0 {
-		return ticketing.Ticket{}, fmt.Errorf("invalid shortcut story id")
+		return ticketing.Ticket{}, false, fmt.Errorf("invalid shortcut story id")
 	}
 	body, err := b.doGet(ctx, b.baseURL+"/stories/"+strconv.Itoa(storyID))
 	if err != nil {
-		return ticketing.Ticket{}, fmt.Errorf("reading shortcut story: %w", err)
+		return ticketing.Ticket{}, false, fmt.Errorf("reading shortcut story: %w", err)
 	}
 	var story scStory
 	if err := json.Unmarshal(body, &story); err != nil {
-		return ticketing.Ticket{}, fmt.Errorf("decoding shortcut story: %w", err)
+		return ticketing.Ticket{}, false, fmt.Errorf("decoding shortcut story: %w", err)
 	}
 	if story.ID != storyID {
-		return ticketing.Ticket{}, fmt.Errorf("shortcut returned a different story id")
+		return ticketing.Ticket{}, false, fmt.Errorf("shortcut returned a different story id")
 	}
-	return storyTicket(story), nil
+	if !b.isTriggerState(story.WorkflowStateID) || b.hasExcludedLabel(story.Labels) ||
+		(b.ownerMentionName != "" && (b.ownerMemberID == "" || !slices.Contains(story.OwnerIDs, b.ownerMemberID))) {
+		return ticketing.Ticket{}, false, nil
+	}
+	return storyTicket(story), true, nil
 }
 
 // hasExcludedLabel returns true if any of the story's labels appear in the
 // exclusion set.
-func hasExcludedLabel(storyLabels []scLabel, excludeSet map[string]struct{}) bool {
+func (b *ShortcutBackend) hasExcludedLabel(storyLabels []scLabel) bool {
 	for _, l := range storyLabels {
-		if _, ok := excludeSet[l.Name]; ok {
+		if slices.Contains(b.excludeLabels, l.Name) {
 			return true
 		}
 	}
 	return false
+}
+
+func (b *ShortcutBackend) isTriggerState(stateID int64) bool {
+	if stateID == 0 {
+		return false
+	}
+	if len(b.workflowMappings) == 0 {
+		return stateID == b.workflowStateID
+	}
+	return slices.ContainsFunc(b.workflowMappings, func(mapping WorkflowMapping) bool {
+		return stateID == mapping.triggerStateID
+	})
 }
 
 // storyWorkflow fetches the story and returns the workflow it currently belongs

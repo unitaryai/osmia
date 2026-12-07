@@ -15,7 +15,7 @@ import (
 )
 
 // Name identifies the command engine in configuration and ticket labels.
-const Name = "command"
+const Name = engine.CommandName
 
 // ShadowEnv identifies a controller-authorised shadow command invocation.
 const ShadowEnv = "OSMIA_SHADOW"

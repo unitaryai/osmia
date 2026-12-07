@@ -21,8 +21,8 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 		return fmt.Errorf("shadow mode does not provide task-scoped credentials")
 	}
 
-	for envName := range spec.Env {
-		if shadowCredentialEnv(envName) {
+	for envName, value := range spec.Env {
+		if shadowCredentialEnv(envName) && !shadowPublicSCMOrigin(envName, value) {
 			return fmt.Errorf("engine requires SCM or Slack configuration, which is unavailable in shadow mode")
 		}
 	}
@@ -42,18 +42,21 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 		}
 	}
 	for name, ref := range spec.SecretKeyRefs {
-		allowed := shadowModelCredential(name)
+		allowed := engine.IsModelCredentialEnv(name)
 		if isCommand {
 			configuredRef, configured := commandRefs[name]
 			allowed = configured && configuredRef == ref
 		}
 		_, blocked := controllerSecrets[ref.SecretName]
+		if shadowCredentialEnv(name) {
+			return fmt.Errorf("engine requests an SCM or Slack secret reference, which is unavailable in shadow mode")
+		}
 		if blocked || !allowed {
 			return fmt.Errorf("engine requests a credential outside the model credentials allowed in shadow mode")
 		}
 	}
 	for name, secret := range spec.SecretEnv {
-		if _, blocked := controllerSecrets[secret]; blocked || !shadowModelCredential(name) {
+		if _, blocked := controllerSecrets[secret]; blocked || !engine.IsModelCredentialEnv(name) {
 			return fmt.Errorf("engine requests a credential outside the model credentials allowed in shadow mode")
 		}
 		if spec.SecretKeyRefs == nil {
@@ -102,13 +105,15 @@ func (r *Reconciler) controllerCredentialSecrets() map[string]struct{} {
 	return names
 }
 
-func shadowModelCredential(name string) bool {
-	switch name {
-	case "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GOOGLE_API_KEY", "OPENAI_API_KEY":
-		return true
-	default:
+func shadowPublicSCMOrigin(name, value string) bool {
+	if name != "GITLAB_URL" {
 		return false
 	}
+	origin, err := url.Parse(value)
+	return err == nil && (origin.Scheme == "https" || origin.Scheme == "http") &&
+		origin.Hostname() != "" && origin.User == nil &&
+		(origin.EscapedPath() == "" || origin.EscapedPath() == "/") &&
+		origin.RawQuery == "" && !origin.ForceQuery && origin.Fragment == ""
 }
 
 func shadowCredentialEnv(name string) bool {

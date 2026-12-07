@@ -91,7 +91,16 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 	}
 
 	envVars := buildEnvVars(spec.Env)
-	envVars = append(envVars, jobbuilder.SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
+	if spec.Shadow {
+		for name := range spec.SecretKeyRefs {
+			if !engine.IsModelCredentialEnv(name) {
+				return nil, fmt.Errorf("shadow sandbox jobs only support model secret key references")
+			}
+		}
+	}
+	if spec.Shadow || engineName == engine.CommandName {
+		envVars = append(envVars, jobbuilder.SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
+	}
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
 	volumes, volumeMounts := buildVolumes(spec.Volumes)
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)

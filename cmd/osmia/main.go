@@ -759,7 +759,7 @@ func main() {
 	}
 
 	// --- Review response (PR/MR comment monitoring) ---
-	if cfg.ReviewResponse.Enabled {
+	if cfg.ReviewResponse.Enabled && !cfg.Shadow {
 		classifier := reviewpoller.NewRuleBasedClassifier(cfg.ReviewResponse.IgnoreSummaryAuthors)
 		poller := reviewpoller.New(cfg.ReviewResponse, classifier, logger.With("component", "review-poller"))
 		if len(cfg.SCM.Backends) > 0 {

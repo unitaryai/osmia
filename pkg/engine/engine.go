@@ -170,12 +170,27 @@ type SecretKeyRef struct {
 	Key string `json:"key" yaml:"key"`
 }
 
+// CommandName is the identifier of the command engine.
+const CommandName = "command"
+
+// IsModelCredentialEnv reports whether the name is reserved for a model credential.
+func IsModelCredentialEnv(name string) bool {
+	switch name {
+	case "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GOOGLE_API_KEY", "OPENAI_API_KEY":
+		return true
+	default:
+		return false
+	}
+}
+
 // ExecutionSpec is an engine-agnostic description of what to run.
 // The core JobBuilder translates this into a K8s Job (or Docker run, etc).
 type ExecutionSpec struct {
 	Image   string            `json:"image"`
 	Command []string          `json:"command"`
 	Env     map[string]string `json:"env"`
+	// Shadow is set by the controller after validating the shadow credentials.
+	Shadow bool `json:"-"`
 	// SecretEnv maps env var names to Kubernetes Secret names. The entire
 	// named secret is mounted via envFrom (all keys become env vars). Use
 	// SecretKeyRefs when the secret key name differs from the env var name.

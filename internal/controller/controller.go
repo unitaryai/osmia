@@ -629,7 +629,6 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 	}
 
 	if paged, ok := r.ticketing.(ticketing.ReadyTicketVisitor); r.config.Shadow && ok {
-		r.drainReviewFollowUps(ctx)
 		if err := paged.VisitReadyTickets(ctx, func(ticket ticketing.Ticket) bool {
 			if r.activeJobCount() >= maxConcurrent {
 				return false
@@ -675,7 +674,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 func (r *Reconciler) drainReviewFollowUps(ctx context.Context) {
 	// Drain any follow-up requests from the review poller and submit jobs.
-	if r.reviewPoller != nil {
+	if !r.config.Shadow && r.reviewPoller != nil {
 		for _, req := range r.reviewPoller.DrainFollowUps() {
 			r.processFollowUpTask(ctx, req)
 		}
@@ -723,14 +722,15 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		if err != nil {
 			return err
 		}
-		exists, err := store.Exists(ctx, idempotencyKey)
-		if err != nil || exists {
+		claimed, err := store.ShadowTicketClaimed(ctx, idempotencyKey)
+		if err != nil || claimed {
 			return err
 		}
 		if webhook && provider == "shortcut" {
 			source := r.ticketing.(shortcutShadowSource)
-			ticket, err = source.GetTicket(ctx, ticket.ID)
-			if err != nil {
+			var ready bool
+			ticket, ready, err = source.GetReadyTicket(ctx, ticket.ID)
+			if err != nil || !ready {
 				return err
 			}
 		}
@@ -770,7 +770,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 				r.mu.Unlock()
 			}
 		} else if shadow {
-			return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("no repository URL found in ticket"))
+			return fmt.Errorf("no repository URL found in ticket")
 		} else if r.repoURLPoller != nil {
 			// Start async Slack polling; ProcessTicket returns immediately.
 			// Need engine chain for resumption after the URL arrives.
@@ -795,7 +795,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	// Validate guard rails.
 	if err := r.validateGuardRails(ticket); err != nil {
 		if shadow {
-			return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("guard rail violation: %w", err))
+			return fmt.Errorf("guard rail violation: %w", err)
 		}
 		r.logger.WarnContext(ctx, "ticket rejected by guard rails",
 			"ticket_id", ticket.ID,
@@ -807,13 +807,13 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	// Select engines using the configured selector (returns ordered fallback chain).
 	engineChain := r.engineSelector.SelectEngines(ticket)
 	if len(engineChain) == 0 {
-		return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("no registered engines available for ticket %q", ticket.ID))
+		return fmt.Errorf("no registered engines available for ticket %q", ticket.ID)
 	}
 
 	engineName := engineChain[0]
 	eng, ok := r.engines[engineName]
 	if !ok {
-		return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("engine %q not registered", engineName))
+		return fmt.Errorf("engine %q not registered", engineName)
 	}
 
 	// Predict cost and auto-reject tasks whose estimate exceeds the budget.
@@ -828,7 +828,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 			pred, predErr := r.estimatorPredictor.Predict(ctx, *score, engineName)
 			if predErr == nil && r.estimatorPredictor.ShouldAutoReject(pred) {
 				if shadow {
-					return recordIntakeFailure(ctx, store, idempotencyKey, ticket, fmt.Errorf("predicted cost exceeds configured maximum"))
+					return fmt.Errorf("predicted cost exceeds configured maximum")
 				}
 				r.logger.WarnContext(ctx, "auto-rejecting task: predicted cost exceeds threshold",
 					"ticket_id", ticket.ID,
@@ -860,7 +860,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		if err != nil {
 			return err
 		}
-		created, err := store.Create(ctx, tr)
+		created, err := store.ReserveShadow(ctx, tr)
 		if err != nil || !created {
 			return err
 		}
@@ -1456,6 +1456,10 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) {
+	if r.config.Shadow {
+		return
+	}
+
 	// Derive a synthetic ticket for engine selection and job building.
 	ticket := ticketing.Ticket{
 		ID:          fmt.Sprintf("%s-review-%d", req.TicketID, time.Now().UnixMilli()),

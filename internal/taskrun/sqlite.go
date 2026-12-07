@@ -11,7 +11,7 @@ import (
 
 	_ "modernc.org/sqlite" // Pure Go SQLite driver.
 
-	"github.com/unitaryai/osmia/pkg/engine/command"
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 const createTaskRunsTable = `CREATE TABLE IF NOT EXISTS task_runs (
@@ -49,7 +49,7 @@ type storedTaskRun struct {
 }
 
 func encodeStoredTaskRun(tr *TaskRun) ([]byte, error) {
-	if !tr.Shadow || tr.CurrentEngine != command.Name || tr.Result == nil || len(tr.Result.RawResult) == 0 {
+	if !tr.Shadow || tr.CurrentEngine != engine.CommandName || tr.Result == nil || len(tr.Result.RawResult) == 0 {
 		return json.Marshal(tr)
 	}
 	stored := storedTaskRun{TaskRun: *tr, RawResultLine: tr.Result.RawResult}
@@ -123,37 +123,44 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	return nil
 }
 
-// Exists reports whether a TaskRun with the given ID has been stored.
-func (s *SQLiteStore) Exists(ctx context.Context, id string) (bool, error) {
+// A shadow rejection without a selected engine never reserved a launch.
+const shadowIntakeFailure = `state = 'Failed' AND job_name = ''
+	AND json_extract(content_json, '$.shadow') IS 1
+	AND json_extract(content_json, '$.current_engine') IS ''`
+
+// ShadowTicketClaimed reports whether a shadow ticket already has a reservation or a run.
+func (s *SQLiteStore) ShadowTicketClaimed(ctx context.Context, id string) (bool, error) {
 	var exists bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = ?)`, id).Scan(&exists); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_runs WHERE id = ? AND NOT (`+shadowIntakeFailure+`))`, id).Scan(&exists); err != nil {
 		return false, fmt.Errorf("checking task run %q: %w", id, err)
 	}
 	return exists, nil
 }
 
-// Create inserts a TaskRun and reports whether it was new.
-func (s *SQLiteStore) Create(ctx context.Context, tr *TaskRun) (bool, error) {
-	result, err := s.write(ctx, tr, "DO NOTHING")
+const updateTaskRun = `DO UPDATE SET
+	idempotency_key = excluded.idempotency_key,
+	ticket_id = excluded.ticket_id,
+	state = excluded.state,
+	job_name = excluded.job_name,
+	content_json = excluded.content_json,
+	updated_at = excluded.updated_at`
+
+// ReserveShadow claims the ticket atomically and can replace a recorded intake failure.
+func (s *SQLiteStore) ReserveShadow(ctx context.Context, tr *TaskRun) (bool, error) {
+	result, err := s.write(ctx, tr, updateTaskRun+`, created_at = excluded.created_at WHERE `+shadowIntakeFailure)
 	if err != nil {
 		return false, err
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("counting inserted task runs: %w", err)
+		return false, fmt.Errorf("counting reserved task runs: %w", err)
 	}
 	return count == 1, nil
 }
 
 // Save persists a TaskRun by upserting its row, keyed by ID.
 func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
-	_, err := s.write(ctx, tr, `DO UPDATE SET
-			idempotency_key = excluded.idempotency_key,
-			ticket_id = excluded.ticket_id,
-			state = excluded.state,
-			job_name = excluded.job_name,
-			content_json = excluded.content_json,
-			updated_at = excluded.updated_at`)
+	_, err := s.write(ctx, tr, updateTaskRun)
 	return err
 }
 

@@ -73,6 +73,10 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	for _, tr := range runningTaskRunsToRestore(runs) {
+		if r.config.Shadow && !tr.Shadow {
+			continue
+		}
+
 		if tr.TournamentID != "" {
 			// Tournament progress is held by the in-memory coordinator, which
 			// a restart has lost; a lone candidate cannot be completed.

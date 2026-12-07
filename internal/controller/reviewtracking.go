@@ -53,7 +53,7 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 // rebuilt from it. With the in-memory store this finds nothing, which is
 // correct: there is nothing to restore from.
 func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
-	if r.reviewPoller == nil || r.taskRunStore == nil {
+	if r.config.Shadow || r.reviewPoller == nil || r.taskRunStore == nil {
 		return
 	}
 

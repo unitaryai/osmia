@@ -21,6 +21,8 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/internal/reviewpoller"
+	"github.com/unitaryai/osmia/internal/sandboxbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
@@ -73,39 +75,38 @@ func TestShadowTicketOutcome(t *testing.T) {
 	}
 }
 
-func TestShadowIntakeFailureIsReserved(t *testing.T) {
-	ctx := t.Context()
-	ticket := ticketing.Ticket{ID: "42", Title: "Check logs"}
-	backend := &namedShadowTicketing{mockTicketing: newMockTicketing(nil), workspace: "first-workspace"}
-	store := newShadowTestStore(t)
-	k8s := fake.NewSimpleClientset()
-	r := newShadowTestReconciler(backend, store, k8s)
+func TestShadowIntakeRetriesCorrectedTicket(t *testing.T) {
+	for _, name := range []string{"fresh rejection", "persisted intake failure"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			ticket := ticketing.Ticket{ID: "42", Title: "Check logs"}
+			backend := newMockTicketing(nil)
+			store := newShadowTestStore(t)
+			k8s := fake.NewSimpleClientset()
+			r := newShadowTestReconciler(backend, store, k8s)
 
-	firstErr := r.ProcessTicket(ctx, ticket)
-	require.Error(t, firstErr)
-	restarted := newShadowTestReconciler(backend, store, k8s)
-	require.NoError(t, restarted.ProcessTicket(ctx, ticket))
-
-	runs, err := store.ListByTicketID(ctx, ticket.ID)
-	require.NoError(t, err)
-	require.Len(t, runs, 1)
-	run := runs[0]
-	assert.True(t, run.Shadow)
-	assert.Equal(t, taskrun.StateFailed, run.State)
-	require.NotNil(t, run.Result)
-	assert.Equal(t, firstErr.Error(), run.Result.Summary)
-	assert.Empty(t, run.JobName)
-
-	backend.workspace = "second-workspace"
-	ticket.RepoURL = "https://github.com/org/repo"
-	require.NoError(t, restarted.ProcessTicket(ctx, ticket))
-	jobs, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
-	require.NoError(t, err)
-	require.Len(t, jobs.Items, 1)
-	assert.Empty(t, backend.markedProgress)
-	assert.Empty(t, backend.markedComplete)
-	assert.Empty(t, backend.markedFailed)
-	assert.Empty(t, backend.comments)
+			if name == "persisted intake failure" {
+				id, err := r.shadowRunID(ctx, backend.Name(), ticket)
+				require.NoError(t, err)
+				run, err := newShadowTaskRun(id, ticket, "")
+				require.NoError(t, err)
+				require.NoError(t, run.Transition(taskrun.StateFailed))
+				require.NoError(t, store.Save(ctx, run))
+			} else {
+				require.Error(t, r.ProcessTicket(ctx, ticket))
+				runs, err := store.ListByTicketID(ctx, ticket.ID)
+				require.NoError(t, err)
+				require.Empty(t, runs)
+			}
+			ticket.RepoURL = "https://github.com/org/repo"
+			restarted := newShadowTestReconciler(backend, store, k8s)
+			require.NoError(t, restarted.ProcessTicket(ctx, ticket))
+			jobs, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, jobs.Items, 1)
+			assert.Empty(t, backend.markedProgress)
+		})
+	}
 }
 
 func TestShadowTicketDeduplicatesAfterRestart(t *testing.T) {
@@ -303,7 +304,7 @@ func TestShadowJobMissingAfterRestart(t *testing.T) {
 	require.NotNil(t, run.Result)
 }
 
-func TestShadowStartupPreservesLiveRunWrites(t *testing.T) {
+func TestShadowStartupSkipsLiveRun(t *testing.T) {
 	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	backend := newMockTicketing(nil)
@@ -317,7 +318,126 @@ func TestShadowStartupPreservesLiveRunWrites(t *testing.T) {
 	restarted := newShadowTestReconciler(backend, store, k8s)
 	restarted.config.GuardRails.ApprovalGates = nil
 	require.True(t, restarted.tick(t.Context(), false))
-	assert.Equal(t, []string{"42"}, backend.markedComplete)
+	assert.Empty(t, backend.markedComplete)
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, taskrun.StateRunning, runs[0].State)
+}
+
+func TestShadowSkipsReviewCommentOnOldPR(t *testing.T) {
+	store := newShadowTestStore(t)
+	k8s := fake.NewSimpleClientset()
+	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithReviewPoller(poller))
+	origin := succeeded("original", mr256, time.Now().Add(-time.Hour))
+	require.NoError(t, store.Save(t.Context(), origin))
+
+	r.restoreReviewTracking(t.Context())
+	assert.False(t, poller.IsTracked(mr256))
+
+	// Exercise dispatch with the request an actionable comment would produce.
+	r.processFollowUpTask(t.Context(), reviewpoller.FollowUpRequest{
+		PRURL: mr256, TicketID: origin.TicketID, RepoURL: repo,
+		EnrichedDescription: "Please fix the error handling", ReplyCommentIDs: []string{"1"},
+	})
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
+}
+
+func TestSandboxPromptRendersModelRefOnlyInShadow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shadow bool
+	}{
+		{name: "shadow", shadow: true},
+		{name: "live"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k8s := fake.NewSimpleClientset()
+			eng := &shadowCredentialEngine{
+				mockEngine: mockEngine{name: "codex"},
+				secretRefs: map[string]engine.SecretKeyRef{
+					"OPENAI_API_KEY": {SecretName: "model-credentials", Key: "api-key"},
+				},
+			}
+			r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s,
+				WithEngine(eng), WithJobBuilder(sandboxbuilder.New("test-ns", config.SandboxConfig{})))
+			r.config.Shadow = tc.shadow
+			r.config.GuardRails.ApprovalGates = nil
+
+			require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: "https://github.com/org/repo"}))
+			jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, jobs.Items, 1)
+			container := jobs.Items[0].Spec.Template.Spec.Containers[0]
+			var refs []string
+			for _, env := range container.Env {
+				if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+					refs = append(refs, env.Name)
+				}
+			}
+			if tc.shadow {
+				assert.Equal(t, []string{"OPENAI_API_KEY"}, refs)
+				assert.Empty(t, container.EnvFrom)
+			} else {
+				assert.Empty(t, refs)
+			}
+		})
+	}
+}
+
+func TestShadowSandboxRefusesNonModelCommandRef(t *testing.T) {
+	k8s := fake.NewSimpleClientset()
+	cfg := command.Config{
+		Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
+		SecretKeyRefs: map[string]engine.SecretKeyRef{"TOOL_KEY": {SecretName: "tool-auth", Key: "key"}},
+	}
+	r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s, WithEngine(command.New(cfg)),
+		WithJobBuilder(sandboxbuilder.New("test-ns", config.SandboxConfig{})))
+	r.config.Engines.Default = command.Name
+	r.config.Engines.Command = &cfg
+	require.Error(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: "https://github.com/org/repo"}))
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, jobs.Items)
+}
+
+func TestShadowDispatchChecksCredentialEnvironmentNames(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     map[string]string
+		refs    map[string]engine.SecretKeyRef
+		refused bool
+	}{
+		{name: "SCM token in a different Secret", refs: map[string]engine.SecretKeyRef{
+			"GITLAB_TOKEN": {SecretName: "unrelated-secret", Key: "key"},
+		}, refused: true},
+		{name: "literal SCM origin", env: map[string]string{"GITLAB_URL": "https://gitlab.example.com"}},
+		{name: "SCM URL with user info", env: map[string]string{"GITLAB_URL": "https://user@gitlab.example.com"}, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k8s := fake.NewSimpleClientset()
+			cfg := command.Config{
+				Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
+				Env: tc.env, SecretKeyRefs: tc.refs,
+			}
+			r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s, WithEngine(command.New(cfg)))
+			r.config.Engines.Default = command.Name
+			r.config.Engines.Command = &cfg
+			err := r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: "https://gitlab.example.com/team/repo"})
+			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, listErr)
+			if tc.refused {
+				require.Error(t, err)
+				assert.Empty(t, jobs.Items)
+			} else {
+				require.NoError(t, err)
+				assert.Len(t, jobs.Items, 1)
+			}
+		})
+	}
 }
 
 type shadowCredentialEngine struct {
@@ -437,8 +557,8 @@ func (b *namedShadowTicketing) WorkspaceID(context.Context) (string, error) {
 	return b.workspace, nil
 }
 
-func (b *namedShadowTicketing) GetTicket(context.Context, string) (ticketing.Ticket, error) {
-	return b.story, nil
+func (b *namedShadowTicketing) GetReadyTicket(context.Context, string) (ticketing.Ticket, bool, error) {
+	return b.story, true, nil
 }
 
 func (*namedShadowTicketing) Name() string { return "shortcut" }
@@ -471,6 +591,43 @@ func TestShadowRecoversJobWhenCreateResponseIsLost(t *testing.T) {
 	assert.Equal(t, "created despite timeout", runs[0].Result.Summary)
 }
 
+func TestShadowShortcutWebhookAppliesPollingFilters(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/member":
+			_, _ = fmt.Fprint(w, `{"workspace2":{"id":"team-id"}}`)
+		case "/api/v3/members":
+			_, _ = fmt.Fprint(w, `[{"id":"assigned","profile":{"mention_name":"osmia"}}]`)
+		case "/api/v3/workflows":
+			_, _ = fmt.Fprint(w, `[{"id":1,"states":[{"id":500,"name":"Ready"}]}]`)
+		case "/api/v3/stories/1":
+			_, _ = fmt.Fprint(w, `{"id":1,"workflow_state_id":500,"owner_ids":["assigned"],"labels":[{"name":"osmia-failed"}],"description":"https://github.com/org/repo"}`)
+		case "/api/v3/stories/2":
+			_, _ = fmt.Fprint(w, `{"id":2,"workflow_state_id":501,"owner_ids":["assigned"],"description":"https://github.com/org/repo"}`)
+		case "/api/v3/stories/3":
+			_, _ = fmt.Fprint(w, `{"id":3,"workflow_state_id":500,"owner_ids":["another"],"description":"https://github.com/org/repo"}`)
+		case "/api/v3/stories/4":
+			_, _ = fmt.Fprint(w, `{"id":4,"workflow_state_id":500,"owner_ids":["assigned"],"description":"https://github.com/org/repo"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	backend := shortcut.NewShortcutBackend("test", 500, testLogger(),
+		shortcut.WithBaseURL(server.URL+"/api/v3"), shortcut.WithOwnerMentionName("osmia"))
+	require.NoError(t, backend.Init(t.Context()))
+	store := newShadowTestStore(t)
+	r := newShadowTestReconciler(backend, store, fake.NewSimpleClientset())
+
+	for _, id := range []string{"1", "2", "3", "4"} {
+		require.NoError(t, r.ProcessWebhookTicket(t.Context(), "shortcut", ticketing.Ticket{ID: id}))
+	}
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, "4", runs[0].TicketID)
+}
+
 func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	const firstStory = "https://app.shortcut.com/team/story/1/first"
 	cursors := make(chan string, 3)
@@ -480,7 +637,7 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"workspace2":{"id":"team-id"}}`)
 			return
 		case "/api/v3/stories/1":
-			_, _ = fmt.Fprint(w, `{"id":1,"name":"First task","description":"https://github.com/org/repo"}`)
+			_, _ = fmt.Fprint(w, `{"id":1,"name":"First task","workflow_state_id":500,"description":"https://github.com/org/repo"}`)
 			return
 		}
 		cursor := r.URL.Query().Get("cursor")

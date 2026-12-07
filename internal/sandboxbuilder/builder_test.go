@@ -120,6 +120,25 @@ func TestBuild_DefaultGVisorRuntimeClass(t *testing.T) {
 	assert.Equal(t, "gvisor", *job.Spec.Template.Spec.RuntimeClassName)
 }
 
+func TestBuildSecretKeyRefsAreScopedToCommand(t *testing.T) {
+	for _, name := range []string{"claude-code", "command"} {
+		t.Run(name, func(t *testing.T) {
+			spec := validSpec()
+			spec.SecretKeyRefs = map[string]engine.SecretKeyRef{"TOKEN": {SecretName: "tool-auth", Key: "token"}}
+			job, err := New("default", config.SandboxConfig{}).Build("tr-1", name, spec)
+			require.NoError(t, err)
+			env := job.Spec.Template.Spec.Containers[0].Env
+			if name != "command" {
+				require.Len(t, env, 1)
+				return
+			}
+			require.Len(t, env, 2)
+			assert.Equal(t, "tool-auth", env[1].ValueFrom.SecretKeyRef.Name)
+			assert.Equal(t, "token", env[1].ValueFrom.SecretKeyRef.Key)
+		})
+	}
+}
+
 func TestBuild_KataRuntimeClassOverride(t *testing.T) {
 	cfg := config.SandboxConfig{
 		RuntimeClass: "kata",
@@ -358,22 +377,4 @@ func TestBuild_PodAnnotations(t *testing.T) {
 	ann := job.Spec.Template.Annotations
 	assert.Equal(t, "true", ann["karpenter.sh/do-not-disrupt"])
 	assert.Equal(t, "true", ann[annotationSandboxClaim], "the sandbox claim marker must not be switchable by config")
-}
-
-func TestBuildRendersModelSecretKeyReference(t *testing.T) {
-	job, err := New("test-ns", config.SandboxConfig{}).Build("test-run", "codex", &engine.ExecutionSpec{
-		Image: "agent:test", Command: []string{"agent"},
-		SecretKeyRefs: map[string]engine.SecretKeyRef{
-			"OPENAI_API_KEY": {SecretName: "model-credentials", Key: "api-key"},
-		},
-	})
-	require.NoError(t, err)
-	container := job.Spec.Template.Spec.Containers[0]
-	require.Len(t, container.Env, 1)
-	assert.Equal(t, "OPENAI_API_KEY", container.Env[0].Name)
-	require.NotNil(t, container.Env[0].ValueFrom)
-	require.NotNil(t, container.Env[0].ValueFrom.SecretKeyRef)
-	assert.Equal(t, "model-credentials", container.Env[0].ValueFrom.SecretKeyRef.Name)
-	assert.Equal(t, "api-key", container.Env[0].ValueFrom.SecretKeyRef.Key)
-	assert.Empty(t, container.EnvFrom)
 }

@@ -61,13 +61,13 @@ func (r *Reconciler) ticketingForPolicy(shadow bool) ticketWriter {
 }
 
 type shadowStore interface {
-	Exists(context.Context, string) (bool, error)
-	Create(context.Context, *taskrun.TaskRun) (bool, error)
+	ShadowTicketClaimed(context.Context, string) (bool, error)
+	ReserveShadow(context.Context, *taskrun.TaskRun) (bool, error)
 }
 
 type shortcutShadowSource interface {
 	WorkspaceID(context.Context) (string, error)
-	GetTicket(context.Context, string) (ticketing.Ticket, error)
+	GetReadyTicket(context.Context, string) (ticketing.Ticket, bool, error)
 }
 
 func (r *Reconciler) shadowRunID(ctx context.Context, provider string, ticket ticketing.Ticket) (string, error) {
@@ -143,29 +143,6 @@ func newShadowTaskRun(id string, ticket ticketing.Ticket, engineName string) (*t
 		return nil, err
 	}
 	return tr, nil
-}
-
-func recordIntakeFailure(ctx context.Context, store shadowStore, id string, ticket ticketing.Ticket, failure error) error {
-	if store == nil {
-		return failure
-	}
-	tr, err := newShadowTaskRun(id, ticket, "")
-	if err != nil {
-		return errors.Join(failure, err)
-	}
-	if err := tr.Transition(taskrun.StateFailed); err != nil {
-		return errors.Join(failure, err)
-	}
-	tr.Result = &engine.TaskResult{Summary: failure.Error()}
-	created, err := store.Create(ctx, tr)
-	if err != nil {
-		return fmt.Errorf("recording shadow intake failure (%w): %w", failure, err)
-	}
-	if !created {
-		return nil
-	}
-	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
-	return failure
 }
 
 func ticketCacheKey(tr *taskrun.TaskRun) string {

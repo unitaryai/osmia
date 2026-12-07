@@ -67,7 +67,7 @@ On first attempts, the controller does not set either field. When session persis
 
 #### Execution modes
 
-`Task.ExecutionMode` says how the agent treats the repository. Every built-in engine reads it through `Task.ResolveExecutionMode()`, which also rejects a task that does not fit its mode (an unknown mode, a missing `RepoURL`, or a `CheckoutRef` that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as `deadbeef`, must be given as a full ref: `refs/heads/deadbeef`.
+`Task.ExecutionMode` says how the agent treats the repository. Every built-in engine reads it through `Task.ResolveExecutionMode()`, which also rejects a task that does not fit its mode (an unknown mode, a missing `RepoURL`, or a `CheckoutRef` that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as `deadbeef`, must be given as a full ref: `refs/heads/deadbeef`. The same applies to a branch starting with `+`, which git would otherwise read as a refspec force marker: `refs/heads/+feature`.
 
 | Mode | What the agent does | Selected when |
 |---|---|---|

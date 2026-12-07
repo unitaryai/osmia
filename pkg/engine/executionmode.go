@@ -45,9 +45,12 @@ const GitCredentialCommands = "   # Configure git credentials from SCM token env
 
 // shellSafeRefPattern matches the characters a CheckoutRef may contain. The
 // ref is interpolated into shell commands in the prompt, so anything outside
-// this set is rejected rather than quoted. A leading '-' is excluded so the
-// ref can never be read as a git option.
-var shellSafeRefPattern = regexp.MustCompile(`^[A-Za-z0-9._+][A-Za-z0-9._/+-]*$`)
+// this set is rejected rather than quoted. The first character excludes '-',
+// so the ref can never be read as a git option, and '+', which git fetch
+// reads as the force marker of a refspec and strips, so "+feature" would
+// fetch branch "feature". A branch starting with '+' can still be given as
+// refs/heads/+feature.
+var shellSafeRefPattern = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._/+-]*$`)
 
 // hexPattern matches a string made only of lower-case hexadecimal digits.
 var hexPattern = regexp.MustCompile(`^[0-9a-f]+$`)

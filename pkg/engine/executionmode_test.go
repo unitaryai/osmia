@@ -130,6 +130,21 @@ func TestResolveExecutionMode(t *testing.T) {
 			wantErr: `checkout ref "--upload-pack=evil" is not a plain git ref`,
 		},
 		{
+			name:    "read_only rejects a ref starting with the refspec force marker",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "+feature"},
+			wantErr: `checkout ref "+feature" is not a plain git ref`,
+		},
+		{
+			name:    "read_only rejects a full ref starting with the refspec force marker",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "+refs/heads/x"},
+			wantErr: `checkout ref "+refs/heads/x" is not a plain git ref`,
+		},
+		{
+			name: "read_only with a branch starting with a plus given as a full ref",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "refs/heads/+feature"},
+			want: ModeReadOnly,
+		},
+		{
 			name:    "read_only rejects a ref containing a range",
 			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "main..feature"},
 			wantErr: `checkout ref "main..feature" is not a plain git ref`,

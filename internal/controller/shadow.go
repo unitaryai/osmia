@@ -151,11 +151,6 @@ func ticketCacheKey(tr *taskrun.TaskRun) string {
 	return tr.TicketID
 }
 
-func shadowNotificationTicket(ticket ticketing.Ticket) ticketing.Ticket {
-	ticket.Title = "[Shadow run] " + ticket.Title
-	return ticket
-}
-
 func (r *Reconciler) recordShadowLaunchFailure(ctx context.Context, tr *taskrun.TaskRun, launchErr error) {
 	cleanupCtx, cancel := detachedCleanupContext(ctx)
 	defer cancel()
@@ -174,7 +169,6 @@ func (r *Reconciler) failShadowLaunch(ctx context.Context, tr *taskrun.TaskRun, 
 		return err
 	}
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
-	r.notifyShadowFailure(ctx, tr)
 	return nil
 }
 
@@ -218,18 +212,4 @@ func (r *Reconciler) restoreShadowJob(ctx context.Context, tr *taskrun.TaskRun) 
 		r.startStreamReader(ctx, tr)
 	}
 	return true, false, nil
-}
-
-func (r *Reconciler) notifyShadowFailure(ctx context.Context, tr *taskrun.TaskRun) {
-	ticket := shadowNotificationTicket(ticketing.Ticket{
-		ID: tr.TicketID, Title: tr.TicketTitle, ExternalURL: tr.TicketURL,
-	})
-	result := *tr.Result
-	result.Success = false
-	for _, notifier := range r.notifiers {
-		if err := notifier.NotifyComplete(ctx, ticket, result, tr.NotificationThreadRef); err != nil {
-			r.logger.ErrorContext(ctx, "shadow failure notification failed", "ticket_id", tr.TicketID, "error", err)
-		}
-	}
-	r.updateNotificationStatus(ctx, tr.NotificationThreadRef, fmt.Sprintf("❌ *Osmia failed:* %s", ticket.Title))
 }

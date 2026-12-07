@@ -47,9 +47,8 @@ func TestShadowTicketOutcome(t *testing.T) {
 			backend := newMockTicketing([]ticketing.Ticket{ticket})
 			store := newShadowTestStore(t)
 			k8s := fake.NewSimpleClientset()
-			notifier := &shadowTestNotifier{}
 			reviewer := &shadowTestReviewer{}
-			r := newShadowTestReconciler(backend, store, k8s, WithNotifier(notifier), WithReviewBackend(reviewer))
+			r := newShadowTestReconciler(backend, store, k8s, WithReviewBackend(reviewer))
 
 			require.True(t, r.tick(ctx, false))
 			setShadowJobOutcome(t, k8s, batchv1.JobComplete, tt.payload)
@@ -70,7 +69,6 @@ func TestShadowTicketOutcome(t *testing.T) {
 			assert.Empty(t, backend.markedComplete)
 			assert.Empty(t, backend.markedFailed)
 			assert.Empty(t, backend.comments)
-			assert.Equal(t, []string{"[Shadow run] Review logging", "[Shadow run] Review logging"}, notifier.titles)
 		})
 	}
 }
@@ -194,21 +192,6 @@ type shadowTestReviewer struct {
 func (r *shadowTestReviewer) ReviewDiff(context.Context, string, string) (*review.GateResult, error) {
 	r.calls++
 	return &review.GateResult{}, nil
-}
-
-type shadowTestNotifier struct {
-	spyNotifier
-	titles []string
-}
-
-func (n *shadowTestNotifier) NotifyStart(_ context.Context, ticket ticketing.Ticket) (string, error) {
-	n.titles = append(n.titles, ticket.Title)
-	return "thread", nil
-}
-
-func (n *shadowTestNotifier) NotifyComplete(_ context.Context, ticket ticketing.Ticket, _ engine.TaskResult, _ string) error {
-	n.titles = append(n.titles, ticket.Title)
-	return nil
 }
 
 func setShadowJobOutcome(t *testing.T, k8s *fake.Clientset, condition batchv1.JobConditionType, result string) {
@@ -460,7 +443,7 @@ func TestShadowDispatchWithholdsControllerCredentials(t *testing.T) {
 	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	eng := &shadowCredentialEngine{mockEngine: mockEngine{name: "codex"}}
-	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithEngine(eng), WithNotifier(&shadowTestNotifier{}))
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithEngine(eng))
 	r.config.SCM = config.SCMConfig{Backend: "github", Config: map[string]any{"token_secret": "scm-token"}}
 	r.config.Notifications.Channels = []config.ChannelConfig{{Backend: "slack", Config: map[string]any{
 		"token_secret": "slack-token", "channel_id": "channel",

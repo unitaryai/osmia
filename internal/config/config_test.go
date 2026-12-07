@@ -1322,6 +1322,22 @@ func TestShadowConfigRefusesUnsafeIntake(t *testing.T) {
 	require.Error(t, cfg.Validate())
 }
 
+func TestShadowConfigRefusesNotificationChannels(t *testing.T) {
+	cfg := &Config{
+		Shadow:       true,
+		Engines:      EnginesConfig{Default: "claude-code"},
+		TaskRunStore: TaskRunStoreConfig{Backend: "sqlite"},
+	}
+	require.NoError(t, cfg.Validate())
+
+	for _, backend := range []string{"discord", "slack", "telegram"} {
+		t.Run(backend, func(t *testing.T) {
+			cfg.Notifications.Channels = []ChannelConfig{{Backend: backend}}
+			require.ErrorContains(t, cfg.Validate(), "notifications.channels")
+		})
+	}
+}
+
 func TestLoad_CallbacksConfig(t *testing.T) {
 	yamlConfig := `
 ticketing:

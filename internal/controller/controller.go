@@ -992,9 +992,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	// Send start notification before building the spec so that the returned
 	// thread reference can be injected into the container environment, allowing
 	// agent pods to post threaded Slack replies via the MCP server.
-	if tr.Shadow {
-		tr.NotificationThreadRef = r.notifyStart(ctx, shadowNotificationTicket(ticket))
-	} else {
+	if !tr.Shadow {
 		tr.NotificationThreadRef = r.runNotifyStart(ctx, ticket)
 		injectThreadRef(&engineCfg, tr.NotificationThreadRef)
 	}
@@ -1342,13 +1340,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		}
 	}
 
-	if tr.Shadow {
-		cachedTicket = shadowNotificationTicket(ticketing.Ticket{
-			ID: tr.TicketID, Title: tr.TicketTitle, ExternalURL: tr.TicketURL,
-		})
-		hasTicket = true
-	}
-	if hasTicket {
+	if !tr.Shadow && hasTicket {
 		// Post detailed completion to the thread (no broadcast).
 		for _, n := range r.notifiers {
 			if err := n.NotifyComplete(ctx, cachedTicket, result, tr.NotificationThreadRef); err != nil {
@@ -1939,9 +1931,7 @@ func (r *Reconciler) reportFailedRunOnTicket(ctx context.Context, tr *taskrun.Ta
 	}
 
 	// Update the original notification message with failure status.
-	if tr.Shadow {
-		r.notifyShadowFailure(ctx, tr)
-	} else {
+	if !tr.Shadow {
 		r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
 			fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
 	}

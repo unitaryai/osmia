@@ -2014,7 +2014,12 @@
 
 
 <h1 id="design-use-case-abstraction-and-shadow-mode">Design: Use-Case Abstraction and Shadow Mode<a class="headerlink" href="#design-use-case-abstraction-and-shadow-mode" title="Permanent link">&para;</a></h1>
-<p>Status: proposed, no code changes yet.
+<p>Status: partially implemented. <code>internal/usecase</code> holds the <code>Definition</code>
+registry and <code>TaskRun.UseCase</code> tagging; the execution-mode taxonomy of
+section 5 is implemented in <code>pkg/engine</code> (<code>engine.ExecutionMode</code>,
+<code>Task.ExecutionMode</code>, <code>Task.ResolveExecutionMode</code>), and every built-in
+engine honours <code>read_only</code>. Gate and result-handler dispatch, and shadow
+mode, are not yet implemented.
 Owner: controller team.
 Related: <a href="../../roadmap/#24-non-standard-task-types-analysis-reporting-review">roadmap item 24</a>.</p>
 <h2 id="1-context-and-motivation">1. Context and motivation<a class="headerlink" href="#1-context-and-motivation" title="Permanent link">&para;</a></h2>
@@ -2265,8 +2270,11 @@ satisfy roadmap item 24.</p>
 <p>Roadmap item 24 already names the three modes needed:</p>
 <ul>
 <li><code>clone_push_mr</code>: today's default. Clone, branch, commit, push, open an MR.</li>
-<li><code>read_only</code>: no git clone; the agent works against a live checkout or
-  read-only mirror, or does not touch a repository filesystem at all.</li>
+<li><code>read_only</code>: the agent checks out the repository read-only (for a
+  merge request review, its head ref, detached) and never branches,
+  commits, pushes, or opens an MR. As implemented, the agent clones the
+  repository itself; mounting a pre-cloned, read-only checkout instead is a
+  later change that keeps the same mode.</li>
 <li><code>api_read</code>: no workspace, no clone; the agent only calls SCM/ticketing
   APIs (for example, "list open MRs needing review").</li>
 </ul>
@@ -2300,14 +2308,19 @@ to every engine's <code>BuildPrompt</code>. Concretely:</p>
 <a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">ModeClonePushMR</span>
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="p">}</span>
 </code></pre></div>
-<p>Each engine's <code>BuildPrompt</code> and <code>BuildExecutionSpec</code> would eventually branch
-on <code>effectiveMode()</code> instead of <code>task.RepoURL != ""</code> directly, but the
-inferred default for existing callers does not change, so this can land
-without touching every engine implementation in the same PR. This taxonomy
-should be coordinated with any parallel engine-parity work on the prompt
-contract (for example Codex/Aider <code>BuildPrompt</code> equivalents), since
-<code>read_only</code> and <code>api_read</code> prompts need equivalent treatment in every
-engine, not only claude-code.</p>
+<p>Implementation note: the helper landed as <code>Task.ResolveExecutionMode()</code> in
+<code>pkg/engine</code>, not in <code>internal/usecase</code>, because public engine packages
+cannot import <code>internal/</code> and are the code that branches on the mode. It
+infers <code>api_read</code> for an empty <code>RepoURL</code>, settling the open choice in the
+sketch above. A use case's mode is meant to reach engines by being copied
+onto <code>engine.Task.ExecutionMode</code> when the task is built; no controller path
+does that yet, so today only a caller that sets the field explicitly gets
+<code>read_only</code>. Every built-in engine's <code>BuildPrompt</code> and <code>BuildExecutionSpec</code>
+now branch on the resolved mode instead of <code>task.RepoURL != ""</code> directly,
+and the inferred default leaves existing callers' prompts and specs
+unchanged. Retry, fallback, and continuation paths in the controller
+rebuild <code>engine.Task</code> from the ticket, so they must carry <code>ExecutionMode</code>
+and <code>CheckoutRef</code> forward before any use case dispatches <code>read_only</code> work.</p>
 <h2 id="6-result-handler-taxonomy">6. Result-handler taxonomy<a class="headerlink" href="#6-result-handler-taxonomy" title="Permanent link">&para;</a></h2>
 <p>Three handlers, one already implicit, one fixing existing warts, one new:</p>
 <ul>

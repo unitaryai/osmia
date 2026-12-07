@@ -1244,6 +1244,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Task">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#execution-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Execution modes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -2442,6 +2459,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Task">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#execution-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Execution modes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
         
           <li class="md-nav__item">
@@ -3096,7 +3130,9 @@
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">    </span><span class="nx">MemoryContext</span><span class="w">   </span><span class="kt">string</span><span class="w">            </span><span class="c1">// Prior-knowledge injected from episodic memory.</span>
 <a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">    </span><span class="nx">PriorBranchName</span><span class="w"> </span><span class="kt">string</span><span class="w">            </span><span class="c1">// Git branch from a previous attempt (git-based continuation).</span>
 <a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">    </span><span class="nx">SessionID</span><span class="w">       </span><span class="kt">string</span><span class="w">            </span><span class="c1">// Claude Code session ID for --resume (session-persistence continuation).</span>
-<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="p">}</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">    </span><span class="nx">ExecutionMode</span><span class="w">   </span><span class="nx">ExecutionMode</span><span class="w">     </span><span class="c1">// clone_push_mr, read_only or api_read; inferred from RepoURL when empty.</span>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">    </span><span class="nx">CheckoutRef</span><span class="w">     </span><span class="kt">string</span><span class="w">            </span><span class="c1">// Git ref a read_only task inspects (e.g. refs/merge-requests/12/head).</span>
+<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="p">}</span>
 </code></pre></div>
 <p><code>PriorBranchName</code> and <code>SessionID</code> represent two continuation strategies that can coexist:</p>
 <table>
@@ -3124,6 +3160,41 @@
 </tbody>
 </table>
 <p>On first attempts, the controller does not set either field. When session persistence is enabled, the engine itself derives a deterministic session ID from <code>TaskRunID</code> and launches Claude Code with <code>--session-id &lt;id&gt;</code>. On subsequent retries the controller passes the known session ID via <code>SessionID</code>, and the engine switches to <code>--resume &lt;id&gt;</code> to continue the prior conversation.</p>
+<h4 id="execution-modes">Execution modes<a class="headerlink" href="#execution-modes" title="Permanent link">&para;</a></h4>
+<p><code>Task.ExecutionMode</code> says how the agent treats the repository. Every built-in engine reads it through <code>Task.ResolveExecutionMode()</code>, which also rejects a task that does not fit its mode (an unknown mode, a missing <code>RepoURL</code>, or a <code>CheckoutRef</code> that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as <code>deadbeef</code>, must be given as a full ref: <code>refs/heads/deadbeef</code>. The same applies to a branch starting with <code>+</code>, which git would otherwise read as a refspec force marker: <code>refs/heads/+feature</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>What the agent does</th>
+<th>Selected when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>clone_push_mr</code></td>
+<td>Clones the repository, branches, commits, pushes and opens a merge request</td>
+<td><code>ExecutionMode</code> is empty and <code>RepoURL</code> is set (the ticketing default), or set explicitly</td>
+</tr>
+<tr>
+<td><code>read_only</code></td>
+<td>Clones the repository and checks out <code>CheckoutRef</code> detached (the default branch when it is empty, even in a reused workspace), then reports in <code>result.json</code>. It never branches, commits, pushes or opens a merge request</td>
+<td>Set explicitly; requires <code>RepoURL</code></td>
+</tr>
+<tr>
+<td><code>api_read</code></td>
+<td>Works in <code>/workspace</code> with no checkout and only calls SCM or ticketing APIs (incident triage)</td>
+<td><code>ExecutionMode</code> is empty and <code>RepoURL</code> is empty, or set explicitly</td>
+</tr>
+</tbody>
+</table>
+<p>Leaving <code>ExecutionMode</code> empty keeps the prompts and specs every engine produced before modes existed. An explicitly set mode is passed to the agent container as <code>OSMIA_EXECUTION_MODE</code>, after the engine configuration's own environment so it cannot be overridden.</p>
+<p>How each engine enforces <code>read_only</code>:</p>
+<ul>
+<li><strong>All engines</strong>: the prompt's instructions are replaced by the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.</li>
+<li><strong>Claude Code</strong>: the job spec also denies <code>git push</code>, <code>git commit</code>, <code>git checkout -b</code>/<code>-B</code>, <code>git switch -c</code>/<code>-C</code>/<code>--create</code>/<code>--force-create</code>, <code>glab mr create</code> and <code>gh pr create</code> through <code>--disallowedTools</code>, after any configured <code>tool_blacklist</code>. These rules match by command prefix, so they stop the usual spellings rather than every one.</li>
+</ul>
+<p>The agent still clones with whatever SCM token the deployment injects. For a guarantee that does not depend on the agent, give <code>read_only</code> work a token with read-only scope.</p>
 <h3 id="engineconfig">EngineConfig<a class="headerlink" href="#engineconfig" title="Permanent link">&para;</a></h3>
 <p>Runtime configuration passed to the engine:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kd">type</span><span class="w"> </span><span class="nx">EngineConfig</span><span class="w"> </span><span class="kd">struct</span><span class="w"> </span><span class="p">{</span>

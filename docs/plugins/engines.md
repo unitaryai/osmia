@@ -258,6 +258,7 @@ The `PostToolUse` hook writes heartbeat telemetry to `/workspace/heartbeat.json`
 |---|---|---|
 | `ANTHROPIC_API_KEY` | K8s Secret `osmia-anthropic-key` | API authentication |
 | `OSMIA_TASK_ID` | Controller | Unique task identifier |
+| `OSMIA_TASK_RUN_ID` | Controller | Task run identifier, shared across its retries |
 | `OSMIA_TICKET_ID` | Controller | Source ticket identifier |
 | `OSMIA_REPO_URL` | Ticket | Repository to work on |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Engine | Always set to `1` |
@@ -762,6 +763,7 @@ Codex reads repository conventions from `AGENTS.md` (rather than `CLAUDE.md`). I
 |---|---|---|
 | `OPENAI_API_KEY` | K8s Secret `openai-api-key` | API authentication |
 | `OSMIA_TASK_ID` | Controller | Unique task identifier |
+| `OSMIA_TASK_RUN_ID` | Controller | Task run identifier, shared across its retries |
 | `OSMIA_TICKET_ID` | Controller | Source ticket identifier |
 | `OSMIA_REPO_URL` | Ticket | Repository to work on |
 
@@ -989,11 +991,7 @@ func (e *MyEngine) BuildExecutionSpec(task engine.Task, config engine.EngineConf
     return &engine.ExecutionSpec{
         Image:   image,
         Command: []string{"my-cli", "--prompt", prompt},
-        Env: map[string]string{
-            "OSMIA_TASK_ID":   task.ID,
-            "OSMIA_TICKET_ID": task.TicketID,
-            "OSMIA_REPO_URL":  task.RepoURL,
-        },
+        Env:     task.Environment(),
         SecretEnv: map[string]string{
             "MY_API_KEY": "my-api-key-secret",
         },

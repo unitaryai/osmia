@@ -4067,6 +4067,7 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 	judgeTask := engine.Task{
 		ID:          t.TicketID + "-judge",
 		TicketID:    t.TicketID,
+		TaskRunID:   judgeRunID,
 		Title:       "Tournament Judge: " + t.TicketID,
 		Description: judgePrompt,
 	}

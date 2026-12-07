@@ -69,25 +69,25 @@ func TestRuleBasedClassifier_Classify(t *testing.T) {
 		},
 		{
 			name:         "error keyword classifies as requires-action/error",
-			comment:      scm.ReviewComment{ID: "7", Author: "bob", Body: "This will crash in production."},
+			comment:      scm.ReviewComment{ID: "7", Author: "reviewer", Body: "This will crash in production."},
 			wantClass:    ClassificationRequiresAction,
 			wantSeverity: "error",
 		},
 		{
 			name:         "warning keyword classifies as requires-action/warning",
-			comment:      scm.ReviewComment{ID: "8", Author: "bob", Body: "Please consider renaming this variable."},
+			comment:      scm.ReviewComment{ID: "8", Author: "reviewer", Body: "Please consider renaming this variable."},
 			wantClass:    ClassificationRequiresAction,
 			wantSeverity: "warning",
 		},
 		{
 			name:         "informational keyword classifies as informational",
-			comment:      scm.ReviewComment{ID: "9", Author: "bob", Body: "LGTM, thanks!"},
+			comment:      scm.ReviewComment{ID: "9", Author: "reviewer", Body: "LGTM, thanks!"},
 			wantClass:    ClassificationInformational,
 			wantSeverity: "info",
 		},
 		{
 			name:         "no keyword match falls back to informational",
-			comment:      scm.ReviewComment{ID: "10", Author: "bob", Body: "Interesting approach here."},
+			comment:      scm.ReviewComment{ID: "10", Author: "reviewer", Body: "Interesting approach here."},
 			wantClass:    ClassificationInformational,
 			wantSeverity: "info",
 		},
@@ -99,7 +99,7 @@ func TestRuleBasedClassifier_Classify(t *testing.T) {
 		},
 		{
 			name:         "mixed-case body keyword still matches",
-			comment:      scm.ReviewComment{ID: "12", Author: "bob", Body: "This is BROKEN and needs a Fix."},
+			comment:      scm.ReviewComment{ID: "12", Author: "reviewer", Body: "This is BROKEN and needs a Fix."},
 			wantClass:    ClassificationRequiresAction,
 			wantSeverity: "error",
 		},

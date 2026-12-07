@@ -2,14 +2,12 @@
 package command
 
 import (
-	_ "crypto/sha256" // Enable validation of SHA-256 image digests.
-	_ "crypto/sha512" // Enable validation of SHA-384 and SHA-512 image digests.
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
-	"github.com/distribution/reference"
+	"gopkg.in/yaml.v3"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 )
@@ -32,12 +30,28 @@ type Config struct {
 	ActiveDeadlineSeconds int                            `yaml:"active_deadline_seconds,omitempty"`
 }
 
+// UnmarshalYAML rejects unknown keys in the command engine configuration.
+func (c *Config) UnmarshalYAML(value *yaml.Node) error {
+	type plain Config
+	decoded := struct {
+		*plain  `yaml:",inline"`
+		Unknown map[string]yaml.Node `yaml:",inline"`
+	}{plain: (*plain)(c)}
+	if err := value.Decode(&decoded); err != nil {
+		return err
+	}
+	if keys := slices.Sorted(maps.Keys(decoded.Unknown)); len(keys) > 0 {
+		return fmt.Errorf("engines.command: unknown key %q", keys[0])
+	}
+	return nil
+}
+
 // Validate checks that the container can be configured with an image and argv.
 func (c Config) Validate() error {
 	if c.Image == "" {
 		return fmt.Errorf("image is required")
 	}
-	if _, err := reference.Parse(c.Image); err != nil {
+	if !validImageReference(c.Image) {
 		return fmt.Errorf("image must be a valid container image reference")
 	}
 	if err := validateArgv("command", c.Command); err != nil {
@@ -57,6 +71,15 @@ func (c Config) Validate() error {
 		}
 		if _, exists := c.SecretKeyRefs[name]; exists {
 			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.SecretKeyRefs)) {
+		ref := c.SecretKeyRefs[name]
+		if strings.TrimSpace(ref.SecretName) == "" {
+			return fmt.Errorf("secret_key_refs.%s.secret_name is required", name)
+		}
+		if strings.TrimSpace(ref.Key) == "" {
+			return fmt.Errorf("secret_key_refs.%s.key is required", name)
 		}
 	}
 	return nil

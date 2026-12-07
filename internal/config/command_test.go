@@ -10,26 +10,31 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
-func TestLoadRejectsInvalidCommandConfiguration(t *testing.T) {
+func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 	const validCommand = "  command:\n    image: tool:v1\n    command: [tool]\n"
-	for _, tt := range []struct{ name, yaml string }{
-		{"missing block", "  default: command\n"},
-		{"invalid image", "  command:\n    image: https://example.com/tool\n    command: [tool]\n"},
-		{"missing executable", "  command:\n    image: tool:v1\n"},
-		{"literal task identity override", validCommand + "    env: {OSMIA_TASK_ID: override}\n"},
-		{"literal task run identity override", validCommand + "    env: {OSMIA_TASK_RUN_ID: override}\n"},
-		{"secret task identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n"},
-		{"secret task run identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_RUN_ID: {secret_name: tool-auth, key: token}}\n"},
-		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n"},
-		{"empty shadow argv", validCommand + "    shadow_command: []\n"},
-		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n"},
-		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n"},
+	for _, tt := range []struct{ name, yaml, wantError string }{
+		{"missing block", "  default: command\n", "engines.command"},
+		{"invalid image", "  command:\n    image: https://example.com/tool\n    command: [tool]\n", "image must be a valid container image reference"},
+		{"missing executable", "  command:\n    image: tool:v1\n", "command must contain an executable"},
+		{"literal task identity override", validCommand + "    env: {OSMIA_TASK_ID: override}\n", "env.OSMIA_TASK_ID"},
+		{"literal task run identity override", validCommand + "    env: {OSMIA_TASK_RUN_ID: override}\n", "env.OSMIA_TASK_RUN_ID"},
+		{"secret task identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_TASK_ID"},
+		{"secret task run identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_RUN_ID: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_TASK_RUN_ID"},
+		{"unsupported secret_env", validCommand + "    secret_env: {TOOL_CONFIG: tool-auth}\n", `engines.command: unknown key "secret_env"`},
+		{"misspelt key", validCommand + "    active_deadline_second: 120\n", `engines.command: unknown key "active_deadline_second"`},
+		{"unknown merged key", validCommand + "    <<: {secret_env: {TOOL_CONFIG: tool-auth}}\n", `engines.command: unknown key "secret_env"`},
+		{"missing secret name", validCommand + "    secret_key_refs: {TOOL_TOKEN: {key: token}}\n", "secret_key_refs.TOOL_TOKEN.secret_name is required"},
+		{"missing secret key", validCommand + "    secret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth}}\n", "secret_key_refs.TOOL_TOKEN.key is required"},
+		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n", "shadow_command"},
+		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
+		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
+		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_SHADOW"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
 			_, err := Load(path)
-			require.Error(t, err)
+			require.ErrorContains(t, err, tt.wantError)
 		})
 	}
 }

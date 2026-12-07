@@ -1057,6 +1057,17 @@ ticketing:
 			wantToken: "from-bare-env",
 		},
 		{
+			name:    "kubernetes escape is preserved outside the command engine",
+			envVars: map[string]string{"OSMIA_TEST_TOKEN": "fixture"},
+			yaml: `
+ticketing:
+  backend: shortcut
+  config:
+    token_secret: "${OSMIA_TEST_TOKEN}-$$(POD_NAME)-$OSMIA_TEST_TOKEN"
+`,
+			wantToken: "fixture-$$(POD_NAME)-fixture",
+		},
+		{
 			name:      "unset variable expands to empty string",
 			unsetVars: []string{"OSMIA_TEST_UNSET"},
 			yaml: `

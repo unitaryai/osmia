@@ -34,7 +34,7 @@ import (
 
 const (
 	commandMRURL      = "https://gitlab.com/team/repo/-/merge_requests/42"
-	commandSummary    = "bob fix (abcdef123456)"
+	commandSummary    = "driver fix (abcdef123456)"
 	commandSuccessLog = `{"type":"result","success":true,"summary":"` + commandSummary + `\n\n` + commandMRURL + `","branch_name":"tool/check","merge_request_url":"` + commandMRURL + `"}`
 	ownedCommandPod   = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Succeeded","containerStatuses":[{"name":"agent","state":{"terminated":{"startedAt":"2026-12-05T10:00:00Z"}}}]}}`
 )

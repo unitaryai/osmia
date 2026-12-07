@@ -326,6 +326,11 @@ func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) en
 	return cfg
 }
 
+// The API key secret/key merge only applies to engines that declare
+// engine.CredentialHints (currently only claude-code, falling back to its
+// defaults if the registered engine instance doesn't implement the
+// interface) so that engines without hints keep their pre-existing
+// behaviour of relying on SecretEnv in BuildExecutionSpec instead.
 func (r *Reconciler) modelEngineConfig(ctx context.Context, engineName string) engine.EngineConfig {
 	timeout := r.config.GuardRails.MaxJobDurationMinutes * 60
 	if engineName == command.Name {
@@ -669,6 +674,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 }
 
 func (r *Reconciler) drainReviewFollowUps(ctx context.Context) {
+	// Drain any follow-up requests from the review poller and submit jobs.
 	if r.reviewPoller != nil {
 		for _, req := range r.reviewPoller.DrainFollowUps() {
 			r.processFollowUpTask(ctx, req)
@@ -746,6 +752,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	}
 
 	if !shadow {
+		// Cache the ticket so completion handlers can access its metadata.
 		r.mu.Lock()
 		r.ticketCache[ticket.ID] = ticket
 		r.mu.Unlock()
@@ -757,6 +764,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	if ticket.RepoURL == "" {
 		if r.resolveRepoURL(ctx, &ticket) {
 			if !shadow {
+				// Extraction succeeded — update the cache and continue.
 				r.mu.Lock()
 				r.ticketCache[ticket.ID] = ticket
 				r.mu.Unlock()
@@ -842,6 +850,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		return r.launchTournament(ctx, ticket)
 	}
 
+	// Create and persist the TaskRun.
 	var tr *taskrun.TaskRun
 	if shadow {
 		r.shadowDispatchMu.Lock()
@@ -1623,7 +1632,8 @@ func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason st
 	if tr.Shadow {
 		r.cancelStreamReader(tr.ID)
 	} else {
-		// Let the diagnosis see the agent's final events.
+		// Drain rather than cancel, so the diagnosis below sees the agent's
+		// final events.
 		r.drainStreamReader(ctx, tr.ID)
 	}
 	r.cleanupPRMEvaluator(tr.ID)
@@ -3833,6 +3843,7 @@ func (r *Reconciler) cleanupPodName(taskRunID string) {
 func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Ticket) error {
 	cfg := r.config.CompetitiveExecution
 	candidateCount := cfg.DefaultCandidates
+	// Determine the judge engine.
 	judges := []string{cfg.JudgeEngine}
 	judgeAvailable := r.hasEngine
 	if cfg.JudgeEngine == "" {

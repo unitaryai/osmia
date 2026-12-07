@@ -56,6 +56,9 @@ type launchSpec struct {
 	EngineConfig engine.EngineConfig
 
 	// OnLaunched runs after recording metrics and before starting the stream reader.
+	// Ticketing supplies a closure that calls MarkInProgress and logs
+	// (but does not return) any error; incident triage has no
+	// equivalent step and leaves this nil.
 	OnLaunched func(ctx context.Context)
 
 	// LogMessage and LogFields describe the per-flow "job created" log

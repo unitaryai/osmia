@@ -417,9 +417,17 @@ type searchResponse struct {
 	Next string    `json:"next"`
 }
 
+// PollReadyTickets searches for stories matching every configured workflow
+// mapping's trigger state, merges the results, deduplicates by story ID, and
+// applies exclusion label filtering. If some—but not all—queries fail, the
+// failures are logged as warnings and the partial results are returned. An
+// error is returned only when every query fails.
+//
 // PollReadyTickets returns the first page of each configured trigger state.
 func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
 	var tickets []ticketing.Ticket
+	// Execute one query per trigger state. Tolerate individual failures but
+	// return an error if every query fails.
 	err := b.pollTickets(ctx, false, func(ticket ticketing.Ticket) bool {
 		tickets = append(tickets, ticket)
 		return true
@@ -438,6 +446,7 @@ func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visi
 		return fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
 	}
 
+	// Build exclusion set for client-side filtering.
 	excludeSet := make(map[string]struct{}, len(b.excludeLabels))
 	for _, label := range b.excludeLabels {
 		excludeSet[label] = struct{}{}
@@ -477,7 +486,12 @@ func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visi
 }
 
 func (b *ShortcutBackend) triggerStates() []string {
+	// Collect the state names to query. workflowMappings is always populated
+	// after Init (either directly or synthesised from the legacy fields), but we
+	// also handle the case where Init has not been called and a numeric ID was
+	// provided directly via the constructor.
 	if len(b.workflowMappings) == 0 {
+		// Pre-Init fallback: use the raw legacy fields.
 		switch {
 		case b.workflowStateName != "":
 			return []string{b.workflowStateName}
@@ -489,6 +503,7 @@ func (b *ShortcutBackend) triggerStates() []string {
 	}
 	states := make([]string, 0, len(b.workflowMappings))
 	for _, mapping := range b.workflowMappings {
+		// Prefer the human-readable name; fall back to the numeric ID.
 		name := mapping.TriggerState
 		if name == "" {
 			name = strconv.FormatInt(mapping.triggerStateID, 10)

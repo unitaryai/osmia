@@ -52,7 +52,7 @@ func TestUseCaseFor(t *testing.T) {
 }
 
 func TestNewUseCaseRegistry(t *testing.T) {
-	reg := newUseCaseRegistry()
+	reg := newUseCaseRegistry(nil)
 
 	ticketing, ok := reg.Get(usecase.NameTicketing)
 	assert.True(t, ok)
@@ -73,6 +73,23 @@ func TestNewUseCaseRegistry(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, engine.ModeAPIRead, incident.ExecutionMode)
 	assert.Equal(t, usecase.Gates{}, incident.Gates)
+	assert.Nil(t, ticketing.Callback)
+	assert.Nil(t, incident.Callback)
+}
+
+// TestNewUseCaseRegistryRegistersCallbackHandler checks that every use case
+// gets the callback handler, so a run of either flow that carries a callback
+// URL calls back.
+func TestNewUseCaseRegistryRegistersCallbackHandler(t *testing.T) {
+	handler := testCallbackHandler(callbackSecret)
+
+	reg := newUseCaseRegistry(handler)
+
+	for _, name := range []string{usecase.NameIncidentTriage, usecase.NameTicketing} {
+		def, ok := reg.Get(name)
+		require.True(t, ok, name)
+		assert.Same(t, handler, def.Callback, name)
+	}
 }
 
 // TestNewLaunchTaskRunSetsTenant pins that a TaskRun is tenanted at

@@ -7,11 +7,13 @@
 // This package currently implements only the subset of the design doc's
 // section 4 model needed to register descriptors and tag TaskRuns with
 // their use case: Gates, the ResultHandler interface, and a minimal
-// Definition holding Name/ExecutionMode/Gates/Results. The execution-mode
-// taxonomy itself lives in pkg/engine as engine.ExecutionMode, because
-// engines branch on it when building prompts and execution specs. It is
-// intentionally inert: nothing in the controller consumes a Definition's
-// Gates or Results yet, and ResultHandler has no implementation. The
+// Definition holding Name/ExecutionMode/Gates/Results/Callback. The
+// execution-mode taxonomy itself lives in pkg/engine as
+// engine.ExecutionMode, because engines branch on it when building prompts
+// and execution specs. Nothing in the controller consumes a Definition's
+// Gates or Results yet. Callback is the one result handler that is
+// dispatched: the controller calls it for every run that carries a callback
+// URL once the run has ended (see internal/callback). The
 // function-valued hooks from the design doc's fuller Definition shape
 // (IdempotencyKey, TaskRunID, BuildTask, ConfigureEngine) are not present
 // here; they migrate into this package in a later PR alongside the
@@ -58,13 +60,12 @@ type Gates struct {
 }
 
 // ResultHandler dispatches completion and failure outcomes for a use
-// case's TaskRuns. It is defined here as the target shape for the
-// result-handler taxonomy in section 6 of
-// docs/designs/use-case-abstraction.md (open_mr, notify_only,
-// comment_and_notify), but is not implemented or consumed by any
-// Definition in this PR. handleJobComplete and handleJobFailed continue
-// to call ticketing.MarkComplete/MarkFailed unconditionally, exactly as
-// before; wiring a concrete ResultHandler per use case is the next PR.
+// case's TaskRuns. It is the shape of the result-handler taxonomy in
+// section 6 of docs/designs/use-case-abstraction.md (open_mr,
+// notify_only, comment_and_notify, callback). Only the callback handler
+// is implemented and dispatched; handleJobComplete and handleJobFailed
+// still call ticketing.MarkComplete/MarkFailed unconditionally rather than
+// going through Definition.Results.
 type ResultHandler interface {
 	// OnSuccess runs when a use case's TaskRun completes successfully.
 	OnSuccess(ctx context.Context, tr *taskrun.TaskRun, result *engine.TaskResult) error
@@ -75,8 +76,8 @@ type ResultHandler interface {
 // Definition describes one dispatch pipeline shape. It is a data-driven
 // descriptor, not a Process() entry point: a future PR's shared
 // controller pipeline will call hooks derived from it in a fixed order.
-// This PR keeps Definition to the fields it actually uses today (Name,
-// ExecutionMode, Gates, and the as-yet-unconsumed Results), rather than
+// Definition keeps to the fields in use today (Name, ExecutionMode,
+// Gates, Callback, and the as-yet-unconsumed Results), rather than
 // the fuller shape (with function-valued hooks) described in the design
 // doc; see the package doc for what migrates here later.
 type Definition struct {
@@ -93,4 +94,11 @@ type Definition struct {
 	// yet consumed by any dispatch code; see the ResultHandler doc
 	// comment.
 	Results ResultHandler
+	// Callback is the result handler for this use case's TaskRuns that
+	// carry a callback URL. It runs once such a run has ended, whether it
+	// succeeded or failed, in addition to the use case's own result
+	// handling; it is never called for a run without a callback URL. Nil
+	// means callbacks are not set up, and a run that asks for one is
+	// recorded as not sent.
+	Callback ResultHandler
 }

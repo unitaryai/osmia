@@ -202,7 +202,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	tr.JobName = job.Name
 
 	r.mu.Lock()
-	r.taskRuns[spec.IdempotencyKey] = tr
+	r.trackRun(spec.IdempotencyKey, tr)
 	r.engineChains[spec.IdempotencyKey] = spec.EngineChain
 	tr.EngineChain = spec.EngineChain
 	r.mu.Unlock()

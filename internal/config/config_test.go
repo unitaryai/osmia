@@ -1306,6 +1306,7 @@ func TestConcurrencyKeyRequiresDurableSingleJobExecution(t *testing.T) {
 		wantError   bool
 	}{
 		{name: "memory store", store: "memory", wantError: true},
+		{name: "omitted store backend", wantError: true},
 		{name: "competitive execution", store: "sqlite", competitive: true, wantError: true},
 		{name: "sqlite", store: "sqlite"},
 	} {

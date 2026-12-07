@@ -766,6 +766,14 @@ func TestRecoveryAdoptsJobWhenStoryProgressFails(t *testing.T) {
 			client := fake.NewSimpleClientset(job)
 			var attempts atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET /member":
+					_, _ = fmt.Fprint(w, `{"id":"osmia"}`)
+					return
+				case "GET /stories/" + tr.TicketID + "/comments":
+					_, _ = fmt.Fprint(w, "[]")
+					return
+				}
 				if req.URL.Path == "/stories/"+tr.TicketID+"/labels" {
 					if attempt := int(attempts.Add(1)); attempt <= len(tc.statuses) {
 						w.WriteHeader(tc.statuses[attempt-1])
@@ -834,6 +842,8 @@ func TestRecoveryDoesNotRepeatStartCommentWhenStoryProgressStalls(t *testing.T) 
 	transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
 		body := "{}"
 		switch req.Method + " " + req.URL.Path {
+		case "GET /member":
+			body = `{"id":"osmia"}`
 		case "GET /stories/" + tr.TicketID + "/comments":
 			payload, err := json.Marshal(comments)
 			require.NoError(t, err)
@@ -841,6 +851,7 @@ func TestRecoveryDoesNotRepeatStartCommentWhenStoryProgressStalls(t *testing.T) 
 		case "POST /stories/" + tr.TicketID + "/comments":
 			var comment map[string]string
 			require.NoError(t, json.NewDecoder(req.Body).Decode(&comment))
+			comment["author_id"] = "osmia"
 			comments = append(comments, comment)
 		case "GET /workflows":
 			body = `[{"id":1,"states":[{"id":1,"name":"Ready"},{"id":2,"name":"In Progress"}]}]`

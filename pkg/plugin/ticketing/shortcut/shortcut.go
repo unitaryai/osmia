@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
@@ -26,6 +28,7 @@ import (
 const (
 	defaultBaseURL = "https://api.app.shortcut.com/api/v3"
 	backendName    = "shortcut"
+	startComment   = "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
 )
 
 // Compile-time check that ShortcutBackend implements ticketing.Backend.
@@ -114,6 +117,8 @@ type ShortcutBackend struct {
 	workflows           []scWorkflow // cached at Init; used for per-story state lookups
 	customFieldName     string
 	customFieldID       string
+	tokenMemberMu       sync.Mutex
+	tokenMemberID       string
 }
 
 // Option is a functional option for configuring a ShortcutBackend.
@@ -727,13 +732,8 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 // mappings are configured the correct mapping is selected by comparing the
 // story's current workflow_state_id to each mapping's triggerStateID.
 func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) error {
-	return b.MarkRunInProgress(ctx, ticketID, "")
-}
-
-// MarkRunInProgress checks for an existing task-run start comment before updating the story.
-func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error {
 	// Post a start comment so humans can see progress on the Shortcut board.
-	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
+	if err := b.AddComment(ctx, ticketID, startComment); err != nil {
 		// Non-fatal: log and continue — the agent should not be blocked by a
 		// comment failure.
 		b.logger.WarnContext(ctx, "failed to ensure start comment on story",
@@ -744,12 +744,23 @@ func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskR
 	return b.moveStoryInProgress(ctx, ticketID)
 }
 
-func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {
-	comment := "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
+// MarkRunInProgress checks for an existing task-run start comment before updating the story.
+func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error {
 	if taskRunID == "" {
-		return b.AddComment(ctx, ticketID, comment)
+		return b.MarkInProgress(ctx, ticketID)
 	}
+	commentErr := b.postStartComment(ctx, ticketID, taskRunID)
+	if err := b.moveStoryInProgress(ctx, ticketID); err != nil {
+		return err
+	}
+	if errors.Is(commentErr, ticketing.HTTPStatusError(http.StatusNotFound)) {
+		// The story update succeeded, so recovery must keep retrying the comment.
+		return fmt.Errorf("ensuring start comment on story %s: %v", ticketID, commentErr)
+	}
+	return commentErr
+}
 
+func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {
 	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(taskRunID)))
 	endpoint := fmt.Sprintf("%s/stories/%s/comments", b.baseURL, url.PathEscape(ticketID))
 	body, err := b.doGet(ctx, endpoint)
@@ -757,17 +768,43 @@ func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRu
 		return fmt.Errorf("listing story comments: %w", err)
 	}
 	var comments []struct {
-		Text string `json:"text"`
+		AuthorID string `json:"author_id"`
+		Text     string `json:"text"`
 	}
 	if err := json.Unmarshal(body, &comments); err != nil {
 		return fmt.Errorf("decoding story comments: %w", err)
 	}
+	memberID, err := b.authenticatedMemberID(ctx)
+	if err != nil {
+		return err
+	}
 	for _, existing := range comments {
-		if slices.Contains(strings.Split(existing.Text, "\n"), marker) {
+		if existing.AuthorID == memberID && slices.Contains(strings.Split(existing.Text, "\n"), marker) {
 			return nil
 		}
 	}
-	return b.AddComment(ctx, ticketID, comment+"\n\n"+marker)
+	return b.AddComment(ctx, ticketID, startComment+"\n\n"+marker)
+}
+
+func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, error) {
+	b.tokenMemberMu.Lock()
+	defer b.tokenMemberMu.Unlock()
+	if b.tokenMemberID != "" {
+		return b.tokenMemberID, nil
+	}
+	body, err := b.doGet(ctx, b.baseURL+"/member")
+	if err != nil {
+		return "", fmt.Errorf("fetching authenticated shortcut member: %w", err)
+	}
+	var member scMember
+	if err := json.Unmarshal(body, &member); err != nil {
+		return "", fmt.Errorf("decoding authenticated shortcut member: %w", err)
+	}
+	if member.ID == "" {
+		return "", errors.New("authenticated shortcut member has no id")
+	}
+	b.tokenMemberID = member.ID
+	return b.tokenMemberID, nil
 }
 
 func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string) error {

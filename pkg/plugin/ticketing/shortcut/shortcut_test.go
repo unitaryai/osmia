@@ -2,12 +2,15 @@ package shortcut
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -637,6 +640,71 @@ func TestShortcutBackend_MarkInProgress_CommentFailureNonFatal(t *testing.T) {
 	err := b.MarkInProgress(context.Background(), "42")
 	require.NoError(t, err, "comment failure should not propagate as an error")
 	assert.True(t, putCalled, "state transition should still happen after comment failure")
+}
+
+func TestShortcutBackend_MarkRunInProgress_CommentListFailureIsRetryable(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /stories/42/comments":
+					w.WriteHeader(status)
+				case "GET /member":
+					_, _ = w.Write([]byte(`{"id":"osmia"}`))
+				case "POST /stories/42/labels":
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			b := NewShortcutBackend("tok", 200, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+
+			err := b.MarkRunInProgress(t.Context(), "42", "run-1")
+
+			require.ErrorContains(t, err, "listing story comments")
+			assert.NotErrorIs(t, err, ticketing.HTTPStatusError(http.StatusNotFound))
+		})
+	}
+}
+
+func TestShortcutBackend_MarkRunInProgress_DeduplicatesOnlyOwnComment(t *testing.T) {
+	const runID = "run-1"
+	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(runID)))
+	var memberLookups, posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /member":
+			memberLookups.Add(1)
+			_, _ = w.Write([]byte(`{"id":"osmia"}`))
+		case "GET /stories/42/comments":
+			comments := []map[string]string{{"author_id": "other-member", "text": marker}}
+			if posts.Load() > 0 {
+				comments = append(comments, map[string]string{"author_id": "osmia", "text": marker})
+			}
+			_ = json.NewEncoder(w).Encode(comments)
+		case "POST /stories/42/comments":
+			var comment map[string]string
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&comment))
+			assert.Contains(t, strings.Split(comment["text"], "\n"), marker)
+			posts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		case "POST /stories/42/labels":
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	b := NewShortcutBackend("tok", 200, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "42", runID))
+	require.EqualValues(t, 1, posts.Load(), "another member's marker must not suppress the post")
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "42", runID))
+	assert.EqualValues(t, 1, posts.Load(), "Osmia's marker must suppress a repeat post")
+	assert.EqualValues(t, 1, memberLookups.Load())
 }
 
 func TestShortcutBackend_MarkComplete(t *testing.T) {

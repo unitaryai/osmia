@@ -183,11 +183,11 @@ type Reconciler struct {
 	repoURLPoller RepoURLPoller
 
 	// useCases holds the registered internal/usecase Definitions for the
-	// ticketing and incident-triage flows. Populated once in
-	// NewReconciler. Nothing dispatches through it yet — see
-	// docs/designs/use-case-abstraction.md and useCaseFor in usecase.go
-	// — TaskRuns are only tagged with the matching Definition's name
-	// today.
+	// ticketing, incident-triage and review flows. Populated once in
+	// NewReconciler. It is consulted when a run ends, for its callback
+	// handler and whether it has a ticket lifecycle; launches do not
+	// dispatch through it yet (see docs/designs/use-case-abstraction.md
+	// and useCaseFor in usecase.go).
 	useCases *usecase.Registry
 
 	// callbackHandler is the result handler registered on every use case
@@ -209,6 +209,11 @@ type Reconciler struct {
 	// callbacksResumed reports whether the stored callbacks have been
 	// resumed. Only the reconcile loop reads or writes it.
 	callbacksResumed bool
+
+	// reviewSubmitMu serialises SubmitReviewTask, so that two review tasks
+	// can neither both pass the capacity check nor both start a run for
+	// the same request ID.
+	reviewSubmitMu sync.Mutex
 }
 
 // ReconcilerOption configures the Reconciler.
@@ -492,15 +497,17 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	return r
 }
 
-// newUseCaseRegistry builds and registers the two use-case Definitions
-// that exist today: ticketing (ProcessTicket) and incident triage
-// (ProcessIncidentEvent). Gates and execution modes are set per
-// docs/designs/use-case-abstraction.md section 4: ticketing opts into
-// every gate, matching its current unconditional behaviour; incident
-// triage opts into none, matching the gates ProcessIncidentEvent already
-// skips (see incident.go's package doc). Nothing dispatches through Gates
-// or Results yet. callbacks, which may be nil, is registered on both as
-// the handler for runs that carry a callback URL.
+// newUseCaseRegistry builds and registers the use-case Definitions that
+// exist today: ticketing (ProcessTicket), incident triage
+// (ProcessIncidentEvent) and review (SubmitReviewTask). Gates and execution
+// modes are set per docs/designs/use-case-abstraction.md section 4:
+// ticketing opts into every gate, matching its current unconditional
+// behaviour; incident triage opts into none of the launch gates, matching
+// the gates ProcessIncidentEvent already skips (see incident.go's package
+// doc); review opts into the guard rails only. Of the gates, only
+// TicketLifecycle is consulted, when a run ends; nothing dispatches through
+// Results yet. callbacks, which may be nil, is registered on every use case
+// as the handler for runs that carry a callback URL.
 func newUseCaseRegistry(callbacks usecase.ResultHandler) *usecase.Registry {
 	reg := usecase.NewRegistry()
 
@@ -519,6 +526,7 @@ func newUseCaseRegistry(callbacks usecase.ResultHandler) *usecase.Registry {
 			MemoryQuery:     true,
 			NotifyStart:     true,
 			RepoURLRequired: true,
+			TicketLifecycle: true,
 			Tournament:      true,
 		},
 		Callback: callbacks,
@@ -526,7 +534,17 @@ func newUseCaseRegistry(callbacks usecase.ResultHandler) *usecase.Registry {
 	_ = reg.Register(&usecase.Definition{
 		Name:          usecase.NameIncidentTriage,
 		ExecutionMode: engine.ModeAPIRead,
-		Gates:         usecase.Gates{},
+		// Incident triage has no ticket, but its runs still go through the
+		// ticket lifecycle when they end, as they always have: see the
+		// known limitation in incident.go's ProcessIncidentEvent doc.
+		// Turning this off is the fix, and is left to a change of its own.
+		Gates:    usecase.Gates{TicketLifecycle: true},
+		Callback: callbacks,
+	})
+	_ = reg.Register(&usecase.Definition{
+		Name:          usecase.NameReview,
+		ExecutionMode: engine.ModeReadOnly,
+		Gates:         usecase.Gates{GuardRails: true},
 		Callback:      callbacks,
 	})
 
@@ -622,10 +640,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 	// Check concurrent job limit.
 	activeCount := r.activeJobCount()
-	maxConcurrent := r.config.GuardRails.MaxConcurrentJobs
-	if maxConcurrent <= 0 {
-		maxConcurrent = 5
-	}
+	maxConcurrent := r.maxConcurrentJobs()
 
 	if activeCount >= maxConcurrent {
 		r.logger.InfoContext(ctx, "at concurrent job limit, skipping poll",
@@ -1024,6 +1039,13 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		return
 	case "judge":
 		r.handleJudgeComplete(ctx, tr, tournamentID)
+		return
+	}
+
+	// A run with no ticket skips every step below that treats it as work on
+	// one; it only succeeds, and reports through its callback.
+	if !r.hasTicketLifecycle(tr) {
+		r.finishSucceededRunWithoutTicket(ctx, tr)
 		return
 	}
 
@@ -1718,8 +1740,9 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 }
 
 // finishFailedRun records a task run that has reached the Failed state for
-// good: it saves the run, marks the ticket failed with the reason, updates
-// the notification, and records the outcome.
+// good: it saves the run and records the outcome and, when the run's use
+// case has the ticket lifecycle, marks the ticket failed with the reason,
+// updates the notification and extracts memory.
 func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
 		r.logger.ErrorContext(ctx, "failed to save task run to store",
@@ -1731,6 +1754,25 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
+	if r.hasTicketLifecycle(tr) {
+		r.reportFailedRunOnTicket(ctx, tr, reason)
+	}
+
+	// Record outcome for calibration, routing, and cost estimation.
+	r.recordTaskOutcome(ctx, tr, false)
+	r.cleanupHeartbeat(tr.ID)
+
+	r.logger.InfoContext(ctx, "task run failed",
+		"task_run_id", tr.ID,
+		"ticket_id", tr.TicketID,
+		"reason", reason,
+	)
+}
+
+// reportFailedRunOnTicket marks the run's ticket failed with the reason,
+// updates the run's notification, and extracts what the run learned into
+// episodic memory.
+func (r *Reconciler) reportFailedRunOnTicket(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	if r.ticketing != nil {
 		if err := r.ticketing.MarkFailed(ctx, tr.TicketID, reason); err != nil {
 			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
@@ -1748,16 +1790,6 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	if r.memoryExtractor != nil {
 		go r.extractMemory(r.backgroundContext(), tr)
 	}
-
-	// Record outcome for calibration, routing, and cost estimation.
-	r.recordTaskOutcome(ctx, tr, false)
-	r.cleanupHeartbeat(tr.ID)
-
-	r.logger.InfoContext(ctx, "task run failed",
-		"task_run_id", tr.ID,
-		"ticket_id", tr.TicketID,
-		"reason", reason,
-	)
 }
 
 // launchFallbackJob builds and creates a new K8s Job using the fallback
@@ -1776,6 +1808,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
+	applyRunModel(&engineCfg, tr, engineName)
 
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
@@ -1854,6 +1887,19 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		"job", job.Name,
 		"task_run_id", tr.ID,
 	)
+}
+
+// defaultMaxConcurrentJobs is the concurrent job limit when
+// guardrails.max_concurrent_jobs is not set.
+const defaultMaxConcurrentJobs = 5
+
+// maxConcurrentJobs returns the most TaskRuns that may be active at once:
+// guardrails.max_concurrent_jobs, or defaultMaxConcurrentJobs when unset.
+func (r *Reconciler) maxConcurrentJobs() int {
+	if limit := r.config.GuardRails.MaxConcurrentJobs; limit > 0 {
+		return limit
+	}
+	return defaultMaxConcurrentJobs
 }
 
 // activeJobCount returns the number of currently active (non-terminal) TaskRuns.
@@ -2247,6 +2293,7 @@ func priorMergeRequestURL(tr *taskrun.TaskRun) string {
 // shouldPromptContinuation returns true when all preconditions for a
 // user-prompted continuation are met:
 //   - continuation_prompt is enabled in config
+//   - the run's use case has the ticket lifecycle
 //   - a session store is configured (continuation requires --resume)
 //   - an approval backend is available to send the prompt
 //   - the agent did not declare success
@@ -2254,6 +2301,9 @@ func priorMergeRequestURL(tr *taskrun.TaskRun) string {
 //   - the TaskRun has not yet reached its continuation limit
 func (r *Reconciler) shouldPromptContinuation(tr *taskrun.TaskRun) bool {
 	if r.config.Engines.ClaudeCode == nil || !r.config.Engines.ClaudeCode.ContinuationPrompt {
+		return false
+	}
+	if !r.hasTicketLifecycle(tr) {
 		return false
 	}
 	if r.approvalBackend == nil {
@@ -2401,6 +2451,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, tr.CurrentEngine)
+	applyRunModel(&engineCfg, tr, tr.CurrentEngine)
 
 	if err := r.prepareSession(ctx, tr.ID); err != nil {
 		r.logger.ErrorContext(ctx, "failed to prepare session storage for continuation job",
@@ -3197,6 +3248,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, tr.CurrentEngine)
+	applyRunModel(&engineCfg, tr, tr.CurrentEngine)
 
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)

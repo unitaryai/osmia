@@ -907,11 +907,20 @@ func main() {
 			whOpts = append(whOpts, webhook.WithShortcutTargetStateID(scBackend.WorkflowStateID()))
 		}
 
+		reviewOpt, err := reviewTasksOption(ctx, cfg.ReviewTasks, reconciler, k8sClient, *namespace)
+		if err != nil {
+			logger.Error("failed to set up review tasks", "error", err)
+			os.Exit(1)
+		}
+		if reviewOpt != nil {
+			whOpts = append(whOpts, reviewOpt)
+			logger.Info("review task endpoint enabled", "path", webhook.ReviewTasksPath)
+		}
+
 		approvalHandler := &approvalAdapter{reconciler: reconciler, logger: logger}
 		whOpts = append(whOpts, webhook.WithApprovalHandler(approvalHandler))
 
 		whHandler := &webhookAdapter{reconciler: reconciler, logger: logger}
-		var err error
 		webhookSrv, err = webhook.NewServer(logger, whHandler, whOpts...)
 		if err != nil {
 			logger.Error("failed to create webhook server", "error", err)

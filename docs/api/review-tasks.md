@@ -1,0 +1,241 @@
+# Review task API reference
+
+A review task asks Osmia to review a repository at a given commit or ref,
+without a ticketing system involved. Any external system can submit one, for
+example a CI pipeline or a merge request bot. Osmia checks the repository
+out read-only, runs the agent with the review instructions it was given, and
+sends the result to the callback URL the task carried.
+
+The endpoint is implemented in `internal/webhook/reviewtask.go`; the run is
+started by `SubmitReviewTask` in `internal/controller/review.go`.
+
+---
+
+## Enabling the endpoint
+
+The endpoint is served by the [webhook server](webhooks.md), next to the
+`/webhooks/*` routes, because that is the server an external system can
+already reach. It is off by default: when `review_tasks.enabled` is not
+`true`, the route does not exist and answers `404`.
+
+Review tasks send their results through [callbacks](callbacks.md), so
+callbacks must be configured too. A minimal configuration:
+
+```yaml
+webhook:
+  enabled: true
+
+callbacks:
+  signing_secret: "osmia-callbacks"
+  allowed_hosts:
+    - "hooks.example.com"
+
+review_tasks:
+  enabled: true
+  signing_secret: "osmia-review-tasks"
+  allowed_engines:
+    - "claude-code"
+  allowed_models:
+    - "claude-sonnet-4-5"
+```
+
+| Configuration key | Default | Description |
+|---|---|---|
+| `review_tasks.enabled` | `false` | Registers the endpoint. Requires `webhook.enabled`, `callbacks.signing_secret` and `callbacks.allowed_hosts`. |
+| `review_tasks.signing_secret` | None | Name of the Kubernetes Secret, in the controller's namespace, holding the HMAC key requests are signed with. Required when enabled. |
+| `review_tasks.signing_secret_key` | `signing_secret` | Key within that Secret. |
+| `review_tasks.replay_window_seconds` | `300` | How far, in either direction, a request's timestamp may be from the controller's clock. |
+| `review_tasks.allowed_engines` | None | Engines a review task may ask for. Required when enabled. |
+| `review_tasks.default_engine` | First allowed engine | Engine used when a task names none. Must be in `allowed_engines`. |
+| `review_tasks.allowed_models` | None | Models a review task may ask for. When empty, a task may not choose a model. |
+
+The signing secret is read once, when the controller starts. A secret that
+is missing, unreadable or empty stops the controller at start-up. Restart the
+controller after rotating it. Use a different secret from the callbacks
+secret, so that a receiver that can verify callbacks cannot also submit
+tasks.
+
+Create the Secret in the namespace the controller runs in:
+
+```bash
+kubectl create secret generic osmia-review-tasks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
+```
+
+---
+
+## Request
+
+```
+POST /api/v1/review-tasks
+Content-Type: application/json
+X-Osmia-Timestamp: 1700000000
+X-Osmia-Signature: sha256=<hex digest>
+```
+
+```json
+{
+  "request_id": "pipeline-8812-review",
+  "repo_url": "https://git.example.com/acme/app.git",
+  "checkout_ref": "4f2a9c1e0b7d3a5f6e8c9d0a1b2c3d4e5f6a7b8c",
+  "title": "Review of the login change",
+  "prompt": "Review the changes in this commit for security problems. Report each finding with its file and line.",
+  "engine": "claude-code",
+  "model": "claude-sonnet-4-5",
+  "callback_url": "https://hooks.example.com/reviews",
+  "labels": ["team:platform"]
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `request_id` | string | Yes | Your idempotency key for this task; see [Idempotency](#idempotency). 1 to 128 characters: letters, digits, `.`, `_`, `:` and `-`, starting with a letter or digit. It is reported back as the callback's `task_id`. |
+| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `guardrails.allowed_repos` when that list is set. |
+| `checkout_ref` | string | Yes | The commit or ref to review: a full 40- or 64-character commit ID, a branch name, or a ref such as `refs/merge-requests/12/head`. Abbreviated commit IDs cannot be fetched and are refused. |
+| `title` | string | No | A short title for the task, at most 256 characters. Defaults to `Review <checkout_ref>`. |
+| `prompt` | string | Yes | The review instructions. They become the task's description. |
+| `engine` | string | No | The engine to run. Must be in `review_tasks.allowed_engines` and registered with the controller. Defaults to `review_tasks.default_engine`. |
+| `model` | string | No | The model to run, for this task only. Must be in `review_tasks.allowed_models`, and the engine must support choosing a model (currently `claude-code`). Defaults to the engine's own. |
+| `context_repos` | array | No | Reserved for additional repositories to give the agent as context. Not supported yet: it must be empty or omitted. |
+| `callback_url` | string | Yes | Where the result is sent when the run ends. It must be allowed by the [callbacks policy](callbacks.md#restricting-where-callbacks-go), or the task is refused. |
+| `labels` | array of strings | No | At most 20 labels, each at most 100 characters of letters, digits, `.`, `_`, `:`, `/`, `=` and `-`. They are given to the engine as a ticket's labels would be, so they can, for example, choose a plugin profile. |
+
+Unknown fields are refused, so a misspelt field is reported rather than
+ignored. The body may be at most 1 MiB.
+
+A review task cannot request secrets. A prompt with an `osmia:secrets` block,
+or a label of the form `osmia:secret:<ENV_NAME>=<URI>`, is refused with
+`400`, whether or not the
+[secret resolver](../getting-started/configuration.md#secret-resolver) is
+configured. A review agent only reads code, and its output goes back to the
+submitter, so resolving secrets for it would let anyone holding the signing
+key read them.
+
+---
+
+## Signing a request
+
+Requests are signed exactly as Osmia signs its [callbacks](callbacks.md),
+with HMAC-SHA256 under the review task secret. The signed message is the
+value of `X-Osmia-Timestamp` (the current Unix time in seconds), a full stop
+(`.`), and the raw request body, byte for byte:
+
+```
+X-Osmia-Signature = "sha256=" + hex(HMAC-SHA256(secret, timestamp + "." + body))
+```
+
+Sign the bytes you send. Serialising the JSON again after signing, even
+with different spacing, breaks the signature. Osmia refuses a request whose
+timestamp is more than `review_tasks.replay_window_seconds` from its clock in
+either direction, so sign each request just before sending it, and keep your
+clock in sync.
+
+Test vector: with the secret `shared-secret`, the timestamp `1700000000` and
+the body
+
+```json
+{"request_id":"req-1","repo_url":"https://git.example.com/acme/app.git","checkout_ref":"refs/heads/main","prompt":"Review this change.","callback_url":"https://hooks.example.com/reviews"}
+```
+
+the signature is
+`sha256=7b43aa95852aab1d9635eba25a21c777e0e500869fb33cbcee644078b29db173`.
+
+A Python sender might look like this:
+
+```python
+import hashlib
+import hmac
+import json
+import time
+import urllib.request
+
+
+def submit_review_task(endpoint: str, secret: bytes, task: dict) -> dict:
+    body = json.dumps(task).encode()
+    timestamp = str(int(time.time()))
+    digest = hmac.new(secret, timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    request = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Osmia-Timestamp": timestamp,
+            "X-Osmia-Signature": "sha256=" + digest,
+        },
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.load(response)
+```
+
+The same from a shell, with `curl` and `openssl`:
+
+```bash
+body='{"request_id":"req-1","repo_url":"https://git.example.com/acme/app.git","checkout_ref":"refs/heads/main","prompt":"Review this change.","callback_url":"https://hooks.example.com/reviews"}'
+timestamp=$(date +%s)
+signature=$(printf '%s.%s' "$timestamp" "$body" | openssl dgst -sha256 -hmac "$REVIEW_TASK_SECRET" | sed 's/^.* //')
+curl -sS -X POST "https://osmia.example.com/api/v1/review-tasks" \
+  -H "Content-Type: application/json" \
+  -H "X-Osmia-Timestamp: $timestamp" \
+  -H "X-Osmia-Signature: sha256=$signature" \
+  --data-binary "$body"
+```
+
+---
+
+## Responses
+
+Every response body is JSON.
+
+| Status | Body | Meaning |
+|---|---|---|
+| `202 Accepted` | `{"task_run_id": "...", "status": "accepted"}` | A run was started. Its result will be sent to the callback URL. |
+| `200 OK` | `{"task_run_id": "...", "status": "duplicate"}` | A run for the same `request_id` is still in progress; no new run was started. `task_run_id` is that run. |
+| `400 Bad Request` | `{"error": "..."}` | The task can never be accepted as sent: a field is missing, malformed or unknown, `context_repos` is not empty, the prompt or labels request a secret, or the repository, engine, model, checkout ref or callback URL is not allowed. Do not retry it unchanged. |
+| `401 Unauthorized` | `{"error": "..."}` | A signature or timestamp header is missing or malformed, the timestamp is outside the replay window, or the signature does not match. |
+| `404 Not Found` | | Review tasks are not enabled. |
+| `413 Content Too Large` | `{"error": "..."}` | The body is larger than 1 MiB. |
+| `415 Unsupported Media Type` | `{"error": "..."}` | `Content-Type` is not `application/json`. |
+| `429 Too Many Requests` | `{"error": "..."}` | The controller is already running `guardrails.max_concurrent_jobs` jobs (5 when unset). Retry after the number of seconds in the `Retry-After` header. Nothing is queued. |
+| `500 Internal Server Error` | `{"error": "internal error"}` | The run could not be started, for example because its Job could not be created. It is safe to retry with the same `request_id`. |
+
+Error messages never contain the signing secret, the signature or the
+callback URL's path or query.
+
+---
+
+## Idempotency
+
+`request_id` is your idempotency key:
+
+- While a run started for a `request_id` is still in progress, including
+  while it is being retried, submitting the same `request_id` again starts
+  nothing and answers `200` with that run's `task_run_id`. The rest of the
+  resubmitted body is not compared with the first.
+- Once that run has ended, successfully or not, the same `request_id` starts
+  a new run, with a new `task_run_id`.
+
+Use a fresh `request_id` for each review you want; reuse one only to retry a
+submission whose answer you did not receive.
+
+---
+
+## What the run does
+
+The run is a `read_only` run (see
+[execution modes](../plugins/engines.md#execution-modes)): the agent clones
+the repository, checks out `checkout_ref` without creating a branch, and
+reports in `result.json`. It never branches, commits, pushes or opens a merge
+request. A failed attempt is retried like any other run, with the same
+checkout ref, prompt, model and callback URL.
+
+No ticketing backend is involved: the run is never marked in progress,
+complete or failed on a ticket, sends no ticket notifications, is not held at
+any approval gate or code-review gate, and does not use episodic memory.
+
+When the run ends, its result is sent to `callback_url` as described in the
+[Callback API reference](callbacks.md): `task_id` is your `request_id`,
+`task_run_id` is the run, and `findings` is the agent's structured output.
+To get findings in a shape you choose, set the engine's JSON schema
+(`engines.<engine>.json_schema`).

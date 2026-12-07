@@ -155,9 +155,9 @@ func validateClaudeCodeNotBedrock(cc *ClaudeCodeEngineConfig) error {
 
 // validateOnlyClaudeCodeEngine refuses every setting that could give a task
 // to an engine other than Claude Code: the default, the fallback chain, the
-// tournament judge, the incident triage engine, and any other engine's block,
-// since a registered engine can be chosen by a ticket label, by routing or as
-// a tournament candidate.
+// tournament judge, the incident triage engine, the engines review tasks may
+// ask for, and any other engine's block, since a registered engine can be
+// chosen by a ticket label, by routing or as a tournament candidate.
 func validateOnlyClaudeCodeEngine(c *Config) error {
 	if d := c.Engines.Default; d != "" && d != claudeCodeEngine {
 		return otherEngineError("engines.default")
@@ -173,6 +173,11 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 	}
 	if e := c.IncidentTriage.Engine; e != "" && e != claudeCodeEngine {
 		return otherEngineError("incident_triage.engine")
+	}
+	for i, name := range c.ReviewTasks.AllowedEngines {
+		if name != claudeCodeEngine {
+			return otherEngineError(fmt.Sprintf("review_tasks.allowed_engines[%d]", i))
+		}
 	}
 	blocks := []struct {
 		field string
@@ -239,6 +244,10 @@ func (c *Config) Validate() error {
 	}
 
 	if err := validateCallbacks(c.Callbacks); err != nil {
+		return err
+	}
+
+	if err := validateReviewTasks(c); err != nil {
 		return err
 	}
 
@@ -333,6 +342,11 @@ func (c *Config) Validate() error {
 		trimClaudeCodeModelSettings(cc)
 		if err := validateClaudeCodeBedrock(cc); err != nil {
 			return err
+		}
+		if cc.Auth.Method == AuthMethodBedrock {
+			if err := validateReviewTasksBedrock(c); err != nil {
+				return err
+			}
 		}
 		if cc.Auth.Method == AuthMethodBedrock && !cc.Auth.AllowOtherEngines {
 			if err := validateOnlyClaudeCodeEngine(c); err != nil {

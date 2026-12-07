@@ -11,8 +11,9 @@ when a run has ended and makes sure it calls back once; see
 
 !!! note "Where the callback URL comes from"
     The URL is the `CallbackURL` field of the task (`engine.Task`), recorded
-    on the run when it is launched. No built-in ticketing backend sets it
-    yet; it is meant for task sources that create tasks directly.
+    on the run when it is launched. [Review tasks](review-tasks.md) always
+    carry one, given by the system that submits them. No built-in ticketing
+    backend sets it.
 
 ---
 
@@ -69,7 +70,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | Field | Type | Description |
 |---|---|---|
 | `version` | integer | Payload format version, currently `1`. It changes only when a field is removed or changes meaning. New fields may be added without a change, so ignore fields you do not know. |
-| `task_id` | string | The task the run was started for. |
+| `task_id` | string | The task the run was started for. For a [review task](review-tasks.md), its `request_id`. |
 | `task_run_id` | string | The run. A run calls back once, but a delivery can be repeated (see below), so use this to discard repeats. |
 | `status` | string | `succeeded`, `failed` or `timed_out`. See [Statuses](#statuses). |
 | `reason` | string | Why the run failed, when Osmia recorded a reason. Omitted otherwise. |

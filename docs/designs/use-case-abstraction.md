@@ -7,8 +7,11 @@ section 5 is implemented in `pkg/engine` (`engine.ExecutionMode`,
 engine honours `read_only`. The `callback` result handler of section 6 is
 implemented in `internal/callback` and registered on every `Definition` as
 `Definition.Callback`; the controller dispatches it for runs that carry a
-callback URL. Gate dispatch, the other result handlers, and shadow mode are
-not yet implemented.
+callback URL. A third use case, `review`, is registered: review tasks
+submitted over HTTP run `read_only` and report only through their callback
+(see the implementation note in section 6). Of the gates, only
+`Gates.TicketLifecycle` is consulted; the rest of gate dispatch, the other
+result handlers, and shadow mode are not yet implemented.
 Owner: controller team.
 Related: [roadmap item 24](../roadmap.md#24-non-standard-task-types-analysis-reporting-review).
 
@@ -241,9 +244,9 @@ Implementation note: the helper landed as `Task.ResolveExecutionMode()` in
 cannot import `internal/` and are the code that branches on the mode. It
 infers `api_read` for an empty `RepoURL`, settling the open choice in the
 sketch above. A use case's mode is meant to reach engines by being copied
-onto `engine.Task.ExecutionMode` when the task is built; no controller path
-does that yet, so today only a caller that sets the field explicitly gets
-`read_only`. Every built-in engine's `BuildPrompt` and `BuildExecutionSpec`
+onto `engine.Task.ExecutionMode` when the task is built; the review use
+case is the only controller path that does so today, setting `read_only` on
+every task it builds. Every built-in engine's `BuildPrompt` and `BuildExecutionSpec`
 now branch on the resolved mode instead of `task.RepoURL != ""` directly,
 and the inferred default leaves existing callers' prompts and specs
 unchanged. A run's `ExecutionMode` and `CheckoutRef` are recorded on its
@@ -330,6 +333,26 @@ structured output (`TaskResult.RawStructured`, captured from the stream's
 result event), the one channel by which an agent's structured result
 already reaches the controller; Osmia checks only that it is valid JSON
 within a size limit and does not interpret its shape.
+
+Implementation note on the `review` use case: review tasks are submitted
+by an external system to `POST /api/v1/review-tasks` on the webhook server
+(see [the Review task API reference](../api/review-tasks.md)), authenticated
+with the same HMAC-SHA256 and timestamp scheme as outgoing callbacks.
+`SubmitReviewTask` builds the `engine.Task` with `ExecutionMode: read_only`,
+the requested `CheckoutRef` and `CallbackURL`, and the review instructions
+as its description, and launches it through the shared `launchTaskRun`
+tail, so the task is recorded on the run for retries and restarts like any
+other. Its `Definition` has no ticket, so rather than a `Results` handler it
+leaves the new `Gates.TicketLifecycle` unset. That gate covers every step
+`handleJobComplete` and `finishFailedRun` take on a run's ticket once its
+Job ends: the continuation prompt, the pre-merge approval hold, the
+code-review gate, `ticketing.MarkComplete` and `MarkFailed`, completion and
+failure notifications, review-comment monitoring and memory extraction. A
+review run skips all of them, so it never calls the ticketing backend with
+its request ID; its only result handling is its callback. Ticketing sets
+the gate. Incident triage also still sets it, which preserves its current
+behaviour, including the `MarkComplete` wart described above; clearing it
+for incident triage is the fix, left to a change of its own.
 
 **Behaviour tightening to flag explicitly:** today, because
 `handleJobComplete` is shared code with no use-case awareness, incident

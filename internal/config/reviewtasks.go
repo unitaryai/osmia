@@ -1,0 +1,125 @@
+package config
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// DefaultReviewTasksReplayWindowSeconds is how far, in either direction, a
+// review task's signed timestamp may be from the controller's clock when
+// review_tasks.replay_window_seconds is not set.
+const DefaultReviewTasksReplayWindowSeconds = 300
+
+// ReviewTasksConfig configures the review task endpoint: an authenticated
+// HTTP endpoint on the webhook server through which an external system asks
+// for a read-only review of a repository at a given ref and has the result
+// sent to a callback URL. No ticketing backend is involved. Requests are
+// signed with HMAC-SHA256, like outgoing callbacks, using a key read from a
+// Kubernetes Secret at start-up. See docs/api/review-tasks.md.
+type ReviewTasksConfig struct {
+	// Enabled registers the endpoint. When false the endpoint does not
+	// exist and answers 404.
+	Enabled bool `yaml:"enabled"`
+	// SigningSecret names the Kubernetes Secret, in the controller's
+	// namespace, holding the HMAC key requests are signed with. Required
+	// when Enabled.
+	SigningSecret string `yaml:"signing_secret,omitempty"`
+	// SigningSecretKey is the key within SigningSecret. Default:
+	// "signing_secret".
+	SigningSecretKey string `yaml:"signing_secret_key,omitempty"`
+	// ReplayWindowSeconds is how far, in either direction, a request's
+	// signed timestamp may be from the controller's clock. Default: 300.
+	ReplayWindowSeconds int `yaml:"replay_window_seconds,omitempty"`
+	// AllowedEngines are the engines a review task may ask for. Required
+	// when Enabled.
+	AllowedEngines []string `yaml:"allowed_engines,omitempty"`
+	// DefaultEngine is the engine used when a review task names none.
+	// Default: the first entry of AllowedEngines.
+	DefaultEngine string `yaml:"default_engine,omitempty"`
+	// AllowedModels are the models a review task may ask for. When empty, a
+	// review task may not choose a model and runs on the engine's default.
+	AllowedModels []string `yaml:"allowed_models,omitempty"`
+}
+
+// EffectiveDefaultEngine returns the engine a review task runs on when it
+// names none: DefaultEngine, or the first allowed engine.
+func (c ReviewTasksConfig) EffectiveDefaultEngine() string {
+	if c.DefaultEngine != "" {
+		return c.DefaultEngine
+	}
+	if len(c.AllowedEngines) > 0 {
+		return c.AllowedEngines[0]
+	}
+	return ""
+}
+
+// EffectiveReplayWindowSeconds returns ReplayWindowSeconds, or its default
+// when unset.
+func (c ReviewTasksConfig) EffectiveReplayWindowSeconds() int {
+	if c.ReplayWindowSeconds > 0 {
+		return c.ReplayWindowSeconds
+	}
+	return DefaultReviewTasksReplayWindowSeconds
+}
+
+// validateReviewTasks refuses review task settings that could never accept a
+// task, or could accept one whose result could never be sent back. A review
+// task always carries a callback URL, so callbacks must be configured, and
+// the endpoint lives on the webhook server, so that must be enabled.
+func validateReviewTasks(c *Config) error {
+	rt := c.ReviewTasks
+	if rt.ReplayWindowSeconds < 0 {
+		return fmt.Errorf("review_tasks.replay_window_seconds must not be negative, got %d", rt.ReplayWindowSeconds)
+	}
+	if rt.SigningSecretKey != "" && rt.SigningSecret == "" {
+		return fmt.Errorf("review_tasks.signing_secret_key is set but review_tasks.signing_secret is not")
+	}
+	if !rt.Enabled {
+		return nil
+	}
+	if rt.SigningSecret == "" {
+		return fmt.Errorf("review_tasks.signing_secret is required when review_tasks.enabled is true")
+	}
+	if !c.Webhook.Enabled {
+		return fmt.Errorf("review_tasks.enabled requires webhook.enabled, since the endpoint is served by the webhook server")
+	}
+	if c.Callbacks.SigningSecret == "" || len(c.Callbacks.AllowedHosts) == 0 {
+		return fmt.Errorf("review_tasks.enabled requires callbacks.signing_secret and callbacks.allowed_hosts, since every review task sends its result to a callback URL")
+	}
+	if err := validateReviewTaskNames("review_tasks.allowed_engines", rt.AllowedEngines); err != nil {
+		return err
+	}
+	if len(rt.AllowedEngines) == 0 {
+		return fmt.Errorf("review_tasks.allowed_engines must not be empty when review_tasks.enabled is true")
+	}
+	if rt.DefaultEngine != "" && !slices.Contains(rt.AllowedEngines, rt.DefaultEngine) {
+		return fmt.Errorf("review_tasks.default_engine %q is not in review_tasks.allowed_engines", rt.DefaultEngine)
+	}
+	return validateReviewTaskNames("review_tasks.allowed_models", rt.AllowedModels)
+}
+
+// validateReviewTaskNames refuses blank or padded entries, which no request
+// could ever match.
+func validateReviewTaskNames(field string, names []string) error {
+	for i, name := range names {
+		if name == "" || strings.TrimSpace(name) != name {
+			return fmt.Errorf("%s[%d] must be a non-empty name without surrounding whitespace, got %q", field, i, name)
+		}
+	}
+	return nil
+}
+
+// validateReviewTasksBedrock keeps review tasks inside the Bedrock region:
+// every model a review task may ask for must be one of the pinned models.
+// The engines it may ask for are checked by validateOnlyClaudeCodeEngine.
+func validateReviewTasksBedrock(c *Config) error {
+	cc := c.Engines.ClaudeCode
+	pinned := []string{cc.Models.Main, cc.Models.Opus, cc.Models.Sonnet, cc.Models.Haiku}
+	for i, model := range c.ReviewTasks.AllowedModels {
+		if !slices.Contains(pinned, model) {
+			return fmt.Errorf("review_tasks.allowed_models[%d] %q must be one of engines.claude-code.models when engines.claude-code.auth.method is %q", i, model, AuthMethodBedrock)
+		}
+	}
+	return nil
+}

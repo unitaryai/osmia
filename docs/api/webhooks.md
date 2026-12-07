@@ -21,6 +21,11 @@ the plugin gRPC API; see [Plugin gRPC API](plugins.md) for the plugin system.
 A health-check endpoint is available at `GET /healthz` and returns `200 OK`
 with body `ok`. This is suitable for Kubernetes liveness and readiness probes.
 
+When `review_tasks.enabled` is set, the same server also serves
+`POST /api/v1/review-tasks`, through which an external system submits a
+read-only review task directly, without a ticket. See the
+[Review task API reference](review-tasks.md).
+
 ---
 
 ## GitHub

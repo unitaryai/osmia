@@ -4023,6 +4023,7 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 		return
 	}
 
+	// Determine the judge engine.
 	judgeEngineName := t.Config.JudgeEngine
 	judgeEng := r.engines[judgeEngineName]
 

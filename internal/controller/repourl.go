@@ -150,9 +150,10 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 		return
 	}
 
-	// Record the resolved URL on the run before releasing the approval gate.
 	r.mu.Lock()
+	// Update the ticket cache with the resolved URL.
 	r.ticketCache[ticket.ID] = ticket
+	// Record the resolved URL on the run before releasing the approval gate.
 	for _, tr := range r.taskRuns {
 		if tr.ID == taskRunID {
 			tr.RepoURL = url

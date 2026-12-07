@@ -487,7 +487,7 @@ func newUseCaseRegistry() *usecase.Registry {
 	// errors are deliberately not surfaced to NewReconciler's callers.
 	_ = reg.Register(&usecase.Definition{
 		Name:          usecase.NameTicketing,
-		ExecutionMode: usecase.ModeClonePushMR,
+		ExecutionMode: engine.ModeClonePushMR,
 		Gates: usecase.Gates{
 			ApprovalGates:   true,
 			CostEstimation:  true,
@@ -502,7 +502,7 @@ func newUseCaseRegistry() *usecase.Registry {
 	})
 	_ = reg.Register(&usecase.Definition{
 		Name:          usecase.NameIncidentTriage,
-		ExecutionMode: usecase.ModeAPIRead,
+		ExecutionMode: engine.ModeAPIRead,
 		Gates:         usecase.Gates{},
 	})
 

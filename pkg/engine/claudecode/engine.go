@@ -322,7 +322,7 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 		command = append(command, "--tools", strings.Join(toolWhitelist, ","))
 	}
 
-	if toolBlacklist := mergeToolLists(e.toolBlacklist, config.ToolBlacklist); len(toolBlacklist) > 0 {
+	if toolBlacklist := mergeToolLists(e.toolBlacklist, config.ToolBlacklist, modeDisallowedTools(task.ExecutionMode)); len(toolBlacklist) > 0 {
 		command = append(command, "--disallowedTools", strings.Join(toolBlacklist, ","))
 	}
 
@@ -447,6 +447,12 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 		}
 	}
 
+	// An explicit execution mode is set after every other source so that
+	// no engine, profile, or config env var can contradict it.
+	if task.ExecutionMode != "" {
+		env[engine.ExecutionModeEnvVar] = string(task.ExecutionMode)
+	}
+
 	// Bedrock's settings are applied last so no other source can replace them.
 	if e.bedrock != nil {
 		e.bedrock.apply(env, secretKeyRefs)
@@ -479,6 +485,10 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	if task.Title == "" {
 		return "", fmt.Errorf("task title must not be empty")
 	}
+	mode, err := task.ResolveExecutionMode()
+	if err != nil {
+		return "", err
+	}
 
 	var b strings.Builder
 
@@ -506,8 +516,9 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 
 	// When a session is being resumed via --resume, the conversation history
 	// is already available to the agent — skip the Continuation section to
-	// avoid confusing it with redundant git-clone instructions.
-	if task.PriorBranchName != "" && task.SessionID == "" {
+	// avoid confusing it with redundant git-clone instructions. Only a
+	// clone_push_mr task pushes branches, so only it has one to continue.
+	if mode == engine.ModeClonePushMR && task.PriorBranchName != "" && task.SessionID == "" {
 		b.WriteString("## Continuation\n\n")
 		b.WriteString("A previous agent session worked on this task but was interrupted before\n")
 		b.WriteString("completing it (max turns reached or premature exit). Prior work was pushed\n")
@@ -549,101 +560,102 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	}
 
 	b.WriteString("## Instructions\n\n")
-
-	if task.RepoURL != "" {
-		branchName := task.ID
-		if task.TicketID != "" {
-			prefix := task.BranchPrefix
-			if prefix == "" {
-				prefix = "osmia/"
-			}
-			branchName = prefix + task.TicketID
-		}
-
-		if task.PriorMergeRequestURL != "" {
-			b.WriteString("**IMPORTANT: A merge request already exists for this task at:\n")
-			b.WriteString(task.PriorMergeRequestURL)
-			b.WriteString("\nDo NOT create a new merge request. Push your commits to the existing branch\n")
-			b.WriteString("and the MR will update automatically.**\n\n")
-		} else {
-			b.WriteString("**IMPORTANT: You MUST open a merge request (MR/PR) before completing the task\n")
-			b.WriteString("if you have created, modified, or deleted ANY files — including documentation,\n")
-			b.WriteString("plans, configuration, and generated output. Never skip this step.**\n\n")
-		}
-
-		// When resuming a persisted session, the workspace and git state are
-		// already on the PVC — skip clone/checkout instructions entirely.
-		if task.SessionID != "" {
-			b.WriteString("1. The workspace is already present from your previous session. Continue working in the existing directory.\n\n")
-			b.WriteString("2. Commit and push your changes to branch `")
-			b.WriteString(branchName)
-			b.WriteString("` at logical checkpoints:\n")
-			b.WriteString("   ```\n")
-			b.WriteString("   git add -A && git commit -m \"wip: <short description>\"\n")
-			b.WriteString("   git push origin ")
-			b.WriteString(branchName)
-			b.WriteString("\n")
-			b.WriteString("   ```\n\n")
-			writeMRStep(&b, task, branchName, "3")
-			b.WriteString("4. When the full task is complete, write /workspace/result.json containing:\n")
-			b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": \"")
-			b.WriteString(branchName)
-			b.WriteString("\", \"merge_request_url\": \"")
-			writeMRURLPlaceholder(&b, task, "3")
-			b.WriteString("\"}`\n")
-		} else {
-			b.WriteString("1. Configure git globally:\n")
-			b.WriteString("   ```\n")
-			b.WriteString("   git config --global user.name \"Osmia\"\n")
-			b.WriteString("   git config --global user.email \"osmia@localhost\"\n")
-			b.WriteString("   git config --global init.defaultBranch main\n")
-			b.WriteString("   # Configure git credentials from SCM token env vars\n")
-			b.WriteString("   if [ -n \"${GITLAB_TOKEN:-}\" ]; then\n")
-			b.WriteString("     git config --global credential.helper store\n")
-			b.WriteString("     echo \"https://oauth2:${GITLAB_TOKEN}@gitlab.com\" >> ~/.git-credentials\n")
-			b.WriteString("   fi\n")
-			b.WriteString("   if [ -n \"${GITHUB_TOKEN:-}\" ]; then\n")
-			b.WriteString("     git config --global credential.helper store\n")
-			b.WriteString("     echo \"https://x-access-token:${GITHUB_TOKEN}@github.com\" >> ~/.git-credentials\n")
-			b.WriteString("   fi\n")
-			b.WriteString("   ```\n\n")
-
-			if task.PriorBranchName == "" {
-				b.WriteString("2. Clone the repository to /workspace/repo:\n")
-				b.WriteString("   ```\n")
-				b.WriteString("   git clone --depth=1 ")
-				b.WriteString(task.RepoURL)
-				b.WriteString(" /workspace/repo\n")
-				b.WriteString("   ```\n\n")
-			}
-
-			b.WriteString("3. Create a branch for your changes (use the same branch on every retry so work is not lost):\n")
-			b.WriteString("   ```\n")
-			b.WriteString("   git checkout -b ")
-			b.WriteString(branchName)
-			b.WriteString("\n")
-			b.WriteString("   ```\n\n")
-			b.WriteString("4. Commit and push your changes to that branch at logical checkpoints:\n")
-			b.WriteString("   ```\n")
-			b.WriteString("   git add -A && git commit -m \"wip: <short description>\"\n")
-			b.WriteString("   git push origin ")
-			b.WriteString(branchName)
-			b.WriteString("\n")
-			b.WriteString("   ```\n\n")
-			writeMRStep(&b, task, branchName, "5")
-			b.WriteString("6. When the full task is complete, write /workspace/result.json containing:\n")
-			b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": \"")
-			b.WriteString(branchName)
-			b.WriteString("\", \"merge_request_url\": \"")
-			writeMRURLPlaceholder(&b, task, "5")
-			b.WriteString("\"}`\n")
-		}
-	} else {
+	switch mode {
+	case engine.ModeClonePushMR:
+		writeClonePushMRInstructions(&b, task)
+	case engine.ModeReadOnly:
+		b.WriteString(engine.ReadOnlyInstructions(task))
+	case engine.ModeAPIRead:
 		b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
 		b.WriteString("Write a result.json file to /workspace/result.json when finished.\n")
 	}
 
 	return b.String(), nil
+}
+
+// writeClonePushMRInstructions writes the steps for a clone_push_mr task:
+// configure git, clone (or resume) the repository, branch, push at
+// checkpoints, open or update the merge request, and report the result.
+func writeClonePushMRInstructions(b *strings.Builder, task engine.Task) {
+	branchName := task.ID
+	if task.TicketID != "" {
+		prefix := task.BranchPrefix
+		if prefix == "" {
+			prefix = "osmia/"
+		}
+		branchName = prefix + task.TicketID
+	}
+
+	if task.PriorMergeRequestURL != "" {
+		b.WriteString("**IMPORTANT: A merge request already exists for this task at:\n")
+		b.WriteString(task.PriorMergeRequestURL)
+		b.WriteString("\nDo NOT create a new merge request. Push your commits to the existing branch\n")
+		b.WriteString("and the MR will update automatically.**\n\n")
+	} else {
+		b.WriteString("**IMPORTANT: You MUST open a merge request (MR/PR) before completing the task\n")
+		b.WriteString("if you have created, modified, or deleted ANY files — including documentation,\n")
+		b.WriteString("plans, configuration, and generated output. Never skip this step.**\n\n")
+	}
+
+	// When resuming a persisted session, the workspace and git state are
+	// already on the PVC — skip clone/checkout instructions entirely.
+	if task.SessionID != "" {
+		b.WriteString("1. The workspace is already present from your previous session. Continue working in the existing directory.\n\n")
+		b.WriteString("2. Commit and push your changes to branch `")
+		b.WriteString(branchName)
+		b.WriteString("` at logical checkpoints:\n")
+		b.WriteString("   ```\n")
+		b.WriteString("   git add -A && git commit -m \"wip: <short description>\"\n")
+		b.WriteString("   git push origin ")
+		b.WriteString(branchName)
+		b.WriteString("\n")
+		b.WriteString("   ```\n\n")
+		writeMRStep(b, task, branchName, "3")
+		b.WriteString("4. When the full task is complete, write /workspace/result.json containing:\n")
+		b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": \"")
+		b.WriteString(branchName)
+		b.WriteString("\", \"merge_request_url\": \"")
+		writeMRURLPlaceholder(b, task, "3")
+		b.WriteString("\"}`\n")
+	} else {
+		b.WriteString("1. Configure git globally:\n")
+		b.WriteString("   ```\n")
+		b.WriteString("   git config --global user.name \"Osmia\"\n")
+		b.WriteString("   git config --global user.email \"osmia@localhost\"\n")
+		b.WriteString("   git config --global init.defaultBranch main\n")
+		b.WriteString(engine.GitCredentialCommands)
+		b.WriteString("   ```\n\n")
+
+		if task.PriorBranchName == "" {
+			b.WriteString("2. Clone the repository to /workspace/repo:\n")
+			b.WriteString("   ```\n")
+			b.WriteString("   git clone --depth=1 ")
+			b.WriteString(task.RepoURL)
+			b.WriteString(" /workspace/repo\n")
+			b.WriteString("   ```\n\n")
+		}
+
+		b.WriteString("3. Create a branch for your changes (use the same branch on every retry so work is not lost):\n")
+		b.WriteString("   ```\n")
+		b.WriteString("   git checkout -b ")
+		b.WriteString(branchName)
+		b.WriteString("\n")
+		b.WriteString("   ```\n\n")
+		b.WriteString("4. Commit and push your changes to that branch at logical checkpoints:\n")
+		b.WriteString("   ```\n")
+		b.WriteString("   git add -A && git commit -m \"wip: <short description>\"\n")
+		b.WriteString("   git push origin ")
+		b.WriteString(branchName)
+		b.WriteString("\n")
+		b.WriteString("   ```\n\n")
+		writeMRStep(b, task, branchName, "5")
+		b.WriteString("6. When the full task is complete, write /workspace/result.json containing:\n")
+		b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": \"")
+		b.WriteString(branchName)
+		b.WriteString("\", \"merge_request_url\": \"")
+		writeMRURLPlaceholder(b, task, "5")
+		b.WriteString("\"}`\n")
+	}
 }
 
 // writeMRStep writes the merge request creation/update step. When a prior MR
@@ -697,6 +709,33 @@ func writeMRURLPlaceholder(b *strings.Builder, task engine.Task, stepNum string)
 	b.WriteString("<MR URL from step ")
 	b.WriteString(stepNum)
 	b.WriteString(">")
+}
+
+// readOnlyDisallowedTools are the Claude Code permission rules denied to a
+// read_only task, so the CLI refuses its git write steps as well as the
+// prompt forbidding them. They match by command prefix: they stop the usual
+// spellings, not every one (for example `git -C dir push`), so a read-only
+// SCM token remains the real guarantee.
+var readOnlyDisallowedTools = []string{
+	"Bash(gh pr create:*)",
+	"Bash(git checkout -B:*)",
+	"Bash(git checkout -b:*)",
+	"Bash(git commit:*)",
+	"Bash(git push:*)",
+	"Bash(git switch --create:*)",
+	"Bash(git switch --force-create:*)",
+	"Bash(git switch -C:*)",
+	"Bash(git switch -c:*)",
+	"Bash(glab mr create:*)",
+}
+
+// modeDisallowedTools returns the tools an execution mode denies on top of
+// the configured blacklist.
+func modeDisallowedTools(mode engine.ExecutionMode) []string {
+	if mode == engine.ModeReadOnly {
+		return readOnlyDisallowedTools
+	}
+	return nil
 }
 
 // mergeToolLists returns the union of the lists, without duplicates.

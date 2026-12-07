@@ -29,6 +29,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 | `routing` | Intelligent engine selection based on historical data (disabled by default) |
 | `estimator` | Pre-execution cost and duration prediction (disabled by default) |
 | `competitive_execution` | Tournament-style parallel execution (disabled by default) |
+| `callbacks` | Signed callbacks that send a run's result to the callback URL its task carried (see [Callbacks](#callbacks)) |
 
 !!! note "Intelligence features"
     The intelligence subsystems (`prm`, `memory`, `diagnosis`, `routing`, `estimator`, `competitive_execution`) are integrated into the controller and work when enabled. They are all disabled by default and have no effect unless you add their configuration blocks.
@@ -609,6 +610,42 @@ webhook:
     field_map:
       title: "summary"
       description: "body"
+```
+
+## Callbacks
+
+A task can carry a callback URL. When the run ends, Osmia posts the run's
+status, the agent's structured output and its usage there, signed with
+HMAC-SHA256. The payload, the signature and how a receiver verifies it are
+described in the [Callback API reference](../api/callbacks.md).
+
+```yaml
+callbacks:
+  signing_secret: "osmia-callbacks"   # Kubernetes Secret holding the HMAC key
+  signing_secret_key: "signing_secret" # key within it (default: signing_secret)
+  allowed_hosts:                       # the only hosts callbacks may go to
+    - "hooks.example.com"
+  allow_insecure_http: false           # true allows http URLs, for local testing only
+  request_timeout_seconds: 10          # per request (default: 10)
+  max_attempts: 5                      # network errors and 5xx are retried (default: 5)
+  max_findings_bytes: 1048576          # larger structured output is sent as null (default: 1 MiB)
+```
+
+Set `signing_secret` and `allowed_hosts` together, or neither. With only one
+of them, or a signing secret that is missing, unreadable or empty, the
+controller stops at start-up. Callbacks fail closed: with neither set, no
+callback is sent; nor is one sent to a URL that is not `https` (unless
+`allow_insecure_http` is on), or whose host is not listed in `allowed_hosts`.
+Each refusal is logged and recorded on the run, and never changes the run's
+own outcome.
+
+Create the Secret in the namespace the controller runs in (`osmia` in the
+[Kubernetes guide](kubernetes.md)):
+
+```bash
+kubectl create secret generic osmia-callbacks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
 ```
 
 ## Streaming

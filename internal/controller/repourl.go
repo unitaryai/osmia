@@ -82,7 +82,7 @@ func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Tick
 	tr.ApprovalGateType = "missing_repo_url"
 
 	r.mu.Lock()
-	r.taskRuns[idempotencyKey] = tr
+	r.trackRun(idempotencyKey, tr)
 	r.engineChains[idempotencyKey] = engineChain
 	tr.EngineChain = engineChain
 	r.mu.Unlock()
@@ -190,6 +190,8 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID
 	r.mu.Unlock()
 
 	if failed != nil && r.taskRunStore != nil {
-		r.saveTaskRunOrLog(ctx, failed)
+		if err := r.saveFailedRun(ctx, failed); err != nil {
+			r.logger.ErrorContext(ctx, "failed to save task run after repository URL failure", "task_run_id", failed.ID, "error", err)
+		}
 	}
 }

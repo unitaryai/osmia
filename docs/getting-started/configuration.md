@@ -30,6 +30,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 | `estimator` | Pre-execution cost and duration prediction (disabled by default) |
 | `competitive_execution` | Tournament-style parallel execution (disabled by default) |
 | `callbacks` | Signed callbacks that send a run's result to the callback URL its task carried (see [Callbacks](#callbacks)) |
+| `review_tasks` | Signed endpoint on the webhook server through which an external system submits read-only review tasks (see [Review tasks](#review-tasks)) |
 
 !!! note "Intelligence features"
     The intelligence subsystems (`prm`, `memory`, `diagnosis`, `routing`, `estimator`, `competitive_execution`) are integrated into the controller and work when enabled. They are all disabled by default and have no effect unless you add their configuration blocks.
@@ -644,6 +645,53 @@ Create the Secret in the namespace the controller runs in (`osmia` in the
 
 ```bash
 kubectl create secret generic osmia-callbacks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
+```
+
+## Review tasks
+
+An external system, such as a CI pipeline or a merge request bot, can ask
+Osmia to review a repository at a given commit or ref by posting a review
+task to `POST /api/v1/review-tasks` on the [webhook server](#webhook). No
+ticketing backend is involved: the agent checks the repository out
+read-only, and the result is sent to the callback URL the task carried, as
+a [callback](#callbacks). The request, its signature and the responses are
+described in the [Review task API reference](../api/review-tasks.md).
+
+```yaml
+review_tasks:
+  enabled: true                          # registers the endpoint (default: false)
+  signing_secret: "osmia-review-tasks"   # Kubernetes Secret holding the HMAC key requests are signed with
+  signing_secret_key: "signing_secret"   # key within it (default: signing_secret)
+  replay_window_seconds: 300             # allowed clock difference for the signed timestamp (default: 300)
+  allowed_engines:                       # engines a task may ask for (required)
+    - "claude-code"
+  default_engine: "claude-code"          # engine when a task names none (default: first allowed engine)
+  allowed_models:                        # models a task may ask for; empty means none may be chosen
+    - "claude-sonnet-4-5"
+  allowed_plugin_profiles: []            # plugin profiles a task may choose by label; empty means none
+```
+
+Enabling review tasks requires `webhook.enabled` and a complete
+[`callbacks`](#callbacks) block, since every review task sends its result to a
+callback URL; a task whose callback URL the callbacks policy would refuse is
+refused when it is submitted. With `engines.claude-code.auth.method: bedrock`,
+`allowed_models` must be among `engines.claude-code.models`, and
+`allowed_engines` may only name `claude-code` unless
+`engines.claude-code.auth.allow_other_engines` is set. Enabling review tasks
+also requires `guardrails.allowed_repos`, and a review task's repository must
+match it: a review run gets the deployment's SCM credentials, so the
+[signing key grants](../api/review-tasks.md#what-the-signing-key-grants)
+an agent with them. A task submitted while `guardrails.max_concurrent_jobs` jobs are running is
+refused with `429` rather than queued.
+
+The signing secret is read once at start-up, and a secret that is missing,
+unreadable or empty stops the controller. Use a different secret from the
+callbacks one. Create it in the namespace the controller runs in:
+
+```bash
+kubectl create secret generic osmia-review-tasks \
   --namespace osmia \
   --from-literal=signing_secret="$(openssl rand -hex 32)"
 ```

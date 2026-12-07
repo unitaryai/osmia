@@ -214,6 +214,16 @@ func (e *ClaudeCodeEngine) APIKeyKeyCandidates() []string {
 // implements the CredentialHints capability interface.
 var _ engine.CredentialHints = (*ClaudeCodeEngine)(nil)
 
+// SupportsModelSelection reports that Claude Code honours
+// EngineConfig.Model, which it passes to the CLI as --model.
+func (e *ClaudeCodeEngine) SupportsModelSelection() bool {
+	return true
+}
+
+// var _ engine.ModelSelector asserts at compile time that ClaudeCodeEngine
+// implements the ModelSelector capability interface.
+var _ engine.ModelSelector = (*ClaudeCodeEngine)(nil)
+
 // effectiveMaxTurns returns the configured max turns, falling back to the
 // package default when none was set.
 func (e *ClaudeCodeEngine) effectiveMaxTurns() int {
@@ -282,6 +292,13 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 
 	if jsonSchema != "" {
 		command = append(command, "--json-schema", jsonSchema)
+	}
+
+	// A model chosen for this run wins over ANTHROPIC_MODEL, including the
+	// one pinned for Bedrock, because the CLI flag takes precedence over the
+	// environment.
+	if config.Model != "" {
+		command = append(command, "--model", config.Model)
 	}
 
 	// Resolve fallback model: config takes precedence over engine-level default.

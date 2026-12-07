@@ -71,9 +71,9 @@ func eventTypeSuffix(eventType string) string {
 // Known limitation: when this TaskRun completes, handleJobComplete will
 // call r.ticketing.MarkComplete with the incident ID as the TicketID,
 // which the configured ticketing backend will not recognise. The
-// resulting "not found" error is logged but non-fatal. The clean fix
-// requires the use-case-aware completion-handler dispatch that the
-// upcoming abstraction will provide.
+// resulting "not found" error is logged but non-fatal. This happens because
+// the incident-triage use case still has usecase.Gates.TicketLifecycle set;
+// clearing it, as the review use case does, is the fix.
 func (r *Reconciler) ProcessIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
 	idempotencyKey := evt.Incident.ID + ":" + evt.EventType
 

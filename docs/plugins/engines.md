@@ -72,7 +72,7 @@ On first attempts, the controller does not set either field. When session persis
 | Mode | What the agent does | Selected when |
 |---|---|---|
 | `clone_push_mr` | Clones the repository, branches, commits, pushes and opens a merge request | `ExecutionMode` is empty and `RepoURL` is set (the ticketing default), or set explicitly |
-| `read_only` | Clones the repository and checks out `CheckoutRef` detached (the default branch when it is empty, even in a reused workspace), then reports in `result.json`. It never branches, commits, pushes or opens a merge request | Set explicitly; requires `RepoURL` |
+| `read_only` | Clones the repository and checks out `CheckoutRef` detached (the default branch when it is empty, even in a reused workspace), then reports in `result.json`. The agent is told never to branch, commit, push or open a merge request; the agent still has whatever SCM credentials the run is given | Set explicitly; requires `RepoURL` |
 | `api_read` | Works in `/workspace` with no checkout and only calls SCM or ticketing APIs (incident triage) | `ExecutionMode` is empty and `RepoURL` is empty, or set explicitly |
 
 Leaving `ExecutionMode` empty keeps the prompts and specs every engine produced before modes existed. An explicitly set mode is passed to the agent container as `OSMIA_EXECUTION_MODE`, after the engine configuration's own environment so it cannot be overridden.

@@ -21,6 +21,35 @@ the plugin gRPC API; see [Plugin gRPC API](plugins.md) for the plugin system.
 A health-check endpoint is available at `GET /healthz` and returns `200 OK`
 with body `ok`. This is suitable for Kubernetes liveness and readiness probes.
 
+When `review_tasks.enabled` is set, the same server also serves
+`POST /api/v1/review-tasks`, through which an external system submits a
+read-only review task directly, without a ticket. See the
+[Review task API reference](review-tasks.md).
+
+---
+
+## Concurrent job limit
+
+Tickets delivered by GitHub, GitLab, Shortcut, Slack or Generic webhooks are
+admitted the same way as polled tickets and review tasks, against
+`guardrails.max_concurrent_jobs`:
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | The tickets were accepted. A ticket whose run is still in progress is accepted without starting another run, even at the limit. |
+| `429 Too Many Requests` | The controller is already running `guardrails.max_concurrent_jobs` jobs. Deliver the event again after the number of seconds in the `Retry-After` header (60). Nothing is queued. |
+| `503 Service Unavailable` | The controller has just started and is still adopting the Jobs a previous process left running. Deliver the event again after the number of seconds in the `Retry-After` header (30). |
+| `500 Internal Server Error` | A ticket could not be processed for another reason. |
+
+The bodies of these answers are plain text. In an event with several
+tickets, the tickets are admitted in order, and the first one refused with
+`429` or `503` stops the rest. When the event is delivered again, tickets
+that were launched the first time are skipped as in progress.
+
+A sender that does not redeliver events after a `429` or `503` loses those
+tickets, unless the configured ticketing backend also returns them when it
+is next polled.
+
 ---
 
 ## GitHub

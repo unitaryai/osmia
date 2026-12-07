@@ -41,6 +41,10 @@ type Server struct {
 	// Without this handler, the /webhooks/incident-io endpoint responds 500.
 	incidentHandler IncidentHandler
 
+	// reviewTasks, when set, configures the review task endpoint. Without
+	// it the endpoint is not registered and answers 404.
+	reviewTasks *ReviewTaskConfig
+
 	// approvalHandler, when set, receives approval/rejection callbacks from
 	// interactive webhook sources (e.g. Slack buttons) instead of forwarding
 	// them as tickets.
@@ -176,6 +180,9 @@ func NewServer(logger *slog.Logger, handler EventHandler, opts ...Option) (*Serv
 	s.mux.HandleFunc("POST /webhooks/generic", s.handleGeneric)
 	s.mux.HandleFunc("POST /webhooks/incident-io", s.handleIncidentIO)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	if s.reviewTasks != nil {
+		s.mux.HandleFunc("POST "+ReviewTasksPath, s.handleReviewTask)
+	}
 
 	return s, nil
 }

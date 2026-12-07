@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 )
 
 // TokenUsage tracks token consumption for cost accounting.
@@ -139,6 +141,19 @@ type Task struct {
 
 // Environment returns the task identifiers and repository passed to the pod.
 func (t Task) Environment() map[string]string {
+	env := t.environment()
+	if t.TaskRunID == "" {
+		delete(env, "OSMIA_TASK_RUN_ID")
+	}
+	return env
+}
+
+// TaskEnvironmentKeys returns the environment names reserved for task metadata.
+func TaskEnvironmentKeys() []string {
+	return slices.Sorted(maps.Keys(Task{}.environment()))
+}
+
+func (t Task) environment() map[string]string {
 	return map[string]string{
 		"OSMIA_TASK_ID":     t.ID,
 		"OSMIA_TASK_RUN_ID": t.TaskRunID,

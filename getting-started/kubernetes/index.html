@@ -2360,6 +2360,10 @@
 <a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">  </span>--namespace<span class="w"> </span>osmia<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">  </span>--values<span class="w"> </span>values.yaml
 </code></pre></div>
+<p>The controller runs its agent Jobs and reads Secrets only in the release
+namespace. Before upgrading a release installed outside <code>osmia</code> from a chart
+that started agents in <code>osmia</code>, let its running tasks finish and delete any
+leftover staged Secrets in <code>osmia</code>: the upgraded controller no longer sees them.</p>
 <h2 id="4-verify-the-installation">4. Verify the installation<a class="headerlink" href="#4-verify-the-installation" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Check the controller pod is running</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>kubectl<span class="w"> </span>get<span class="w"> </span>pods<span class="w"> </span>-n<span class="w"> </span>osmia

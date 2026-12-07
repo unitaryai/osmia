@@ -4133,10 +4133,8 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 	)
 }
 
-// handleJudgeComplete processes a completed tournament judge run. It parses
-// the JudgeDecision from the result summary (expected as a JSON object),
-// records the winner with the coordinator, and completes the ticket using
-// the winning candidate's result.
+// handleJudgeComplete records the judge's decision from the summary or
+// structured output and completes the ticket using the winning candidate's result.
 func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRun, tournamentID string) {
 	t := r.tournamentCoordinator.GetTournament(tournamentID)
 	if t == nil {
@@ -4156,7 +4154,12 @@ func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRu
 	}
 	candidates := t.CompletedResults()
 	var decision tournament.JudgeDecision
-	if err := json.Unmarshal([]byte(summaryJSON), &decision); err != nil || decision.WinnerIndex == nil ||
+	err := json.Unmarshal([]byte(summaryJSON), &decision)
+	if (err != nil || decision.WinnerIndex == nil) && len(tr.Result.RawStructured) > 0 {
+		decision = tournament.JudgeDecision{}
+		err = json.Unmarshal(tr.Result.RawStructured, &decision)
+	}
+	if err != nil || decision.WinnerIndex == nil ||
 		*decision.WinnerIndex < 0 || *decision.WinnerIndex >= len(candidates) {
 		r.failJob(ctx, tr, "judge did not return a valid winner index", false)
 		return

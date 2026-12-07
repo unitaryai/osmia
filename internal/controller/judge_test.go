@@ -63,6 +63,23 @@ func TestJudgeCompletionRequiresDecision(t *testing.T) {
 		{name: "out-of-range winner", result: &engine.TaskResult{Success: true, Summary: `{"winner_index":2}`}},
 		{name: "failed result", result: &engine.TaskResult{Summary: `{"winner_index":0}`}},
 		{name: "explicit zero", result: &engine.TaskResult{Success: true, Summary: `{"winner_index":0}`}, winner: "first"},
+		{
+			name: "structured winner with prose summary",
+			result: &engine.TaskResult{
+				Success:       true,
+				Summary:       "The second candidate has better test coverage.",
+				RawStructured: []byte(`{"success":true,"summary":"The second candidate has better test coverage.","winner_index":1}`),
+			},
+			winner: "second",
+		},
+		{
+			name: "invalid structured winner",
+			result: &engine.TaskResult{
+				Success:       true,
+				Summary:       "The second candidate has better test coverage.",
+				RawStructured: []byte(`{"success":true,"summary":"The second candidate has better test coverage.","winner_index":"1"}`),
+			},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()

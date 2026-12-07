@@ -3043,10 +3043,14 @@ processes actions where:</p>
 <li><code>entity_type</code> is <code>"story"</code>, and</li>
 <li><code>action</code> is <code>"update"</code>.</li>
 </ul>
-<p>If <code>webhook.shortcut_target_state_id</code> is configured, only story updates where
-the <code>workflow_state_id</code> changed to that specific state ID are forwarded. This
-prevents unrelated story edits (description changes, comments, etc.) from
-reaching the controller unnecessarily.</p>
+<p>With the Shortcut ticketing backend configured, only updates that transition
+into a configured trigger state are considered. Osmia fetches each matching
+story and applies the polling filters for trigger state, owner and labels.
+A story lookup has a 10-second deadline. Osmia skips missing stories (404) and
+returns 500 without dispatching any stories if another lookup fails. Polling
+still picks up the story on its next pass.</p>
+<p>Without the Shortcut ticketing backend, Osmia forwards signed story updates
+using the fields in the webhook payload.</p>
 <h3 id="example-payload_2">Example payload<a class="headerlink" href="#example-payload_2" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="p">{</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span><span class="nt">"actions"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>

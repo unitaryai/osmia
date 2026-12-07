@@ -2966,9 +2966,12 @@
 <a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="w">      </span><span class="nt">in_progress_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"In</span><span class="nv"> </span><span class="s">Development"</span>
 <a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="w">      </span><span class="nt">completed_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"Ready</span><span class="nv"> </span><span class="s">for</span><span class="nv"> </span><span class="s">Review"</span><span class="w">     </span><span class="c1"># optional</span>
 <a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="w">      </span><span class="nt">owner_mention_name</span><span class="p">:</span><span class="w"> </span><span class="s">"osmia"</span>
-<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="w">      </span><span class="nt">exclude_labels</span><span class="p">:</span>
-<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
+<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="w">      </span><span class="nt">labels</span><span class="p">:</span><span class="w">                                      </span><span class="c1"># optional</span>
+<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"team-a"</span>
+<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="w">      </span><span class="nt">exclude_labels</span><span class="p">:</span>
+<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
 </code></pre></div>
+<p>When <code>labels</code> is set, a story is taken only if it carries every listed label, named exactly as written in Shortcut; <code>exclude_labels</code> still applies after it. A blank entry would match no story, so it is refused at start-up. To run several instances against one workspace, give each its own label; a story carrying two instances' labels is taken by both. An instance without <code>labels</code> still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook (<code>webhook.shortcut</code>) applies the same label filters as polling.</p>
 <p>For workspaces with multiple workflows, use the <code>workflows</code> array instead of the flat state name keys (see the <a href="../../getting-started/configuration/#shortcut">Configuration reference</a>).</p>
 <h3 id="behaviour_1">Behaviour<a class="headerlink" href="#behaviour_1" title="Permanent link">&para;</a></h3>
 <table>
@@ -2981,7 +2984,7 @@
 <tbody>
 <tr>
 <td><code>PollReadyTickets</code></td>
-<td>Lists stories in the configured trigger state, optionally filtered by assignee</td>
+<td>Lists stories in the configured trigger state, optionally filtered by assignee and by required labels</td>
 </tr>
 <tr>
 <td><code>MarkInProgress</code></td>

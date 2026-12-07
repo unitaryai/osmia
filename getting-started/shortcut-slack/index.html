@@ -2281,6 +2281,7 @@
 <div class="admonition tip">
 <p class="admonition-title">Polling vs. webhooks</p>
 <p>With only polling configured, Osmia checks Shortcut every 30 seconds. Adding the webhook (above) means work starts within a second or two of you moving a story. Both can run together: the webhook speeds things up and polling is the safety net.</p>
+<p>The webhook applies the same eligibility checks as polling, including the labels in <code>ticketing.config</code>.</p>
 </div>
 <div class="admonition tip">
 <p class="admonition-title">Multiple workflows</p>

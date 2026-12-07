@@ -3057,8 +3057,10 @@
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">    </span><span class="nt">in_progress_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"In</span><span class="nv"> </span><span class="s">Development"</span><span class="w">       </span><span class="c1"># state set when agent starts</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="nt">completed_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"Ready</span><span class="nv"> </span><span class="s">for</span><span class="nv"> </span><span class="s">Review"</span><span class="w">       </span><span class="c1"># state set on success (optional)</span>
 <a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="nt">owner_mention_name</span><span class="p">:</span><span class="w"> </span><span class="s">"osmia"</span><span class="w">                  </span><span class="c1"># mention name of the Osmia user</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">    </span><span class="nt">exclude_labels</span><span class="p">:</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">    </span><span class="nt">labels</span><span class="p">:</span><span class="w">                                      </span><span class="c1"># stories must carry all of these (optional)</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"team-a"</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">    </span><span class="nt">exclude_labels</span><span class="p">:</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
 </code></pre></div>
 <table>
 <thead>
@@ -3095,12 +3097,18 @@
 <td>Only pick up stories assigned to this Shortcut user (e.g. <code>"osmia"</code>)</td>
 </tr>
 <tr>
+<td><code>labels</code></td>
+<td>No</td>
+<td>Stories must carry every one of these labels, named exactly as written in Shortcut. Blank entries are refused at start-up</td>
+</tr>
+<tr>
 <td><code>exclude_labels</code></td>
 <td>No</td>
 <td>Stories with any of these labels are skipped</td>
 </tr>
 </tbody>
 </table>
+<p><strong>Several instances on one workspace.</strong> When more than one Osmia instance polls the same workspace, state and owner, give each its own label in <code>labels</code> and put that label on the stories it should take. A story carrying two instances' labels is taken by both. An instance without <code>labels</code> still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook applies the same label filters as polling.</p>
 <p><strong>Multi-workflow support.</strong> If your workspace has several workflows with different state names, use the <code>workflows</code> array instead of the flat keys above:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nt">ticketing</span><span class="p">:</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shortcut</span>

@@ -21,7 +21,20 @@ type jobRecoveryCounts struct {
 }
 
 // restoreRunningJobs re-adopts existing Jobs and settles missing replacement Jobs.
-// It reports whether recovery is complete so Run can retry store or Job lookup errors.
+//
+// The controller tracks running TaskRuns in memory only, and checks Job
+// status only for the runs it is tracking. Before this, a restart (an
+// eviction, a rollout, the autoscaler moving the pod) left every running Job
+// unwatched: the agent finished its work, but the result was never
+// collected, the ticket was never completed, and the concurrency limit no
+// longer counted the Job. Each run whose Job still exists is put back under
+// tracking and its log is read again from the start, so the final result
+// event, which carries the merge request URL, is captured as usual.
+//
+// It reports whether recovery is complete. It is not when the store or a Job
+// lookup failed, which is usually a passing API error; Run then calls it
+// again on later ticks until it completes, and starts no new work meanwhile. Runs already adopted are skipped
+// on those passes, because adoption never replaces a tracked key.
 func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	if r.taskRunStore == nil || r.k8sClient == nil {
 		return true

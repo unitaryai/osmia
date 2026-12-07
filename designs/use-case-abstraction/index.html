@@ -2318,9 +2318,15 @@ does that yet, so today only a caller that sets the field explicitly gets
 <code>read_only</code>. Every built-in engine's <code>BuildPrompt</code> and <code>BuildExecutionSpec</code>
 now branch on the resolved mode instead of <code>task.RepoURL != ""</code> directly,
 and the inferred default leaves existing callers' prompts and specs
-unchanged. Retry, fallback, and continuation paths in the controller
-rebuild <code>engine.Task</code> from the ticket, so they must carry <code>ExecutionMode</code>
-and <code>CheckoutRef</code> forward before any use case dispatches <code>read_only</code> work.</p>
+unchanged. A run's <code>ExecutionMode</code> and <code>CheckoutRef</code> are recorded on its
+<code>TaskRun</code> when it is first launched, and the retry, engine fallback,
+continuation, and pre-start approval paths start their <code>engine.Task</code> from
+that record rather than from the ticket, so a <code>read_only</code> run stays
+<code>read_only</code> on every attempt and across a controller restart. A run held
+before its first launch must have them recorded by whoever creates it.
+They are recorded per run rather than derived from <code>Definition</code>, because
+<code>CheckoutRef</code> varies per task, and because an explicit mode would change
+the behaviour of runs that today leave it unset.</p>
 <h2 id="6-result-handler-taxonomy">6. Result-handler taxonomy<a class="headerlink" href="#6-result-handler-taxonomy" title="Permanent link">&para;</a></h2>
 <p>Three handlers, one already implicit, one fixing existing warts, one new:</p>
 <ul>

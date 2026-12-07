@@ -245,6 +245,7 @@ func (f *releaseFixture) assertReleasePod(job batchv1.Job) {
 		command.MergeRequestURLEnv: {Name: command.MergeRequestURLEnv, Value: releaseRequest},
 		command.MergeSHAEnv:        {Name: command.MergeSHAEnv, Value: releaseSHA},
 		"OSMIA_TASK_ID":            {Name: "OSMIA_TASK_ID", Value: "T-1"},
+		"OSMIA_TASK_RUN_ID":        {Name: "OSMIA_TASK_RUN_ID", Value: job.Labels[jobbuilder.LabelTaskRunID]},
 		"OSMIA_TICKET_ID":          {Name: "OSMIA_TICKET_ID", Value: "T-1"},
 		"OSMIA_REPO_URL":           {Name: "OSMIA_REPO_URL", Value: releaseRepo},
 		"TOOL_MODE":                {Name: "TOOL_MODE", Value: "configured"},
@@ -252,7 +253,7 @@ func (f *releaseFixture) assertReleasePod(job batchv1.Job) {
 			LocalObjectReference: corev1.LocalObjectReference{Name: "tool-auth"}, Key: "token",
 		}}},
 	}
-	require.Len(f.t, agent.Env, len(want))
+	require.Equal(f.t, len(want), len(agent.Env))
 	for _, variable := range agent.Env {
 		assert.True(f.t, reflect.DeepEqual(want[variable.Name], variable), "unexpected environment configuration for %s", variable.Name)
 		delete(want, variable.Name)

@@ -39,7 +39,6 @@ type commandOutcome struct {
 	podUID       string
 }
 
-// completeCommandAttempt runs with the observed Job attempt claimed.
 func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition, format *adapters.Format) {
 	outcome, err := r.collectFinalResult(ctx, tr, job, condition.Type, format)
 	jobFailureReason := condition.Message
@@ -135,7 +134,7 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 			outcome.finishedAt = &terminated.FinishedAt.Time
 		}
 	}
-	if cached.podUID == pod.UID && cached.result != nil {
+	if cached.podUID == pod.UID {
 		outcome.result = cached.result
 		return outcome, nil
 	}

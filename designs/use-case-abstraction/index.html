@@ -1634,6 +1634,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../api/callbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Callback API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../api/plugins/" class="md-nav__link">
         
   
@@ -2018,8 +2046,11 @@
 registry and <code>TaskRun.UseCase</code> tagging; the execution-mode taxonomy of
 section 5 is implemented in <code>pkg/engine</code> (<code>engine.ExecutionMode</code>,
 <code>Task.ExecutionMode</code>, <code>Task.ResolveExecutionMode</code>), and every built-in
-engine honours <code>read_only</code>. Gate and result-handler dispatch, and shadow
-mode, are not yet implemented.
+engine honours <code>read_only</code>. The <code>callback</code> result handler of section 6 is
+implemented in <code>internal/callback</code> and registered on every <code>Definition</code> as
+<code>Definition.Callback</code>; the controller dispatches it for runs that carry a
+callback URL. Gate dispatch, the other result handlers, and shadow mode are
+not yet implemented.
 Owner: controller team.
 Related: <a href="../../roadmap/#24-non-standard-task-types-analysis-reporting-review">roadmap item 24</a>.</p>
 <h2 id="1-context-and-motivation">1. Context and motivation<a class="headerlink" href="#1-context-and-motivation" title="Permanent link">&para;</a></h2>
@@ -2328,7 +2359,7 @@ They are recorded per run rather than derived from <code>Definition</code>, beca
 <code>CheckoutRef</code> varies per task, and because an explicit mode would change
 the behaviour of runs that today leave it unset.</p>
 <h2 id="6-result-handler-taxonomy">6. Result-handler taxonomy<a class="headerlink" href="#6-result-handler-taxonomy" title="Permanent link">&para;</a></h2>
-<p>Three handlers, one already implicit, one fixing existing warts, one new:</p>
+<p>Four handlers, one already implicit, one fixing existing warts, two new:</p>
 <ul>
 <li><strong><code>open_mr</code></strong> (today's implicit ticketing behaviour): on success, call
   <code>ticketing.MarkComplete</code>; on failure, call <code>ticketing.MarkFailed</code>; both
@@ -2344,16 +2375,51 @@ the behaviour of runs that today leave it unset.</p>
   <code>notify_only</code>, incident triage's result handler simply does not call
   either ticketing method, so the error disappears rather than being
   suppressed after the fact.</li>
-<li><strong><code>comment_and_notify</code></strong> (new, per roadmap item 24): on success, post the
+<li>
+<p><strong><code>comment_and_notify</code></strong> (new, per roadmap item 24): on success, post the
   agent's summary as a ticket comment (distinct from <code>MarkComplete</code>, which
   transitions ticket state) and notify configured channels; no MR is
-  expected. This is the handler a read-only analysis use case would use.</li>
+  expected. This is the handler a read-only analysis use case would use.</p>
+</li>
+<li>
+<p><strong><code>callback</code></strong> (implemented): on success or failure, post the run's
+  final status, the agent's structured output, and its cost and token
+  usage, as JSON signed with HMAC-SHA256, to the callback URL the run's
+  task carried. Unlike the three handlers above, it is not a use case's
+  only handler: it runs in addition to whatever result handling the use
+  case has, and only for runs that carry a callback URL. The wire format
+  is documented in <a href="../../api/callbacks/">the Callback API reference</a>.</p>
+</li>
 </ul>
 <p>Dispatch becomes a lookup on <code>Definition.Results</code> (an interface with
 <code>OnSuccess(ctx, tr, result) error</code> and <code>OnFailure(ctx, tr, reason) error</code>)
 inside <code>handleJobComplete</code> and <code>handleJobFailed</code>, replacing the current
 unconditional <code>r.ticketing.MarkComplete</code> / <code>MarkFailed</code> calls at
 <code>controller.go:1044-1050</code> and <code>controller.go:1533-1539</code>.</p>
+<p>Implementation note on <code>callback</code>: the handler is
+<code>Definition.Callback</code>, a second <code>ResultHandler</code> field beside <code>Results</code>,
+because a callback is chosen per run (by whether its task carried a URL)
+rather than per use case, and must not displace the use case's own result
+handling. It is dispatched from the reconcile loop rather than from
+<code>handleJobComplete</code> and <code>handleJobFailed</code>, because a run can end on more
+paths than those two (approval rejection or timeout, a failed code-review
+gate, a relaunch that could not start); after the loop checks running
+Jobs, it looks for tracked runs that have ended and carry a callback URL.
+Each is claimed once by recording <code>TaskRun.Callback</code> before delivery
+starts, and delivery runs in the background so a slow receiver never
+holds up the loop. <code>TaskRun.CallbackURL</code> is recorded from
+<code>engine.Task.CallbackURL</code> alongside <code>ExecutionMode</code> and <code>CheckoutRef</code>
+(section 5), so retries and restarts keep it. A run that ended, or whose
+delivery was interrupted, before a restart is sent by the next
+controller to start. The status reported is <code>succeeded</code>, <code>failed</code>, or
+<code>timed_out</code> when the last attempt's Job hit its active deadline
+(<code>TaskRun.DeadlineExceeded</code>); the run itself stays <code>Failed</code> in that case,
+as before, so retry behaviour is unchanged. Osmia has no cancellation
+state, so there is no <code>cancelled</code> status. The findings are the agent's
+structured output (<code>TaskResult.RawStructured</code>, captured from the stream's
+result event), the one channel by which an agent's structured result
+already reaches the controller; Osmia checks only that it is valid JSON
+within a size limit and does not interpret its shape.</p>
 <p><strong>Behaviour tightening to flag explicitly:</strong> today, because
 <code>handleJobComplete</code> is shared code with no use-case awareness, incident
 runs pass through the exact same pre-merge approval gate check as ticketing

@@ -1503,6 +1503,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#callback-http-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Callback HTTP API
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#plugin-grpc-api" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1537,6 +1548,34 @@
     
   
     Webhook API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="callbacks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Callback API
   
 
     
@@ -1824,6 +1863,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#callback-http-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Callback HTTP API
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#plugin-grpc-api" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1860,7 +1910,7 @@
 
 
 <h1 id="api-reference">API reference<a class="headerlink" href="#api-reference" title="Permanent link">&para;</a></h1>
-<p>Osmia has two API surfaces:</p>
+<p>Osmia has three API surfaces:</p>
 <table>
 <thead>
 <tr>
@@ -1874,6 +1924,11 @@
 <td>Webhook HTTP API</td>
 <td>An HTTP server that receives events from GitHub, GitLab, Shortcut, Slack, incident.io and generic sources and passes them to the controller as tickets.</td>
 <td><a href="webhooks/">Webhook API</a></td>
+</tr>
+<tr>
+<td>Callback HTTP API</td>
+<td>Signed requests Osmia sends, when a run ends, to the callback URL its task carried.</td>
+<td><a href="callbacks/">Callback API</a></td>
 </tr>
 <tr>
 <td>Plugin gRPC API</td>
@@ -1897,6 +1952,11 @@ reconciles. Each source has its own endpoint under <code>/webhooks/</code>:</p>
 body. The generic endpoint is the exception: its check depends on its
 <code>auth_mode</code>. See <a href="webhooks/">Webhook API</a> for the
 full reference.</p>
+<h2 id="callback-http-api">Callback HTTP API<a class="headerlink" href="#callback-http-api" title="Permanent link">&para;</a></h2>
+<p>When a run whose task carried a callback URL ends, Osmia sends one <code>POST</code>
+there with the run's status, the agent's structured output and its usage,
+signed with HMAC-SHA256 under a shared secret. See
+<a href="callbacks/">Callback API</a> for the payload and how to verify it.</p>
 <h2 id="plugin-grpc-api">Plugin gRPC API<a class="headerlink" href="#plugin-grpc-api" title="Permanent link">&para;</a></h2>
 <p>All plugin interfaces are defined as protobuf services in <code>proto/</code>, which is
 the source of truth. The generated Go stubs and client/server wrappers live in

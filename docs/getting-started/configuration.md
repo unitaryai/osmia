@@ -670,6 +670,7 @@ review_tasks:
   default_engine: "claude-code"          # engine when a task names none (default: first allowed engine)
   allowed_models:                        # models a task may ask for; empty means none may be chosen
     - "claude-sonnet-4-5"
+  allowed_plugin_profiles: []            # plugin profiles a task may choose by label; empty means none
 ```
 
 Enabling review tasks requires `webhook.enabled` and a complete
@@ -678,9 +679,11 @@ callback URL; a task whose callback URL the callbacks policy would refuse is
 refused when it is submitted. With `engines.claude-code.auth.method: bedrock`,
 `allowed_models` must be among `engines.claude-code.models`, and
 `allowed_engines` may only name `claude-code` unless
-`engines.claude-code.auth.allow_other_engines` is set. A review task's
-repository must match `guardrails.allowed_repos` when that list is set, and a
-task submitted while `guardrails.max_concurrent_jobs` jobs are running is
+`engines.claude-code.auth.allow_other_engines` is set. Enabling review tasks
+also requires `guardrails.allowed_repos`, and a review task's repository must
+match it: a review run gets the deployment's SCM credentials, so the
+[signing key grants](../api/review-tasks.md#what-the-signing-key-grants)
+an agent with them. A task submitted while `guardrails.max_concurrent_jobs` jobs are running is
 refused with `429` rather than queued.
 
 The signing secret is read once at start-up, and a secret that is missing,

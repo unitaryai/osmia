@@ -26,6 +26,10 @@ callbacks must be configured too. A minimal configuration:
 webhook:
   enabled: true
 
+guardrails:
+  allowed_repos:
+    - "https://git.example.com/acme/*"
+
 callbacks:
   signing_secret: "osmia-callbacks"
   allowed_hosts:
@@ -42,13 +46,19 @@ review_tasks:
 
 | Configuration key | Default | Description |
 |---|---|---|
-| `review_tasks.enabled` | `false` | Registers the endpoint. Requires `webhook.enabled`, `callbacks.signing_secret` and `callbacks.allowed_hosts`. |
+| `review_tasks.enabled` | `false` | Registers the endpoint. Requires `webhook.enabled`, `callbacks.signing_secret`, `callbacks.allowed_hosts` and `guardrails.allowed_repos`. |
 | `review_tasks.signing_secret` | None | Name of the Kubernetes Secret, in the controller's namespace, holding the HMAC key requests are signed with. Required when enabled. |
 | `review_tasks.signing_secret_key` | `signing_secret` | Key within that Secret. |
 | `review_tasks.replay_window_seconds` | `300` | How far, in either direction, a request's timestamp may be from the controller's clock. |
 | `review_tasks.allowed_engines` | None | Engines a review task may ask for. Required when enabled. |
 | `review_tasks.default_engine` | First allowed engine | Engine used when a task names none. Must be in `allowed_engines`. |
 | `review_tasks.allowed_models` | None | Models a review task may ask for. When empty, a task may not choose a model. |
+| `review_tasks.allowed_plugin_profiles` | None | Claude Code plugin profiles a review task may choose with an `osmia-plugins:<profile>` label. When empty, a task may not choose one and runs with the default plugins only. |
+
+`guardrails.allowed_repos` must be set when review tasks are enabled: an
+empty list allows every repository, and a review run can reach every
+repository the deployment's SCM credentials can; see
+[What the signing key grants](#what-the-signing-key-grants).
 
 The signing secret is read once, when the controller starts. A secret that
 is missing, unreadable or empty stops the controller at start-up. Restart the
@@ -92,7 +102,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `request_id` | string | Yes | Your idempotency key for this task; see [Idempotency](#idempotency). 1 to 128 characters: letters, digits, `.`, `_`, `:` and `-`, starting with a letter or digit. It is reported back as the callback's `task_id`. |
-| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `guardrails.allowed_repos` when that list is set. |
+| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `guardrails.allowed_repos`, which must be set when review tasks are enabled. |
 | `checkout_ref` | string | Yes | The commit or ref to review: a full 40- or 64-character commit ID, a branch name, or a ref such as `refs/merge-requests/12/head`. Abbreviated commit IDs cannot be fetched and are refused. |
 | `title` | string | No | A short title for the task, at most 256 characters. Defaults to `Review <checkout_ref>`. |
 | `prompt` | string | Yes | The review instructions, at most 64 KiB. They become the task's description. |
@@ -100,7 +110,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | `model` | string | No | The model to run, for this task only. Must be in `review_tasks.allowed_models`, and the engine must support choosing a model (currently `claude-code`). Defaults to the engine's own. |
 | `context_repos` | array | No | Reserved for additional repositories to give the agent as context. Not supported yet: it must be empty or omitted. |
 | `callback_url` | string | Yes | Where the result is sent when the run ends. It must be allowed by the [callbacks policy](callbacks.md#restricting-where-callbacks-go), or the task is refused. |
-| `labels` | array of strings | No | At most 20 labels, each at most 100 characters of letters, digits, `.`, `_`, `:`, `/`, `=` and `-`. They are given to the engine as a ticket's labels would be, so they can, for example, choose a plugin profile. |
+| `labels` | array of strings | No | At most 20 labels, each at most 100 characters of letters, digits, `.`, `_`, `:`, `/`, `=` and `-`. They are given to the engine as a ticket's labels would be. A label `osmia-plugins:<profile>` chooses a Claude Code plugin profile, and is refused unless the profile is in `review_tasks.allowed_plugin_profiles`. |
 
 Unknown fields are refused, so a misspelt field is reported rather than
 ignored. The body may be at most 1 MiB.
@@ -195,7 +205,7 @@ endpoint is reached, so their bodies are plain text.
 |---|---|---|
 | `202 Accepted` | `{"task_run_id": "...", "status": "accepted"}` | A run was started. Its result will be sent to the callback URL. |
 | `200 OK` | `{"task_run_id": "...", "status": "duplicate"}` | A run for the same `request_id` is still in progress; no new run was started. `task_run_id` is that run. |
-| `400 Bad Request` | `{"error": "..."}` | The task can never be accepted as sent: a field is missing, malformed or unknown, `context_repos` is not empty, the prompt or labels request a secret, or the repository, engine, model, checkout ref or callback URL is not allowed. Do not retry it unchanged. |
+| `400 Bad Request` | `{"error": "..."}` | The task can never be accepted as sent: a field is missing, malformed or unknown, `context_repos` is not empty, the prompt or labels request a secret, or the repository, engine, model, plugin profile, checkout ref or callback URL is not allowed. Do not retry it unchanged. |
 | `401 Unauthorized` | `{"error": "..."}` | A signature or timestamp header is missing or malformed, the timestamp is outside the replay window, or the signature does not match. |
 | `404 Not Found` | Plain text | Review tasks are not enabled. |
 | `405 Method Not Allowed` | Plain text | The request used a method other than `POST`. |
@@ -224,15 +234,22 @@ callback URL's path or query.
 Use a fresh `request_id` for each review you want; reuse one only to retry a
 submission whose answer you did not receive.
 
+Idempotency is not replay protection. A signed request captured in transit
+and sent again within `review_tasks.replay_window_seconds` of its timestamp
+is accepted: as a duplicate while its run is in progress, but as a new run
+once that run has ended. Serve the endpoint over TLS only, and keep the
+replay window short.
+
 ---
 
 ## What the run does
 
 The run is a `read_only` run (see
-[execution modes](../plugins/engines.md#execution-modes)): the agent clones
-the repository, checks out `checkout_ref` without creating a branch, and
-reports in `result.json`. It never branches, commits, pushes or opens a merge
-request. A failed attempt is retried like any other run, with the same
+[execution modes](../plugins/engines.md#execution-modes)): the agent is told
+to clone the repository, check out `checkout_ref` without creating a branch,
+and report in `result.json`, and not to branch, commit, push or open a merge
+request. That is an instruction, not a boundary; see
+[What the signing key grants](#what-the-signing-key-grants). A failed attempt is retried like any other run, with the same
 checkout ref, prompt and callback URL. A retry on the same engine keeps the
 task's model; when the run falls back to another engine, that engine runs
 with its own default model, since a model name only means something to the
@@ -240,10 +257,40 @@ engine it was chosen for.
 
 No ticketing backend is involved: the run is never marked in progress,
 complete or failed on a ticket, sends no ticket notifications, is not held at
-any approval gate or code-review gate, and does not use episodic memory.
+any approval gate or code-review gate, and does not use episodic memory. It
+never reads a ticket, even one whose ID equals its `request_id`, and any pull
+request it reports is not watched for review comments, before or after a
+controller restart.
 
 When the run ends, its result is sent to `callback_url` as described in the
 [Callback API reference](callbacks.md): `task_id` is your `request_id`,
 `task_run_id` is the run, and `findings` is the agent's structured output.
 To get findings in a shape you choose, set the engine's JSON schema
 (`engines.<engine>.json_schema`).
+
+---
+
+## What the signing key grants
+
+Anyone holding the review task signing key can run an agent, with a prompt
+they wrote, against any repository `guardrails.allowed_repos` allows. Treat
+the key as you would the credentials that agent gets:
+
+- **SCM credentials.** The run gets the deployment's SCM credentials, the
+  same as a ticket's run, so that it can clone private repositories. Whatever
+  those credentials can do, the agent can do, including pushing to any
+  repository they reach. `read_only` does not take that away: it is a prompt
+  instruction, and for Claude Code also a deny list of `git push`,
+  `git commit` and similar commands, which matches command prefixes and can
+  be worked around. Give the deployment read-only SCM credentials if it only
+  serves review tasks, and keep `guardrails.allowed_repos` as narrow as
+  you can.
+- **The model provider's API key** for the engine the task runs on.
+- **Plugin profiles** in `review_tasks.allowed_plugin_profiles` only. A
+  profile can change the engine image, run an init script and mount plugin
+  read tokens, so allow only profiles you would let any key holder use. The
+  default plugins are loaded for every run.
+
+A review run does not get the Slack bot token or notification channel, and
+cannot request task-scoped secrets.
+

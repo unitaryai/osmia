@@ -40,6 +40,12 @@ type ReviewTasksConfig struct {
 	// AllowedModels are the models a review task may ask for. When empty, a
 	// review task may not choose a model and runs on the engine's default.
 	AllowedModels []string `yaml:"allowed_models,omitempty"`
+	// AllowedPluginProfiles are the Claude Code plugin profiles a review
+	// task may choose with an "osmia-plugins:<profile>" label. A profile
+	// can change the engine image, run an init script and mount plugin
+	// read tokens, so when empty a review task may not choose one and runs
+	// with the default plugins only.
+	AllowedPluginProfiles []string `yaml:"allowed_plugin_profiles,omitempty"`
 }
 
 // EffectiveDefaultEngine returns the engine a review task runs on when it
@@ -66,7 +72,10 @@ func (c ReviewTasksConfig) EffectiveReplayWindowSeconds() int {
 // validateReviewTasks refuses review task settings that could never accept a
 // task, or could accept one whose result could never be sent back. A review
 // task always carries a callback URL, so callbacks must be configured, and
-// the endpoint lives on the webhook server, so that must be enabled.
+// the endpoint lives on the webhook server, so that must be enabled. A
+// review run gets the deployment's SCM credentials and runs a prompt its
+// submitter wrote, so guardrails.allowed_repos must limit which
+// repositories it may be pointed at.
 func validateReviewTasks(c *Config) error {
 	rt := c.ReviewTasks
 	if rt.ReplayWindowSeconds < 0 {
@@ -87,6 +96,9 @@ func validateReviewTasks(c *Config) error {
 	if c.Callbacks.SigningSecret == "" || len(c.Callbacks.AllowedHosts) == 0 {
 		return fmt.Errorf("review_tasks.enabled requires callbacks.signing_secret and callbacks.allowed_hosts, since every review task sends its result to a callback URL")
 	}
+	if len(c.GuardRails.AllowedRepos) == 0 {
+		return fmt.Errorf("review_tasks.enabled requires guardrails.allowed_repos, since a review run gets the deployment's SCM credentials and an empty list allows every repository")
+	}
 	if err := validateReviewTaskNames("review_tasks.allowed_engines", rt.AllowedEngines); err != nil {
 		return err
 	}
@@ -96,7 +108,10 @@ func validateReviewTasks(c *Config) error {
 	if rt.DefaultEngine != "" && !slices.Contains(rt.AllowedEngines, rt.DefaultEngine) {
 		return fmt.Errorf("review_tasks.default_engine %q is not in review_tasks.allowed_engines", rt.DefaultEngine)
 	}
-	return validateReviewTaskNames("review_tasks.allowed_models", rt.AllowedModels)
+	if err := validateReviewTaskNames("review_tasks.allowed_models", rt.AllowedModels); err != nil {
+		return err
+	}
+	return validateReviewTaskNames("review_tasks.allowed_plugin_profiles", rt.AllowedPluginProfiles)
 }
 
 // validateReviewTaskNames refuses blank or padded entries, which no request

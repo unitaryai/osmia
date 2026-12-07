@@ -47,13 +47,16 @@ func verifyReviewTaskSignature(secret []byte, header http.Header, body []byte, n
 }
 
 // parseUnixSeconds parses a timestamp made only of decimal digits. Signs,
-// spaces and fractions are refused, so exactly one spelling of each instant
-// is signed.
+// spaces, fractions and leading zeros are refused, so exactly one spelling
+// of each instant is accepted.
 func parseUnixSeconds(value string) (time.Time, error) {
 	for _, c := range value {
 		if c < '0' || c > '9' {
 			return time.Time{}, fmt.Errorf("not a decimal number")
 		}
+	}
+	if len(value) > 1 && value[0] == '0' {
+		return time.Time{}, fmt.Errorf("has a leading zero")
 	}
 	seconds, err := strconv.ParseInt(value, 10, 64)
 	if err != nil {

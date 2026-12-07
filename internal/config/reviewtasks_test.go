@@ -13,7 +13,8 @@ import (
 // that passes validation.
 func reviewTasksTestConfig() *Config {
 	return &Config{
-		Webhook: WebhookConfig{Enabled: true},
+		Webhook:    WebhookConfig{Enabled: true},
+		GuardRails: GuardRailsConfig{AllowedRepos: []string{"https://git.example.com/acme/*"}},
 		Callbacks: CallbacksConfig{
 			SigningSecret: "osmia-callbacks",
 			AllowedHosts:  []string{"hooks.example.com"},
@@ -51,6 +52,24 @@ func TestValidate_ReviewTasks(t *testing.T) {
 			name:    "negative replay window",
 			change:  func(c *Config) { c.ReviewTasks.ReplayWindowSeconds = -1 },
 			wantErr: "review_tasks.replay_window_seconds must not be negative",
+		},
+		{name: "allowed plugin profiles", change: func(c *Config) { c.ReviewTasks.AllowedPluginProfiles = []string{"review"} }},
+		{
+			name:    "blank plugin profile",
+			change:  func(c *Config) { c.ReviewTasks.AllowedPluginProfiles = []string{" "} },
+			wantErr: "review_tasks.allowed_plugin_profiles[0] must be a non-empty name",
+		},
+		{
+			name:    "no allowed repositories",
+			change:  func(c *Config) { c.GuardRails.AllowedRepos = nil },
+			wantErr: "review_tasks.enabled requires guardrails.allowed_repos",
+		},
+		{
+			name: "disabled without allowed repositories",
+			change: func(c *Config) {
+				c.ReviewTasks.Enabled = false
+				c.GuardRails.AllowedRepos = nil
+			},
 		},
 		{
 			name:    "webhook server disabled",
@@ -182,6 +201,8 @@ func TestLoad_ReviewTasks(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmp, []byte(`
 webhook:
   enabled: true
+guardrails:
+  allowed_repos: ["https://git.example.com/acme/*"]
 callbacks:
   signing_secret: osmia-callbacks
   allowed_hosts: [hooks.example.com]
@@ -193,18 +214,20 @@ review_tasks:
   allowed_engines: [claude-code]
   default_engine: claude-code
   allowed_models: [example-model]
+  allowed_plugin_profiles: [review]
 `), 0o600))
 
 	got, err := Load(tmp)
 
 	require.NoError(t, err)
 	assert.Equal(t, ReviewTasksConfig{
-		Enabled:             true,
-		SigningSecret:       "osmia-review-tasks",
-		SigningSecretKey:    "hmac_key",
-		ReplayWindowSeconds: 120,
-		AllowedEngines:      []string{"claude-code"},
-		DefaultEngine:       "claude-code",
-		AllowedModels:       []string{"example-model"},
+		Enabled:               true,
+		SigningSecret:         "osmia-review-tasks",
+		SigningSecretKey:      "hmac_key",
+		ReplayWindowSeconds:   120,
+		AllowedEngines:        []string{"claude-code"},
+		DefaultEngine:         "claude-code",
+		AllowedModels:         []string{"example-model"},
+		AllowedPluginProfiles: []string{"review"},
 	}, got.ReviewTasks)
 }

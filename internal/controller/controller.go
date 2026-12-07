@@ -1079,9 +1079,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		}
 
 		if r.approvalBackend != nil {
-			r.mu.RLock()
-			cachedTicketForApproval := r.ticketCache[tr.TicketID]
-			r.mu.RUnlock()
+			cachedTicketForApproval, _ := r.cachedTicketForRun(tr)
 			if err := r.approvalBackend.RequestApproval(ctx, tr.HumanQuestion, cachedTicketForApproval, tr.ID, []string{"approve", "reject"}); err != nil {
 				r.logger.ErrorContext(ctx, "failed to send pre-merge approval request", "task_run_id", tr.ID, "error", err)
 			}
@@ -1108,7 +1106,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		defer reviewCancel()
 		var diff string
 		if tr.Result != nil && tr.Result.BranchName != "" {
-			repoURL := r.ticketCacheRepoURL(tr.TicketID)
+			repoURL := r.ticketCacheRepoURL(tr)
 			scmBackend, scmErr := r.scmFor(repoURL)
 			if scmErr == nil {
 				// Pass empty baseBranch so the SCM backend resolves the
@@ -1186,9 +1184,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		time.Since(tr.CreatedAt).Seconds(),
 	)
 
-	r.mu.RLock()
-	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
+	cachedTicket, hasTicket := r.cachedTicketForRun(tr)
 
 	if r.ticketing != nil {
 		if err := r.ticketing.MarkComplete(ctx, tr.TicketID, result); err != nil {
@@ -1509,11 +1505,11 @@ func (r *Reconciler) scmFor(url string) (scm.Backend, error) {
 	return nil, fmt.Errorf("no SCM backend configured")
 }
 
-// ticketCacheRepoURL returns the cached RepoURL for the given ticket ID.
-func (r *Reconciler) ticketCacheRepoURL(ticketID string) string {
+// ticketCacheRepoURL returns the cached RepoURL of tr's ticket.
+func (r *Reconciler) ticketCacheRepoURL(tr *taskrun.TaskRun) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if t, ok := r.ticketCache[ticketID]; ok {
+	if t, ok := r.cachedTicketForRunLocked(tr); ok {
 		return t.RepoURL
 	}
 	return ""
@@ -1626,7 +1622,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 			shouldDoRetry = diagnosis.ShouldRetry(tr.DiagnosisHistory, diag, maxDiag)
 			tr.DiagnosisHistory = append(tr.DiagnosisHistory, diagnosis.ToDiagnosisRecord(diag))
 			if shouldDoRetry && r.retryBuilder != nil {
-				if cachedTicket, ok := r.ticketCache[tr.TicketID]; ok {
+				if cachedTicket, ok := r.cachedTicketForRunLocked(tr); ok {
 					spec, specErr := r.retryBuilder.Build(ctx, cachedTicket.Description, diag, tr.CurrentEngine, r.config.Diagnosis.EnableEngineSwitch)
 					if specErr == nil && spec != nil {
 						retryPrompt = spec.Prompt
@@ -1806,7 +1802,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
-	applyRunModel(&engineCfg, tr, engineName)
+	r.applyRunSettings(&engineCfg, tr, engineName)
 
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
@@ -2003,7 +1999,7 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.mu.RLock()
 	engineChain := r.engineChains[tr.IdempotencyKey]
-	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
+	cachedTicket, hasTicket := r.cachedTicketForRunLocked(tr)
 	r.mu.RUnlock()
 
 	if !hasTicket {
@@ -2144,9 +2140,7 @@ func (r *Reconciler) resolvePreMergeApproval(ctx context.Context, tr *taskrun.Ta
 		time.Since(tr.CreatedAt).Seconds(),
 	)
 
-	r.mu.RLock()
-	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
+	cachedTicket, hasTicket := r.cachedTicketForRun(tr)
 
 	if r.ticketing != nil {
 		if err := r.ticketing.MarkComplete(ctx, tr.TicketID, result); err != nil {
@@ -2349,9 +2343,7 @@ func (r *Reconciler) promptContinuation(ctx context.Context, tr *taskrun.TaskRun
 		)
 	}
 
-	r.mu.RLock()
-	cachedTicket := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
+	cachedTicket, _ := r.cachedTicketForRun(tr)
 
 	if cachedTicket.ID == "" {
 		r.logger.WarnContext(ctx, "ticket not in cache for continuation prompt",
@@ -2449,7 +2441,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, tr.CurrentEngine)
-	applyRunModel(&engineCfg, tr, tr.CurrentEngine)
+	r.applyRunSettings(&engineCfg, tr, tr.CurrentEngine)
 
 	if err := r.prepareSession(ctx, tr.ID); err != nil {
 		r.logger.ErrorContext(ctx, "failed to prepare session storage for continuation job",
@@ -3246,7 +3238,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, tr.CurrentEngine)
-	applyRunModel(&engineCfg, tr, tr.CurrentEngine)
+	r.applyRunSettings(&engineCfg, tr, tr.CurrentEngine)
 
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
@@ -3337,9 +3329,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 // recordTaskOutcome feeds the result of a completed or failed TaskRun into
 // the watchdog calibrator, intelligent routing fingerprints, and cost estimator.
 func (r *Reconciler) recordTaskOutcome(ctx context.Context, tr *taskrun.TaskRun, success bool) {
-	r.mu.RLock()
-	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
+	cachedTicket, hasTicket := r.cachedTicketForRun(tr)
 
 	costUSD := 0.0
 	if tr.Result != nil {

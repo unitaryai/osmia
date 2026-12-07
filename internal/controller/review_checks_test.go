@@ -68,6 +68,11 @@ func TestReviewTaskRejectedByControllerChecks(t *testing.T) {
 			wantErr: `callback host "hooks.example.com" is not in callbacks.allowed_hosts`,
 		},
 		{
+			name:    "plugin profile not allowed",
+			change:  func(f map[string]any) { f["labels"] = []string{"osmia-plugins:build"} },
+			wantErr: `label "osmia-plugins:build" chooses plugin profile "build", which review_tasks.allowed_plugin_profiles does not allow`,
+		},
+		{
 			name: "secret requested in the prompt",
 			change: func(f map[string]any) {
 				f["prompt"] = "Review this.\n<!-- osmia:secrets\n- ref: k8s://osmia/creds/key\n  env: API_KEY\n-->"

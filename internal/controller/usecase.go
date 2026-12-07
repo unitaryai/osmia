@@ -92,12 +92,19 @@ func (r *Reconciler) finishSucceededRunWithoutTicket(ctx context.Context, tr *ta
 	)
 }
 
-// applyRunModel sets on cfg the model tr was launched with, when it chose
-// one and engineName is the engine it was chosen for. Another engine, such
-// as a fallback, runs on its own default, since the model was only checked
-// against the first.
-func applyRunModel(cfg *engine.EngineConfig, tr *taskrun.TaskRun, engineName string) {
+// applyRunSettings adapts cfg to tr on every launch path. It sets the model
+// tr was launched with, when it chose one and engineName is the engine it
+// was chosen for; another engine, such as a fallback, runs on its own
+// default, since the model was only checked against the first.
+func (r *Reconciler) applyRunSettings(cfg *engine.EngineConfig, tr *taskrun.TaskRun, engineName string) {
 	if tr.Model != "" && engineName == tr.Engine {
 		cfg.Model = tr.Model
+	}
+	// Slack is only used to report on a ticket. A run without a ticket
+	// lifecycle, such as a review task, whose prompt its submitter wrote,
+	// gets neither the bot token nor the channel.
+	if !r.hasTicketLifecycle(tr) {
+		delete(cfg.SecretKeyRefs, "SLACK_BOT_TOKEN")
+		delete(cfg.Env, "SLACK_CHANNEL_ID")
 	}
 }

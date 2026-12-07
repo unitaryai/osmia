@@ -16,12 +16,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/unitaryai/osmia/internal/callback"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/claudecode"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -90,7 +92,7 @@ func (r *Reconciler) SubmitReviewTask(ctx context.Context, req webhook.ReviewTas
 	task.TaskRunID = tr.ID
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
-	applyRunModel(&engineCfg, tr, engineName)
+	r.applyRunSettings(&engineCfg, tr, engineName)
 
 	_, err = r.launchTaskRun(ctx, launchSpec{
 		TaskRun:        tr,
@@ -162,6 +164,9 @@ func (r *Reconciler) checkReviewTask(task engine.Task) error {
 	if err := checkReviewTaskRequestsNoSecrets(task); err != nil {
 		return err
 	}
+	if err := r.checkReviewTaskPluginProfiles(task.Labels); err != nil {
+		return err
+	}
 	if err := r.validateGuardRails(ticketing.Ticket{RepoURL: task.RepoURL}); err != nil {
 		return fmt.Errorf("%w: %v", webhook.ErrReviewTaskInvalid, err)
 	}
@@ -191,6 +196,22 @@ func checkReviewTaskRequestsNoSecrets(task engine.Task) error {
 	}
 	if len(requests) > 0 {
 		return fmt.Errorf("%w: review tasks cannot request secrets", webhook.ErrReviewTaskInvalid)
+	}
+	return nil
+}
+
+// checkReviewTaskPluginProfiles refuses a label that chooses a Claude Code
+// plugin profile not in review_tasks.allowed_plugin_profiles. A profile can
+// change the engine image, run an init script and mount plugin read tokens,
+// so a review task, whose submitter chooses its labels, only gets the ones
+// the operator allowed.
+func (r *Reconciler) checkReviewTaskPluginProfiles(labels []string) error {
+	for _, label := range labels {
+		name, ok := strings.CutPrefix(label, claudecode.PluginProfileLabelPrefix)
+		if ok && !slices.Contains(r.config.ReviewTasks.AllowedPluginProfiles, name) {
+			return fmt.Errorf("%w: label %q chooses plugin profile %q, which review_tasks.allowed_plugin_profiles does not allow",
+				webhook.ErrReviewTaskInvalid, label, name)
+		}
 	}
 	return nil
 }

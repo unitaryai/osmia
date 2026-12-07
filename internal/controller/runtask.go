@@ -5,6 +5,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
 // recordTaskOnRun copies onto tr the parts of the task it is launched with
@@ -55,14 +56,9 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		CheckoutRef:   tr.CheckoutRef,
 		CallbackURL:   tr.CallbackURL,
 	}
-	// Only a run that works on a ticket reads the ticket cache. Any other
-	// run's TicketID is an ID of its own, such as a review task's request
-	// ID, which a ticket may happen to share, so its task comes only from
-	// what was recorded on it.
-	if !r.hasTicketLifecycle(tr) {
-		return task
-	}
-	if cached, ok := r.ticketCache[tr.TicketID]; ok {
+	// A run without a ticket lifecycle gets nothing from the cache, so its
+	// task comes only from what was recorded on it.
+	if cached, ok := r.cachedTicketForRunLocked(tr); ok {
 		task.Title = cached.Title
 		task.Description = cached.Description
 		task.RepoURL = cached.RepoURL
@@ -70,4 +66,26 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		task.TicketURL = cached.ExternalURL
 	}
 	return task
+}
+
+// cachedTicketForRun returns the ticket cache entry for tr's ticket. A run
+// whose use case has no ticket lifecycle never has one: its TicketID is an
+// ID of its own, such as a review task's request ID, which a real ticket
+// may share, and reading that ticket would hand its description, repository
+// and labels to a run its submitter controls. Every lookup of a run's
+// ticket goes through here or cachedTicketForRunLocked. Callers must not
+// hold r.mu.
+func (r *Reconciler) cachedTicketForRun(tr *taskrun.TaskRun) (ticketing.Ticket, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cachedTicketForRunLocked(tr)
+}
+
+// cachedTicketForRunLocked is cachedTicketForRun for callers that hold r.mu.
+func (r *Reconciler) cachedTicketForRunLocked(tr *taskrun.TaskRun) (ticketing.Ticket, bool) {
+	if !r.hasTicketLifecycle(tr) {
+		return ticketing.Ticket{}, false
+	}
+	ticket, ok := r.ticketCache[tr.TicketID]
+	return ticket, ok
 }

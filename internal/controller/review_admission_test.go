@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 
+	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
@@ -172,4 +173,69 @@ func TestAdmitFollowUpsAtCapacity(t *testing.T) {
 	assert.Equal(t, "T-1", h.engine.tasks[1].TicketID)
 	assert.Equal(t, "T-2", h.engine.tasks[2].TicketID)
 	assert.Empty(t, h.r.pendingFollowUps)
+}
+
+// TestReviewTaskAllowedPluginProfile checks that a review task may choose a
+// plugin profile that review_tasks.allowed_plugin_profiles allows.
+func TestReviewTaskAllowedPluginProfile(t *testing.T) {
+	cfg := reviewTestConfig()
+	cfg.ReviewTasks.AllowedPluginProfiles = []string{"review"}
+	h := newReviewHarness(t, cfg)
+	fields := h.validReviewFields()
+	fields["labels"] = []string{"osmia-plugins:review"}
+
+	h.accepted(h.submit(fields))
+
+	require.Len(t, h.engine.tasks, 1)
+	assert.Equal(t, []string{"osmia-plugins:review"}, h.engine.tasks[0].Labels)
+}
+
+// TestCachedTicketForRunSkipsRunsWithoutTicket checks that a run without a
+// ticket lifecycle never reads a ticket that shares its ticket ID, while a
+// ticketing run still does.
+func TestCachedTicketForRunSkipsRunsWithoutTicket(t *testing.T) {
+	h := newReviewHarness(t, reviewTestConfig())
+	h.r.ticketCache["req-1"] = ticketing.Ticket{ID: "req-1", Description: "A ticket's description."}
+	tests := []struct {
+		useCase string
+		want    bool
+	}{
+		{useCase: usecase.NameReview, want: false},
+		{useCase: usecase.NameTicketing, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.useCase, func(t *testing.T) {
+			tr := taskrun.New("tr-1", "k1", "req-1", "claude-code")
+			tr.UseCase = tt.useCase
+
+			_, ok := h.r.cachedTicketForRun(tr)
+
+			assert.Equal(t, tt.want, ok)
+		})
+	}
+}
+
+// TestReviewRunGetsNoSlackCredentials checks that a review run, whose prompt
+// its submitter wrote, is launched without the Slack bot token or channel,
+// while a ticketing run keeps them.
+func TestReviewRunGetsNoSlackCredentials(t *testing.T) {
+	cfg := reviewTestConfig()
+	cfg.Notifications.Channels = []config.ChannelConfig{{
+		Backend: "slack",
+		Config:  map[string]any{"channel_id": "C123", "token_secret": "osmia-slack", "token_key": "token"},
+	}}
+	h := newReviewHarness(t, cfg)
+
+	h.accepted(h.submit(h.validReviewFields()))
+
+	require.Len(t, h.engine.configs, 1)
+	assert.NotContains(t, h.engine.configs[0].SecretKeyRefs, "SLACK_BOT_TOKEN")
+	assert.NotContains(t, h.engine.configs[0].Env, "SLACK_CHANNEL_ID")
+
+	ticketRun := taskrun.New("tr-2", "k2", "TICKET-1", "claude-code")
+	ticketRun.UseCase = usecase.NameTicketing
+	ticketCfg := h.r.baseEngineConfig(context.Background(), "claude-code")
+	h.r.applyRunSettings(&ticketCfg, ticketRun, "claude-code")
+	assert.Contains(t, ticketCfg.SecretKeyRefs, "SLACK_BOT_TOKEN")
+	assert.Equal(t, "C123", ticketCfg.Env["SLACK_CHANNEL_ID"])
 }

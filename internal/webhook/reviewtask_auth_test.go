@@ -64,6 +64,15 @@ func TestVerifyReviewTaskSignature(t *testing.T) {
 			body:    body,
 			wantErr: "must be a Unix time in seconds",
 		},
+		{
+			name: "signed timestamp with a leading zero",
+			header: http.Header{
+				callback.TimestampHeader: []string{"0" + stamp(now)},
+				callback.SignatureHeader: []string{callback.Sign(secret, "0"+stamp(now), body)},
+			},
+			body:    body,
+			wantErr: "must be a Unix time in seconds",
+		},
 		{name: "stale timestamp", header: signed(now.Add(-window - time.Second)), body: body, wantErr: "outside the allowed window"},
 		{name: "future timestamp", header: signed(now.Add(window + time.Second)), body: body, wantErr: "outside the allowed window"},
 		{

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,4 +421,53 @@ func TestShutdownLeavesCallbackPending(t *testing.T) {
 	r.recordCallbackOutcome(context.Background(), claim, context.Canceled)
 
 	assert.Equal(t, taskrun.CallbackPending, tr.Callback.Outcome)
+}
+
+// slowShutdownHandler is a callback handler that holds each delivery until
+// its context ends and then takes a moment more to return, as a real request
+// does while it is torn down.
+type slowShutdownHandler struct {
+	started  chan struct{}
+	finished atomic.Bool
+}
+
+func (h *slowShutdownHandler) OnSuccess(ctx context.Context, _ *taskrun.TaskRun, _ *engine.TaskResult) error {
+	return h.wait(ctx)
+}
+
+func (h *slowShutdownHandler) OnFailure(ctx context.Context, _ *taskrun.TaskRun, _ string) error {
+	return h.wait(ctx)
+}
+
+func (h *slowShutdownHandler) wait(ctx context.Context) error {
+	close(h.started)
+	<-ctx.Done()
+	time.Sleep(50 * time.Millisecond)
+	h.finished.Store(true)
+	return ctx.Err()
+}
+
+// TestRunWaitsForCallbacksBeforeReturning checks that Run, once stopped, does
+// not return while a callback delivery it started is still finishing, so the
+// delivery can record its outcome before the process exits.
+func TestRunWaitsForCallbacksBeforeReturning(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	require.NoError(t, store.Save(context.Background(),
+		endedCallbackRun("tr-1", "https://hooks.example.com/results", taskrun.StateSucceeded)))
+	handler := &slowShutdownHandler{started: make(chan struct{})}
+	r := NewReconciler(testConfig(), testLogger(),
+		WithTaskRunStore(store),
+		WithCallbackHandler(handler))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = r.Run(ctx, time.Hour)
+		close(done)
+	}()
+	<-handler.started
+
+	cancel()
+	<-done
+
+	assert.True(t, handler.finished.Load(), "Run returned before the callback delivery finished")
 }

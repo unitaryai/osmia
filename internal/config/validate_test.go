@@ -346,9 +346,11 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 	}
 }
 
-// TestValidate_Callbacks pins that callback limits cannot be negative and that
-// an allowed host written as a URL or with a port is refused at startup: it
-// would never match a callback URL's host, so every callback would be refused.
+// TestValidate_Callbacks pins that callback limits cannot be negative, that
+// an allowed host written as a URL or with a port is refused at startup (it
+// would never match a callback URL's host), and that a signing secret and
+// allowed hosts are set together or not at all: with only one, every callback
+// would be refused.
 func TestValidate_Callbacks(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -401,6 +403,16 @@ func TestValidate_Callbacks(t *testing.T) {
 			name:      "secret key without a secret",
 			callbacks: CallbacksConfig{SigningSecretKey: "hmac_key"},
 			wantErr:   "callbacks.signing_secret_key is set but callbacks.signing_secret is not",
+		},
+		{
+			name:      "allowed hosts without a secret",
+			callbacks: CallbacksConfig{AllowedHosts: []string{"hooks.example.com"}},
+			wantErr:   "callbacks.allowed_hosts is set but callbacks.signing_secret is not",
+		},
+		{
+			name:      "secret without allowed hosts",
+			callbacks: CallbacksConfig{SigningSecret: "osmia-callbacks"},
+			wantErr:   "callbacks.signing_secret is set but callbacks.allowed_hosts is empty",
 		},
 	}
 

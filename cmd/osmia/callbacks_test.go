@@ -2,11 +2,10 @@ package main
 
 import (
 	"context"
-	"io"
-	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -24,25 +23,32 @@ func TestCallbackSigningSecret(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		name string
-		cfg  config.CallbacksConfig
-		want []byte
+		name    string
+		cfg     config.CallbacksConfig
+		want    []byte
+		wantErr string
 	}{
-		{name: "not configured", cfg: config.CallbacksConfig{AllowedHosts: []string{"hooks.example.com"}}},
+		{name: "not configured"},
 		{name: "default key", cfg: config.CallbacksConfig{SigningSecret: "osmia-callbacks"}, want: []byte("default-key-value")},
 		{name: "named key", cfg: config.CallbacksConfig{SigningSecret: "osmia-callbacks", SigningSecretKey: "hmac_key"}, want: []byte("named-key-value")},
-		{name: "missing secret fails closed", cfg: config.CallbacksConfig{SigningSecret: "absent"}},
-		{name: "missing key fails closed", cfg: config.CallbacksConfig{SigningSecret: "osmia-callbacks", SigningSecretKey: "absent"}},
-		{name: "empty value fails closed", cfg: config.CallbacksConfig{SigningSecret: "osmia-callbacks", SigningSecretKey: "empty"}},
+		{name: "missing secret", cfg: config.CallbacksConfig{SigningSecret: "absent"}, wantErr: `reading callback signing secret "absent"`},
+		{name: "missing key", cfg: config.CallbacksConfig{SigningSecret: "osmia-callbacks", SigningSecretKey: "absent"}, wantErr: `key "absent"`},
+		{name: "empty value", cfg: config.CallbacksConfig{SigningSecret: "osmia-callbacks", SigningSecretKey: "empty"}, wantErr: `key "empty" is empty`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := fake.NewSimpleClientset(secret)
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-			got := callbackSigningSecret(context.Background(), tt.cfg, client, "osmia", logger)
+			got, err := callbackSigningSecret(context.Background(), tt.cfg, client, "osmia")
 
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
 	}

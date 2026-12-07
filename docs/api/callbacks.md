@@ -23,13 +23,19 @@ Callbacks are configured under `callbacks` in `osmia-config.yaml`. See
 
 | Configuration key | Default | Description |
 |---|---|---|
-| `callbacks.signing_secret` | None | Name of the Kubernetes Secret, in the controller's namespace, holding the HMAC key. Without it no callback is sent. |
+| `callbacks.signing_secret` | None | Name of the Kubernetes Secret, in the controller's namespace, holding the HMAC key. Set it together with `callbacks.allowed_hosts`, or neither. |
 | `callbacks.signing_secret_key` | `signing_secret` | Key within that Secret. |
-| `callbacks.allowed_hosts` | None | Host names callbacks may be sent to, matched exactly and without regard to case, on any port. Without any, no callback is sent. |
+| `callbacks.allowed_hosts` | None | Host names callbacks may be sent to, matched exactly and without regard to case, on any port. Set them together with `callbacks.signing_secret`, or neither. |
 | `callbacks.allow_insecure_http` | `false` | Also allow `http` URLs. Only for local testing. |
 | `callbacks.request_timeout_seconds` | `10` | Timeout for each request. |
 | `callbacks.max_attempts` | `5` | Most requests made for one callback. |
 | `callbacks.max_findings_bytes` | `1048576` | Largest structured output sent as findings. |
+
+Setting neither `callbacks.signing_secret` nor `callbacks.allowed_hosts`
+turns callbacks off: a run that asks for one has it recorded as not sent.
+Setting only one of them, or naming a signing secret that is missing,
+unreadable or empty, stops the controller at start-up, so a controller asked
+to send callbacks never runs unable to send any.
 
 The signing secret is read once, when the controller starts. Restart the
 controller after rotating it.
@@ -168,7 +174,7 @@ which a receiver can see a repeat.
 A callback is not sent, and the reason is logged and recorded on the run,
 when:
 
-- no signing secret is configured or it could not be read;
+- callbacks are not configured;
 - the URL is not `https` (or `http` with `callbacks.allow_insecure_http`), has
   credentials in it, or its host is not in `callbacks.allowed_hosts`.
 

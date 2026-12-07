@@ -631,9 +631,11 @@ callbacks:
   max_findings_bytes: 1048576          # larger structured output is sent as null (default: 1 MiB)
 ```
 
-Callbacks fail closed. With no signing secret, or a secret that cannot be
-read, no callback is sent; nor is one sent to a URL that is not `https`, or
-whose host is not listed in `allowed_hosts`. Each refusal is logged and
+Set `signing_secret` and `allowed_hosts` together, or neither. With only one
+of them, or a signing secret that is missing, unreadable or empty, the
+controller stops at start-up. Callbacks fail closed: with neither set, no
+callback is sent; nor is one sent to a URL that is not `https`, or whose host
+is not listed in `allowed_hosts`. Each refusal is logged and
 recorded on the run, and never changes the run's own outcome.
 
 ```bash

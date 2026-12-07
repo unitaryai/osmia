@@ -47,8 +47,9 @@ func validateStorePath(name, path string) error {
 	return nil
 }
 
-// validateCallbacks refuses negative limits and allowed hosts that are not
-// bare host names, which would never match a callback URL's host.
+// validateCallbacks refuses negative limits, allowed hosts that are not bare
+// host names, which would never match a callback URL's host, and allowed hosts
+// without a signing secret, which would never be sent a callback.
 func validateCallbacks(cb CallbacksConfig) error {
 	limits := []struct {
 		name  string
@@ -70,6 +71,22 @@ func validateCallbacks(cb CallbacksConfig) error {
 	}
 	if cb.SigningSecretKey != "" && cb.SigningSecret == "" {
 		return fmt.Errorf("callbacks.signing_secret_key is set but callbacks.signing_secret is not")
+	}
+	return validateCallbacksComplete(cb)
+}
+
+// validateCallbacksComplete refuses callbacks that are only half configured.
+// A callback needs both a signing secret and an allowed host, so with only
+// one of them every callback would be refused, which an operator who asked
+// for callbacks would easily miss. Setting neither turns callbacks off.
+func validateCallbacksComplete(cb CallbacksConfig) error {
+	hasSecret := cb.SigningSecret != ""
+	hasHosts := len(cb.AllowedHosts) > 0
+	if hasHosts && !hasSecret {
+		return fmt.Errorf("callbacks.allowed_hosts is set but callbacks.signing_secret is not")
+	}
+	if hasSecret && !hasHosts {
+		return fmt.Errorf("callbacks.signing_secret is set but callbacks.allowed_hosts is empty")
 	}
 	return nil
 }

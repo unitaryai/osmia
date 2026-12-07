@@ -560,6 +560,9 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	for {
 		select {
 		case <-ctx.Done():
+			// Deliveries share ctx, so they stop promptly; waiting lets each
+			// record its outcome before the process exits.
+			r.waitForCallbacks()
 			r.logger.InfoContext(ctx, "reconciliation loop stopped")
 			return ctx.Err()
 		case <-ticker.C:

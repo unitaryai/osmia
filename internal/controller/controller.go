@@ -1565,6 +1565,7 @@ func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason st
 	// infrastructure failure stops here instead of moving to the next
 	// engine, which would meet the same infrastructure. Only diagnose when a
 	// fallback or retry is actually possible: the analyser may call an LLM.
+	allowRelaunch = allowRelaunch && role != "judge"
 	r.mu.RLock()
 	chain := r.engineChains[tr.IdempotencyKey]
 	canFallBack := allowRelaunch && len(chain) > len(tr.EngineAttempts)

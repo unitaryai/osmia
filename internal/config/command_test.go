@@ -18,7 +18,9 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"missing executable", "  command:\n    image: tool:v1\n"},
 		{"invalid service account", validCommand + "    service_account_name: Tool_Agent\n"},
 		{"literal task identity override", validCommand + "    env: {OSMIA_TASK_ID: override}\n"},
+		{"literal task run identity override", validCommand + "    env: {OSMIA_TASK_RUN_ID: override}\n"},
 		{"secret task identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_ID: {secret_name: tool-auth, key: token}}\n"},
+		{"secret task run identity override", validCommand + "    secret_key_refs: {OSMIA_TASK_RUN_ID: {secret_name: tool-auth, key: token}}\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")

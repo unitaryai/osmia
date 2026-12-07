@@ -52,7 +52,7 @@ func (c Config) Validate() error {
 	if c.ServiceAccountName != "" && len(validation.IsDNS1123Subdomain(c.ServiceAccountName)) != 0 {
 		return fmt.Errorf("service_account_name must be a valid DNS-1123 subdomain")
 	}
-	for name := range (engine.Task{}).Environment() {
+	for _, name := range engine.TaskEnvironmentKeys() {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}

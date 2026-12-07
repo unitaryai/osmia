@@ -13,7 +13,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	batchclient "k8s.io/client-go/kubernetes/typed/batch/v1"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
@@ -438,6 +440,87 @@ func TestTick_HoldsNewWorkUntilRecovered(t *testing.T) {
 	assert.Contains(t, tb.markedProgress, "TICKET-1")
 	_, adopted := r.GetTaskRun("OLD-1")
 	assert.True(t, adopted)
+}
+
+func TestWebhookStartWaitsForRetrySettlement(t *testing.T) {
+	ctx := context.Background()
+	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Fix the bug", RepoURL: "https://github.com/org/repo"}
+	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+	old := runningRun("tr-old", ticket.ID+"-1", "job-old", time.Now().Add(-time.Minute))
+	old.TicketID = ticket.ID
+	old.State = taskrun.StateRetrying
+	old.PendingJobName = "job-old-r1"
+	require.NoError(t, store.Save(ctx, old))
+
+	backend := newMockTicketing([]ticketing.Ticket{ticket})
+	var r *Reconciler
+	var deliverWebhook func()
+	starts, lookups := 0, 0
+	client := recoveryLookupClient{
+		Interface: fake.NewSimpleClientset(),
+		beforeGet: func(name string) error {
+			if name != old.PendingJobName {
+				return nil
+			}
+			lookups++
+			if deliverWebhook != nil {
+				deliverWebhook()
+			}
+			assert.Empty(t, backend.markedProgress, "a webhook must not launch work during recovery")
+			if lookups == 1 {
+				return errors.New("api server unavailable")
+			}
+			return nil
+		},
+	}
+	r = NewReconciler(testConfig(), testLogger(),
+		WithTaskRunStore(store), WithK8sClient(client), WithNamespace("test-ns"),
+		WithEngine(&mockEngine{name: "claude-code"}), WithJobBuilder(&mockJobBuilder{}), WithTicketing(backend),
+		WithJobsRecovered(func() {
+			starts++
+			stored, err := store.Get(ctx, old.ID)
+			require.NoError(t, err)
+			assert.Equal(t, taskrun.StateFailed, stored.State)
+			assert.Equal(t, []string{ticket.ID}, backend.markedFailed)
+			deliverWebhook = func() { require.NoError(t, r.ProcessTicket(ctx, ticket)) }
+		}),
+	)
+
+	runThroughRecovery(t, r)
+
+	assert.Equal(t, 2, lookups)
+	assert.Equal(t, 1, starts)
+	assert.Equal(t, []string{ticket.ID}, backend.markedProgress, "polling picks up the ticket")
+}
+
+type recoveryLookupClient struct {
+	kubernetes.Interface
+	beforeGet func(string) error
+}
+
+func (c recoveryLookupClient) BatchV1() batchclient.BatchV1Interface {
+	return recoveryLookupBatch{BatchV1Interface: c.Interface.BatchV1(), beforeGet: c.beforeGet}
+}
+
+type recoveryLookupBatch struct {
+	batchclient.BatchV1Interface
+	beforeGet func(string) error
+}
+
+func (c recoveryLookupBatch) Jobs(namespace string) batchclient.JobInterface {
+	return recoveryLookupJobs{JobInterface: c.BatchV1Interface.Jobs(namespace), beforeGet: c.beforeGet}
+}
+
+type recoveryLookupJobs struct {
+	batchclient.JobInterface
+	beforeGet func(string) error
+}
+
+func (c recoveryLookupJobs) Get(ctx context.Context, name string, opts metav1.GetOptions) (*batchv1.Job, error) {
+	if err := c.beforeGet(name); err != nil {
+		return nil, err
+	}
+	return c.JobInterface.Get(ctx, name, opts)
 }
 
 // TestResolvePreStartApproval_RecordsTicket checks a run launched after an

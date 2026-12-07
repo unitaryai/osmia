@@ -62,7 +62,8 @@ type Reconciler struct {
 	// lifetime holds Run's context; see backgroundContext.
 	lifetime atomic.Value
 	// stopEarly cancels the pre-Run context; see backgroundContext.
-	stopEarly context.CancelFunc
+	stopEarly       context.CancelFunc
+	onJobsRecovered func()
 
 	config         *config.Config
 	logger         *slog.Logger
@@ -193,6 +194,11 @@ type Reconciler struct {
 
 // ReconcilerOption configures the Reconciler.
 type ReconcilerOption func(*Reconciler)
+
+// WithJobsRecovered sets the callback for completion of startup Job recovery.
+func WithJobsRecovered(callback func()) ReconcilerOption {
+	return func(r *Reconciler) { r.onJobsRecovered = callback }
+}
 
 // WithTicketing sets the ticketing backend.
 func WithTicketing(t ticketing.Backend) ReconcilerOption {
@@ -536,7 +542,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	// Re-adopt agent Jobs that were still running when the previous process
 	// stopped, so their results are collected. Retried on later ticks if a
 	// store or API error stopped it finishing.
-	jobsRecovered := r.restoreRunningJobs(ctx)
+	jobsRecovered := r.recoverJobs(ctx)
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -558,7 +564,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 // tracked keep moving, but no new work is taken on.
 func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 	if !jobsRecovered {
-		jobsRecovered = r.restoreRunningJobs(ctx)
+		jobsRecovered = r.recoverJobs(ctx)
 	}
 	if !jobsRecovered {
 		r.checkRunningJobs(ctx)
@@ -1498,6 +1504,12 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		}
 	}
 
+	if err := r.retryOrFinishFailedRun(ctx, tr, reason); err != nil {
+		r.logger.ErrorContext(ctx, "failed to handle job failure", "task_run_id", tr.ID, "error", err)
+	}
+}
+
+func (r *Reconciler) retryOrFinishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
 	// Diagnose before choosing between fallback and retry, so that an
 	// infrastructure failure stops here instead of moving to the next
 	// engine, which would meet the same infrastructure. Only diagnose when a
@@ -1525,13 +1537,13 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 
 		if err := tr.Transition(taskrun.StateFailed); err != nil {
 			r.mu.Unlock()
-			return
+			return err
 		}
 		tr.CurrentEngine = nextEngine
 		tr.EngineAttempts = append(tr.EngineAttempts, nextEngine)
 		if err := tr.Transition(taskrun.StateRetrying); err != nil {
 			r.mu.Unlock()
-			return
+			return err
 		}
 		r.mu.Unlock()
 
@@ -1542,8 +1554,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		)
 
 		r.launchFallbackJob(ctx, tr, nextEngine)
-		_ = r.failIfRelaunchDidNotStart(ctx, tr, "fallback to "+nextEngine)
-		return
+		return r.failIfRelaunchDidNotStart(ctx, tr, "fallback to "+nextEngine)
 	}
 
 	if tr.RetryCount < tr.MaxRetries {
@@ -1574,12 +1585,12 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 		if shouldDoRetry {
 			if err := tr.Transition(taskrun.StateFailed); err != nil {
 				r.mu.Unlock()
-				return
+				return err
 			}
 			tr.RetryCount++
 			if err := tr.Transition(taskrun.StateRetrying); err != nil {
 				r.mu.Unlock()
-				return
+				return err
 			}
 			r.mu.Unlock()
 
@@ -1589,8 +1600,7 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 				"max_retries", tr.MaxRetries,
 			)
 			r.launchRetryJob(ctx, tr, retryPrompt)
-			_ = r.failIfRelaunchDidNotStart(ctx, tr, "retry")
-			return
+			return r.failIfRelaunchDidNotStart(ctx, tr, "retry")
 		}
 		// Diagnosis advises against retry; fall through to terminal failure.
 		r.logger.InfoContext(ctx, "diagnosis skipping retry, terminating task run",
@@ -1600,14 +1610,14 @@ func (r *Reconciler) handleJobFailed(ctx context.Context, tr *taskrun.TaskRun, r
 
 	if err := tr.Transition(taskrun.StateFailed); err != nil {
 		r.mu.Unlock()
-		return
+		return err
 	}
 	// This run gets no further attempt, even when diagnosis stopped it with
 	// retries left, so mark them spent and let it count as finished.
 	tr.RetryCount = tr.MaxRetries
 	r.mu.Unlock()
 
-	_ = r.finishFailedRun(ctx, tr, reason)
+	return r.finishFailedRun(ctx, tr, reason)
 }
 
 // deleteUnrecordedJob removes a Job whose create call returned an error.
@@ -1639,10 +1649,6 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	}
 	if err := tr.Transition(taskrun.StateFailed); err != nil {
 		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to fail a task run whose relaunch did not start",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
 		return err
 	}
 	// No further attempt follows, so mark the retries spent. Otherwise the
@@ -1656,24 +1662,15 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 }
 
 // finishFailedRun saves terminal failure and reports it to the ticket backend.
-// It returns any save error so startup recovery can retry an unsettled run.
+// A failed save leaves the ticket update for recovery.
 func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
 	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
-	countedActive := tracked == tr
-	saveErr := r.taskRunStore.Save(ctx, tr)
-	if saveErr != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run to store",
-			"task_run_id", tr.ID,
-			"error", saveErr,
-		)
-		// Recovery will retry the save, so leave the ticket update until then.
-		if !countedActive {
-			return saveErr
-		}
-	}
-
-	if countedActive {
+	if tracked == tr {
 		metrics.ActiveJobs.Dec()
+	}
+	defer r.cleanupHeartbeat(tr.ID)
+	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		return fmt.Errorf("save failed task run: %w", err)
 	}
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
@@ -1697,14 +1694,13 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 
 	// Record outcome for calibration, routing, and cost estimation.
 	r.recordTaskOutcome(ctx, tr, false)
-	r.cleanupHeartbeat(tr.ID)
 
 	r.logger.InfoContext(ctx, "task run failed",
 		"task_run_id", tr.ID,
 		"ticket_id", tr.TicketID,
 		"reason", reason,
 	)
-	return saveErr
+	return nil
 }
 
 // launchFallbackJob builds and creates a new K8s Job using the fallback

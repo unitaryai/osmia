@@ -20,6 +20,16 @@ type jobRecoveryCounts struct {
 	failed     int
 }
 
+func (r *Reconciler) recoverJobs(ctx context.Context) bool {
+	if !r.restoreRunningJobs(ctx) {
+		return false
+	}
+	if r.onJobsRecovered != nil && ctx.Err() == nil {
+		r.onJobsRecovered()
+	}
+	return true
+}
+
 // restoreRunningJobs re-adopts existing Jobs and settles missing replacement Jobs.
 //
 // The controller tracks running TaskRuns in memory only, and checks Job
@@ -94,6 +104,10 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			if tr.State == taskrun.StateRetrying {
 				failed := *tr
 				if err := r.failIfRelaunchDidNotStart(ctx, &failed, "replacement job"); err != nil {
+					r.logger.WarnContext(ctx, "could not settle retrying task run",
+						"task_run_id", tr.ID,
+						"error", err,
+					)
 					counts.failed++
 					continue
 				}

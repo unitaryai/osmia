@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -207,6 +208,62 @@ func TestHandleJobFailedFailsRunWhenRetryCannotStart(t *testing.T) {
 	assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
 	assert.Equal(t, []string{"retry could not be started"}, tb.failReasons)
 	assert.True(t, tr.IsTerminal(), "a run whose retry never started must not block new triggers")
+}
+
+func TestFailedRunReportsFailureOnlyAfterSave(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		retries  int
+		fallback []string
+	}{
+		{name: "terminal failure"},
+		{name: "retry cannot start", retries: 1},
+		{name: "fallback cannot start", fallback: []string{"claude-code", "codex"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			tr := runningRun("tr-1", "key-1", "job-1", time.Now())
+			tr.CurrentEngine = "claude-code"
+			tr.EngineAttempts = []string{tr.CurrentEngine}
+			tr.MaxRetries = tt.retries
+			job := agentJob(tr.JobName)
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			client := fake.NewSimpleClientset(job)
+			client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("api server unavailable")
+			})
+			store := &failedRunSaveInterrupt{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+			require.NoError(t, store.Save(ctx, tr))
+			backend := newMockTicketing(nil)
+			r := relaunchReconciler(tr, client)
+			r.namespace = recoveryNamespace
+			r.engineChains = map[string][]string{tr.IdempotencyKey: tt.fallback}
+			r.taskRunStore = store
+			r.ticketing = backend
+
+			r.checkRunningJobs(ctx)
+
+			assert.Empty(t, backend.markedFailed, "the failed save must suppress the ticket update")
+			restarted := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store), WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(backend),
+			)
+			runThroughRecovery(t, restarted)
+			assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+		})
+	}
+}
+
+type failedRunSaveInterrupt struct {
+	*snapshotStore
+	interrupted bool
+}
+
+func (s *failedRunSaveInterrupt) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.State == taskrun.StateFailed && !s.interrupted {
+		s.interrupted = true
+		return errors.New("store unavailable")
+	}
+	return s.snapshotStore.Save(ctx, tr)
 }
 
 // TestHandleJobCompleteSavesPriorMergeRequest checks that a run which

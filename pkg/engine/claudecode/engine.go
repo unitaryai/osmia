@@ -718,9 +718,13 @@ func writeMRURLPlaceholder(b *strings.Builder, task engine.Task, stepNum string)
 // SCM token remains the real guarantee.
 var readOnlyDisallowedTools = []string{
 	"Bash(gh pr create:*)",
+	"Bash(git checkout -B:*)",
 	"Bash(git checkout -b:*)",
 	"Bash(git commit:*)",
 	"Bash(git push:*)",
+	"Bash(git switch --create:*)",
+	"Bash(git switch --force-create:*)",
+	"Bash(git switch -C:*)",
 	"Bash(git switch -c:*)",
 	"Bash(glab mr create:*)",
 }

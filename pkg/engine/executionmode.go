@@ -43,11 +43,24 @@ const GitCredentialCommands = "   # Configure git credentials from SCM token env
 	"     echo \"https://x-access-token:${GITHUB_TOKEN}@github.com\" >> ~/.git-credentials\n" +
 	"   fi\n"
 
-// checkoutRefPattern matches the git refs a read-only task may check out:
-// branch names, full refs such as refs/merge-requests/12/head, and commit
-// SHAs. The ref is interpolated into shell commands in the prompt, so
-// anything outside this set is rejected rather than quoted.
-var checkoutRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+// shellSafeRefPattern matches the characters a CheckoutRef may contain. The
+// ref is interpolated into shell commands in the prompt, so anything outside
+// this set is rejected rather than quoted. A leading '-' is excluded so the
+// ref can never be read as a git option.
+var shellSafeRefPattern = regexp.MustCompile(`^[A-Za-z0-9._+][A-Za-z0-9._/+-]*$`)
+
+// hexPattern matches a string made only of lower-case hexadecimal digits.
+var hexPattern = regexp.MustCompile(`^[0-9a-f]+$`)
+
+// Commit object ID lengths git accepts as a fetchable ref: SHA-1 and SHA-256.
+// An abbreviated ID cannot be fetched from a remote.
+const (
+	sha1HexLength   = 40
+	sha256HexLength = 64
+	// minAbbrevLength is git's default abbreviation length. Shorter hex
+	// strings are treated as branch names, such as "beef" or "add".
+	minAbbrevLength = 7
+)
 
 // ResolveExecutionMode returns the mode an engine should run the task in,
 // or an error when the task does not fit that mode. An explicit
@@ -80,7 +93,7 @@ func (t Task) ResolveExecutionMode() (ExecutionMode, error) {
 
 // ReadOnlyInstructions returns the body of the prompt's Instructions section
 // for a read_only task: the agent clones the repository, checks out
-// Task.CheckoutRef without creating a branch, and reports through
+// Task.CheckoutRef (or the default branch) without creating a branch, and reports through
 // result.json without branching, committing, pushing, or opening a merge
 // request. Every engine uses it so the read-only contract reads the same
 // whichever agent runs the task.
@@ -102,13 +115,9 @@ func ReadOnlyInstructions(task Task) string {
 	b.WriteString(" /workspace/repo\n")
 	b.WriteString("   ```\n\n")
 
-	step := 3
-	if task.CheckoutRef != "" {
-		writeDetachedCheckoutStep(&b, task.CheckoutRef, step)
-		step++
-	}
+	writeDetachedCheckoutStep(&b, task.CheckoutRef, 3)
 
-	fmt.Fprintf(&b, "%d. When you have finished, write /workspace/result.json containing:\n", step)
+	b.WriteString("4. When you have finished, write /workspace/result.json containing:\n")
 	b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\"}`\n")
 	return b.String()
 }
@@ -138,22 +147,59 @@ func (t Task) requireRepoURL() error {
 }
 
 func (t Task) validateCheckoutRef() error {
-	if t.CheckoutRef == "" {
+	ref := t.CheckoutRef
+	if ref == "" {
 		return nil
 	}
-	if !checkoutRefPattern.MatchString(t.CheckoutRef) || strings.Contains(t.CheckoutRef, "..") {
-		return fmt.Errorf("checkout ref %q is not a plain git ref", t.CheckoutRef)
+	if !shellSafeRefPattern.MatchString(ref) || !isValidGitRefName(ref) {
+		return fmt.Errorf("checkout ref %q is not a plain git ref", ref)
+	}
+	if isAbbreviatedCommitID(ref) {
+		return fmt.Errorf("checkout ref %q looks like an abbreviated commit ID; "+
+			"use the full %d- or %d-character object ID", ref, sha1HexLength, sha256HexLength)
 	}
 	return nil
 }
 
+// isValidGitRefName applies the git check-ref-format rules that the shell-safe
+// character set does not already enforce: no "..", no empty component, and
+// no component that starts with '.' or ends with ".lock", and no trailing '.'.
+func isValidGitRefName(ref string) bool {
+	if strings.Contains(ref, "..") || strings.HasSuffix(ref, ".") {
+		return false
+	}
+	for _, component := range strings.Split(ref, "/") {
+		if component == "" || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+// isAbbreviatedCommitID reports whether ref looks like a commit ID that is too
+// short to fetch from a remote.
+func isAbbreviatedCommitID(ref string) bool {
+	if len(ref) < minAbbrevLength || !hexPattern.MatchString(ref) {
+		return false
+	}
+	return len(ref) != sha1HexLength && len(ref) != sha256HexLength
+}
+
+// writeDetachedCheckoutStep writes the prompt step that checks out ref
+// detached, or the remote's default branch when ref is empty. It always
+// fetches, so a reused workspace never keeps a ref from an earlier session,
+// and it chains the checkout to the fetch so a failed fetch cannot fall back
+// to a stale FETCH_HEAD.
 func writeDetachedCheckoutStep(b *strings.Builder, ref string, step int) {
-	fmt.Fprintf(b, "%d. Check out `%s` without creating a branch:\n", step, ref)
+	fetchRef := ref
+	if ref == "" {
+		fmt.Fprintf(b, "%d. Check out the repository's default branch without creating a branch:\n", step)
+		fetchRef = "HEAD"
+	} else {
+		fmt.Fprintf(b, "%d. Check out `%s` without creating a branch:\n", step, ref)
+	}
 	b.WriteString("   ```\n")
 	b.WriteString("   cd /workspace/repo\n")
-	b.WriteString("   git fetch --depth=50 origin ")
-	b.WriteString(ref)
-	b.WriteString("\n")
-	b.WriteString("   git checkout --detach FETCH_HEAD\n")
+	fmt.Fprintf(b, "   git fetch --depth=50 origin %s && git checkout --detach FETCH_HEAD\n", fetchRef)
 	b.WriteString("   ```\n\n")
 }

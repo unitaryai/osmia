@@ -668,8 +668,10 @@ func TestBuildExecutionSpec(t *testing.T) {
 				ToolBlacklist:  []string{"WebFetch"},
 			},
 			check: func(t *testing.T, spec *engine.ExecutionSpec) {
-				assert.Contains(t, spec.Command, "WebFetch,Bash(gh pr create:*),Bash(git checkout -b:*),"+
-					"Bash(git commit:*),Bash(git push:*),Bash(git switch -c:*),Bash(glab mr create:*)")
+				assert.Contains(t, spec.Command, "WebFetch,Bash(gh pr create:*),Bash(git checkout -B:*),Bash(git checkout -b:*),"+
+					"Bash(git commit:*),Bash(git push:*),Bash(git switch --create:*),"+
+					"Bash(git switch --force-create:*),Bash(git switch -C:*),Bash(git switch -c:*),"+
+					"Bash(glab mr create:*)")
 				assert.Equal(t, "read_only", spec.Env[engine.ExecutionModeEnvVar])
 			},
 		},

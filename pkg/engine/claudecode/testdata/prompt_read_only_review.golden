@@ -35,8 +35,7 @@ you find in /workspace/result.json instead.**
 3. Check out `refs/merge-requests/12/head` without creating a branch:
    ```
    cd /workspace/repo
-   git fetch --depth=50 origin refs/merge-requests/12/head
-   git checkout --detach FETCH_HEAD
+   git fetch --depth=50 origin refs/merge-requests/12/head && git checkout --detach FETCH_HEAD
    ```
 
 4. When you have finished, write /workspace/result.json containing:

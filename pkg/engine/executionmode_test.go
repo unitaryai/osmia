@@ -64,9 +64,38 @@ func TestResolveExecutionMode(t *testing.T) {
 			want: ModeReadOnly,
 		},
 		{
-			name: "read_only with a commit SHA",
-			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "3f2a9c1e"},
+			name: "read_only with a full SHA-1 commit ID",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "3f2a9c1e0b7d4a6f8e2c5b9d1a3f7e6c4b8d2a0f"},
 			want: ModeReadOnly,
+		},
+		{
+			name: "read_only with a full SHA-256 commit ID",
+			task: Task{
+				RepoURL:       repoURL,
+				ExecutionMode: ModeReadOnly,
+				CheckoutRef:   "3f2a9c1e0b7d4a6f8e2c5b9d1a3f7e6c4b8d2a0f3f2a9c1e0b7d4a6f8e2c5b9d",
+			},
+			want: ModeReadOnly,
+		},
+		{
+			name: "read_only with a branch starting with an underscore",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "_feature"},
+			want: ModeReadOnly,
+		},
+		{
+			name: "read_only with a branch containing a plus",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "release/v1.0+build"},
+			want: ModeReadOnly,
+		},
+		{
+			name: "read_only with a short hex branch name",
+			task: Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "beef"},
+			want: ModeReadOnly,
+		},
+		{
+			name:    "read_only rejects an abbreviated commit ID",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "3f2a9c1e"},
+			wantErr: `checkout ref "3f2a9c1e" looks like an abbreviated commit ID; use the full 40- or 64-character object ID`,
 		},
 		{
 			name:    "read_only requires a repository",
@@ -92,6 +121,31 @@ func TestResolveExecutionMode(t *testing.T) {
 			name:    "read_only rejects a ref containing a range",
 			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "main..feature"},
 			wantErr: `checkout ref "main..feature" is not a plain git ref`,
+		},
+		{
+			name:    "read_only rejects a component starting with a dot",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "feature/.hidden"},
+			wantErr: `checkout ref "feature/.hidden" is not a plain git ref`,
+		},
+		{
+			name:    "read_only rejects a component ending in .lock",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "feature.lock"},
+			wantErr: `checkout ref "feature.lock" is not a plain git ref`,
+		},
+		{
+			name:    "read_only rejects an empty component",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "feature//x"},
+			wantErr: `checkout ref "feature//x" is not a plain git ref`,
+		},
+		{
+			name:    "read_only rejects a trailing slash",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "feature/"},
+			wantErr: `checkout ref "feature/" is not a plain git ref`,
+		},
+		{
+			name:    "read_only rejects a trailing dot",
+			task:    Task{RepoURL: repoURL, ExecutionMode: ModeReadOnly, CheckoutRef: "feature."},
+			wantErr: `checkout ref "feature." is not a plain git ref`,
 		},
 		{
 			name:    "unknown mode fails loudly",
@@ -125,18 +179,20 @@ func TestReadOnlyInstructionsWithCheckoutRef(t *testing.T) {
 	assert.Contains(t, got, "This task is read-only")
 	assert.Contains(t, got, "git clone --depth=50 https://gitlab.com/org/repo /workspace/repo")
 	assert.Contains(t, got, "3. Check out `refs/merge-requests/12/head` without creating a branch")
-	assert.Contains(t, got, "git fetch --depth=50 origin refs/merge-requests/12/head")
-	assert.Contains(t, got, "git checkout --detach FETCH_HEAD")
+	assert.Contains(t, got, "git fetch --depth=50 origin refs/merge-requests/12/head && git checkout --detach FETCH_HEAD")
 	assert.Contains(t, got, "4. When you have finished, write /workspace/result.json")
 }
 
+// A reused workspace may hold a ref an earlier session checked out, so an
+// empty CheckoutRef must still select the default branch explicitly.
 func TestReadOnlyInstructionsWithoutCheckoutRef(t *testing.T) {
 	task := Task{RepoURL: "https://gitlab.com/org/repo", ExecutionMode: ModeReadOnly}
 
 	got := ReadOnlyInstructions(task)
 
-	assert.NotContains(t, got, "git fetch")
-	assert.Contains(t, got, "3. When you have finished, write /workspace/result.json")
+	assert.Contains(t, got, "3. Check out the repository's default branch without creating a branch")
+	assert.Contains(t, got, "git fetch --depth=50 origin HEAD && git checkout --detach FETCH_HEAD")
+	assert.Contains(t, got, "4. When you have finished, write /workspace/result.json")
 }
 
 func TestGitGuardRail(t *testing.T) {

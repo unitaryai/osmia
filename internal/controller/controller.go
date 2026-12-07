@@ -211,11 +211,15 @@ type Reconciler struct {
 	callbacksResumed bool
 
 	// admissionMu serialises admitting new work against the concurrent job
-	// limit: SubmitReviewTask, and each ticket launch in reconcileOnce. Each
-	// holds it from its capacity check until the run it starts is tracked,
-	// so two launches can never both pass the check for the last slot, and
-	// two review tasks can never both start a run for the same request ID.
+	// limit: SubmitReviewTask, AdmitTicket and admitFollowUps. Each holds it
+	// from its capacity check until the run it starts is tracked, so two
+	// launches can never both pass the check for the last slot, and two
+	// review tasks can never both start a run for the same request ID.
 	admissionMu sync.Mutex
+	// pendingFollowUps holds review follow-ups drained from the review
+	// poller but not yet launched because the job limit was reached. They
+	// are launched first on a later poll. Guarded by admissionMu.
+	pendingFollowUps []reviewpoller.FollowUpRequest
 
 	// jobsRecovered reports whether the agent Jobs left running by a
 	// previous process have all been re-adopted. Until then the active job
@@ -671,9 +675,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 	// Drain any follow-up requests from the review poller and submit jobs.
 	if r.reviewPoller != nil {
-		for _, req := range r.reviewPoller.DrainFollowUps() {
-			r.processFollowUpTask(ctx, req)
-		}
+		r.admitFollowUps(ctx, r.reviewPoller.DrainFollowUps())
 	}
 
 	if len(tickets) == 0 {

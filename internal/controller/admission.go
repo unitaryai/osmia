@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
@@ -54,6 +55,33 @@ func (r *Reconciler) admitPolledTickets(ctx context.Context, tickets []ticketing
 				"error", err,
 			)
 		}
+	}
+}
+
+// admitFollowUps launches review follow-ups, after any held back by an
+// earlier poll, while the controller is below its concurrent job limit.
+// Each is checked with a fresh count under admissionMu, like tickets and
+// review tasks, so a review task accepted while the tickets were being
+// polled is counted. The first follow-up refused, and those after it, are
+// kept in order for a later poll rather than dropped, since the review
+// poller has already handed them over.
+func (r *Reconciler) admitFollowUps(ctx context.Context, reqs []reviewpoller.FollowUpRequest) {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
+	queue := append(r.pendingFollowUps, reqs...)
+	r.pendingFollowUps = nil
+	for i, req := range queue {
+		if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); !r.jobsRecovered.Load() || active >= limit {
+			r.pendingFollowUps = queue[i:]
+			r.logger.InfoContext(ctx, "holding review follow-ups for a later poll",
+				"held", len(r.pendingFollowUps),
+				"active", active,
+				"max", limit,
+			)
+			return
+		}
+		r.processFollowUpTask(ctx, req)
 	}
 }
 

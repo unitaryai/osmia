@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 
+	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/webhook"
@@ -139,4 +140,36 @@ func TestAdmitTicketInProgressAtCapacity(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Len(t, h.engine.tasks, 1, "the redelivered ticket launches nothing")
+}
+
+// TestAdmitFollowUpsAtCapacity checks that review follow-ups are not
+// launched once a review task has taken the last slot, and that they are
+// kept, in order, and launched by a later poll once there is room.
+func TestAdmitFollowUpsAtCapacity(t *testing.T) {
+	cfg := reviewTestConfig()
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	h := newReviewHarness(t, cfg)
+	h.accepted(h.submit(h.validReviewFields()))
+	followUp := func(ticketID string) reviewpoller.FollowUpRequest {
+		return reviewpoller.FollowUpRequest{
+			TicketID:            ticketID,
+			OriginalTitle:       "Fix " + ticketID,
+			EnrichedDescription: "Address the review comments.",
+			RepoURL:             "https://git.example.com/acme/app.git",
+			PRURL:               "https://git.example.com/acme/app/pull/7",
+		}
+	}
+
+	h.r.admitFollowUps(context.Background(), []reviewpoller.FollowUpRequest{followUp("T-1"), followUp("T-2")})
+
+	assert.Len(t, h.engine.tasks, 1, "only the review task is launched")
+	require.Len(t, h.r.pendingFollowUps, 2)
+
+	h.r.config.GuardRails.MaxConcurrentJobs = 3
+	h.r.admitFollowUps(context.Background(), nil)
+
+	require.Len(t, h.engine.tasks, 3)
+	assert.Equal(t, "T-1", h.engine.tasks[1].TicketID)
+	assert.Equal(t, "T-2", h.engine.tasks[2].TicketID)
+	assert.Empty(t, h.r.pendingFollowUps)
 }

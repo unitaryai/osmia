@@ -1,6 +1,14 @@
 # Design: Use-Case Abstraction and Shadow Mode
 
-Status: proposed, no code changes yet.
+Status: partially implemented. `internal/usecase` holds the `Definition`
+registry and `TaskRun.UseCase` tagging; the execution-mode taxonomy of
+section 5 is implemented in `pkg/engine` (`engine.ExecutionMode`,
+`Task.ExecutionMode`, `Task.ResolveExecutionMode`), and every built-in
+engine honours `read_only`. The `callback` result handler of section 6 is
+implemented in `internal/callback` and registered on every `Definition` as
+`Definition.Callback`; the controller dispatches it for runs that carry a
+callback URL. Gate dispatch, the other result handlers, and shadow mode are
+not yet implemented.
 Owner: controller team.
 Related: [roadmap item 24](../roadmap.md#24-non-standard-task-types-analysis-reporting-review).
 
@@ -186,8 +194,11 @@ satisfy roadmap item 24.
 Roadmap item 24 already names the three modes needed:
 
 - `clone_push_mr`: today's default. Clone, branch, commit, push, open an MR.
-- `read_only`: no git clone; the agent works against a live checkout or
-  read-only mirror, or does not touch a repository filesystem at all.
+- `read_only`: the agent checks out the repository read-only (for a
+  merge request review, its head ref, detached) and never branches,
+  commits, pushes, or opens an MR. As implemented, the agent clones the
+  repository itself; mounting a pre-cloned, read-only checkout instead is a
+  later change that keeps the same mode.
 - `api_read`: no workspace, no clone; the agent only calls SCM/ticketing
   APIs (for example, "list open MRs needing review").
 
@@ -225,18 +236,42 @@ func effectiveMode(task engine.Task, def *Definition) ExecutionMode {
 }
 ```
 
-Each engine's `BuildPrompt` and `BuildExecutionSpec` would eventually branch
-on `effectiveMode()` instead of `task.RepoURL != ""` directly, but the
-inferred default for existing callers does not change, so this can land
-without touching every engine implementation in the same PR. This taxonomy
-should be coordinated with any parallel engine-parity work on the prompt
-contract (for example Codex/Aider `BuildPrompt` equivalents), since
-`read_only` and `api_read` prompts need equivalent treatment in every
-engine, not only claude-code.
+Implementation note: the helper landed as `Task.ResolveExecutionMode()` in
+`pkg/engine`, not in `internal/usecase`, because public engine packages
+cannot import `internal/` and are the code that branches on the mode. It
+infers `api_read` for an empty `RepoURL`, settling the open choice in the
+sketch above. A use case's mode is meant to reach engines by being copied
+onto `engine.Task.ExecutionMode` when the task is built; no controller path
+does that yet, so today only a caller that sets the field explicitly gets
+`read_only`. Every built-in engine's `BuildPrompt` and `BuildExecutionSpec`
+now branch on the resolved mode instead of `task.RepoURL != ""` directly,
+and the inferred default leaves existing callers' prompts and specs
+unchanged. A run's `ExecutionMode` and `CheckoutRef` are recorded on its
+`TaskRun` when it is first launched, and the retry, engine fallback,
+continuation, and pre-start approval paths start their `engine.Task` from
+that record rather than from the ticket, so a `read_only` run stays
+`read_only` on every attempt and across a controller restart. A run held
+before its first launch must have them recorded by whoever creates it.
+The same paths give the engine the ticket's title, description, repository
+URL and labels, taken from the ticket cache when it has the ticket and
+otherwise from the copy recorded on the `TaskRun` at launch. After a
+restart, job recovery seeds the cache from that same copy for each run it
+adopts, so `taskForRun` normally reads the restored cache entry; the direct
+fallback to the `TaskRun` covers a run whose ticket is missing from the
+cache any other way. Either way, a `read_only` run still has the repository
+it reads after a restart. Review follow-ups, whose runs carry a synthetic
+ticket ID that never has a cache entry, record their task on the `TaskRun`
+too. A retry the failure diagnosis gives corrective instructions to replaces
+the description with those instructions; fallbacks and continuations keep
+the ticket's description. Labels are recorded from this change on, so a run
+saved before it has none to fall back to. The mode and ref are recorded per run rather than
+derived from `Definition`, because `CheckoutRef` varies per task, and
+because an explicit mode would change the behaviour of runs that today
+leave it unset.
 
 ## 6. Result-handler taxonomy
 
-Three handlers, one already implicit, one fixing existing warts, one new:
+Four handlers, one already implicit, one fixing existing warts, two new:
 
 - **`open_mr`** (today's implicit ticketing behaviour): on success, call
   `ticketing.MarkComplete`; on failure, call `ticketing.MarkFailed`; both
@@ -257,11 +292,44 @@ Three handlers, one already implicit, one fixing existing warts, one new:
   transitions ticket state) and notify configured channels; no MR is
   expected. This is the handler a read-only analysis use case would use.
 
+- **`callback`** (implemented): on success or failure, post the run's
+  final status, the agent's structured output, and its cost and token
+  usage, as JSON signed with HMAC-SHA256, to the callback URL the run's
+  task carried. Unlike the three handlers above, it is not a use case's
+  only handler: it runs in addition to whatever result handling the use
+  case has, and only for runs that carry a callback URL. The wire format
+  is documented in [the Callback API reference](../api/callbacks.md).
+
 Dispatch becomes a lookup on `Definition.Results` (an interface with
 `OnSuccess(ctx, tr, result) error` and `OnFailure(ctx, tr, reason) error`)
 inside `handleJobComplete` and `handleJobFailed`, replacing the current
 unconditional `r.ticketing.MarkComplete` / `MarkFailed` calls at
 `controller.go:1044-1050` and `controller.go:1533-1539`.
+
+Implementation note on `callback`: the handler is
+`Definition.Callback`, a second `ResultHandler` field beside `Results`,
+because a callback is chosen per run (by whether its task carried a URL)
+rather than per use case, and must not displace the use case's own result
+handling. It is dispatched from the reconcile loop rather than from
+`handleJobComplete` and `handleJobFailed`, because a run can end on more
+paths than those two (approval rejection or timeout, a failed code-review
+gate, a relaunch that could not start); after the loop checks running
+Jobs, it looks for tracked runs that have ended and carry a callback URL.
+Each is claimed once by recording `TaskRun.Callback` before delivery
+starts, and delivery runs in the background so a slow receiver never
+holds up the loop. `TaskRun.CallbackURL` is recorded from
+`engine.Task.CallbackURL` alongside `ExecutionMode` and `CheckoutRef`
+(section 5), so retries and restarts keep it. A run that ended, or whose
+delivery was interrupted, before a restart is sent by the next
+controller to start. The status reported is `succeeded`, `failed`, or
+`timed_out` when the last attempt's Job hit its active deadline
+(`TaskRun.DeadlineExceeded`); the run itself stays `Failed` in that case,
+as before, so retry behaviour is unchanged. Osmia has no cancellation
+state, so there is no `cancelled` status. The findings are the agent's
+structured output (`TaskResult.RawStructured`, captured from the stream's
+result event), the one channel by which an agent's structured result
+already reaches the controller; Osmia checks only that it is valid JSON
+within a size limit and does not interpret its shape.
 
 **Behaviour tightening to flag explicitly:** today, because
 `handleJobComplete` is shared code with no use-case awareness, incident

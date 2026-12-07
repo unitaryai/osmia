@@ -124,6 +124,9 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 	if task.Shadow {
 		return nil, fmt.Errorf("command engine does not support shadow mode")
 	}
+	if task.ExecutionMode == engine.ModeReadOnly {
+		return nil, fmt.Errorf("the command engine does not support execution mode %q", task.ExecutionMode)
+	}
 	env := task.Environment()
 	maps.Copy(env, e.config.Env)
 

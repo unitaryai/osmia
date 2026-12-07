@@ -13,6 +13,7 @@ import (
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 func TestUseCaseFor(t *testing.T) {
@@ -51,11 +52,11 @@ func TestUseCaseFor(t *testing.T) {
 }
 
 func TestNewUseCaseRegistry(t *testing.T) {
-	reg := newUseCaseRegistry()
+	reg := newUseCaseRegistry(nil)
 
 	ticketing, ok := reg.Get(usecase.NameTicketing)
 	assert.True(t, ok)
-	assert.Equal(t, usecase.ModeClonePushMR, ticketing.ExecutionMode)
+	assert.Equal(t, engine.ModeClonePushMR, ticketing.ExecutionMode)
 	assert.Equal(t, usecase.Gates{
 		ApprovalGates:   true,
 		CostEstimation:  true,
@@ -70,8 +71,25 @@ func TestNewUseCaseRegistry(t *testing.T) {
 
 	incident, ok := reg.Get(usecase.NameIncidentTriage)
 	assert.True(t, ok)
-	assert.Equal(t, usecase.ModeAPIRead, incident.ExecutionMode)
+	assert.Equal(t, engine.ModeAPIRead, incident.ExecutionMode)
 	assert.Equal(t, usecase.Gates{}, incident.Gates)
+	assert.Nil(t, ticketing.Callback)
+	assert.Nil(t, incident.Callback)
+}
+
+// TestNewUseCaseRegistryRegistersCallbackHandler checks that every use case
+// gets the callback handler, so a run of either flow that carries a callback
+// URL calls back.
+func TestNewUseCaseRegistryRegistersCallbackHandler(t *testing.T) {
+	handler := testCallbackHandler(callbackSecret)
+
+	reg := newUseCaseRegistry(handler)
+
+	for _, name := range []string{usecase.NameIncidentTriage, usecase.NameTicketing} {
+		def, ok := reg.Get(name)
+		require.True(t, ok, name)
+		assert.Same(t, handler, def.Callback, name)
+	}
 }
 
 // TestNewLaunchTaskRunSetsTenant pins that a TaskRun is tenanted at

@@ -133,6 +133,11 @@ func (e *OpenCodeEngine) BuildExecutionSpec(task engine.Task, config engine.Engi
 	for k, v := range config.Env {
 		env[k] = v
 	}
+	// An explicit execution mode wins over the engine config so the two
+	// cannot contradict each other.
+	if task.ExecutionMode != "" {
+		env[engine.ExecutionModeEnvVar] = string(task.ExecutionMode)
+	}
 
 	secretEnv := e.buildSecretEnv()
 
@@ -189,6 +194,10 @@ func (e *OpenCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	if task.Title == "" {
 		return "", fmt.Errorf("task title must not be empty")
 	}
+	mode, err := task.ResolveExecutionMode()
+	if err != nil {
+		return "", err
+	}
 
 	var b strings.Builder
 
@@ -235,7 +244,12 @@ func (e *OpenCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("## Instructions\n\n")
 	if task.Shadow {
 		b.WriteString(engine.ShadowInstructions)
-	} else {
+		b.WriteString("\n")
+	}
+	if mode == engine.ModeReadOnly {
+		b.WriteString(engine.ReadOnlyInstructions(task))
+		b.WriteString("\n")
+	} else if !task.Shadow {
 		b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
 		b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
 	}
@@ -247,7 +261,7 @@ func (e *OpenCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("- Do NOT modify or read files matching sensitive patterns (*.env, **/secrets/**, *.key, *.pem)\n")
 	b.WriteString("- Do NOT make network requests to external services other than the repository remote\n")
 	b.WriteString("- Do NOT install packages or dependencies without explicit instructions to do so\n")
-	b.WriteString("- Do NOT push commits directly; stage and commit changes locally only\n")
+	b.WriteString(engine.GitGuardRail(mode))
 
 	return b.String(), nil
 }

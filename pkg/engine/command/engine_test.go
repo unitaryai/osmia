@@ -82,3 +82,13 @@ func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {
 	assert.Equal(t, "tr-1", spec.Env["OSMIA_TASK_RUN_ID"])
 	assert.Empty(t, spec.SecretEnv)
 }
+
+func TestBuildExecutionSpecRejectsReadOnly(t *testing.T) {
+	eng := command.New(command.Config{Image: "tool:v1", Command: []string{"tool"}})
+	spec, err := eng.BuildExecutionSpec(engine.Task{
+		RepoURL:       "https://gitlab.com/team/repo",
+		ExecutionMode: engine.ModeReadOnly,
+	}, engine.EngineConfig{})
+	require.ErrorContains(t, err, "read_only")
+	assert.Nil(t, spec)
+}

@@ -106,6 +106,17 @@ type Task struct {
 	// Code session via --resume. Set by the controller on retry jobs when
 	// session persistence is enabled.
 	SessionID string `json:"session_id,omitempty"`
+	// ExecutionMode, when non-empty, chooses how the agent treats the
+	// repository (see ExecutionMode). When empty, engines infer it from
+	// RepoURL; use ResolveExecutionMode rather than reading it directly.
+	ExecutionMode ExecutionMode `json:"execution_mode,omitempty"`
+	// CheckoutRef is the git ref a read_only task inspects, for example a
+	// merge request's source branch or refs/merge-requests/12/head. Empty
+	// means the repository's default branch. Ignored in other modes.
+	CheckoutRef string `json:"checkout_ref,omitempty"`
+	// CallbackURL, when non-empty, is where the controller posts the run's
+	// result once the run has ended. Engines do not use it.
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 // Environment returns the task identifiers and repository passed to the pod.
@@ -119,7 +130,9 @@ func (t Task) Environment() map[string]string {
 
 // TaskEnvironmentKeys returns the environment names reserved for task metadata.
 func TaskEnvironmentKeys() []string {
-	return slices.Sorted(maps.Keys(Task{}.environment()))
+	names := append(slices.Collect(maps.Keys(Task{}.environment())), ExecutionModeEnvVar)
+	slices.Sort(names)
+	return names
 }
 
 func (t Task) environment() map[string]string {

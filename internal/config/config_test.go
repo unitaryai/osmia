@@ -1321,3 +1321,36 @@ func TestShadowConfigRefusesUnsafeIntake(t *testing.T) {
 	cfg.Webhook = WebhookConfig{Enabled: true, IncidentIO: &IncidentIOWebhookConfig{AuthMode: "svix", Secret: "test"}}
 	require.Error(t, cfg.Validate())
 }
+
+func TestLoad_CallbacksConfig(t *testing.T) {
+	yamlConfig := `
+ticketing:
+  backend: github
+engines:
+  default: claude-code
+callbacks:
+  signing_secret: osmia-callbacks
+  signing_secret_key: hmac_key
+  allowed_hosts:
+    - hooks.example.com
+  allow_insecure_http: true
+  request_timeout_seconds: 5
+  max_attempts: 3
+  max_findings_bytes: 65536
+`
+	tmp := filepath.Join(t.TempDir(), "osmia-config.yaml")
+	require.NoError(t, os.WriteFile(tmp, []byte(yamlConfig), 0o600))
+
+	got, err := Load(tmp)
+
+	require.NoError(t, err)
+	assert.Equal(t, CallbacksConfig{
+		SigningSecret:         "osmia-callbacks",
+		SigningSecretKey:      "hmac_key",
+		AllowedHosts:          []string{"hooks.example.com"},
+		AllowInsecureHTTP:     true,
+		RequestTimeoutSeconds: 5,
+		MaxAttempts:           3,
+		MaxFindingsBytes:      65536,
+	}, got.Callbacks)
+}

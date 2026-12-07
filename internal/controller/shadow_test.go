@@ -483,6 +483,7 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 		promptEngine                bool
 	}{
 		{name: "controller Secret", secret: "review-auth", configuredKey: "token"},
+		{name: "callback signing Secret", secret: "callback-auth", configuredKey: "token"},
 		{name: "ticketing Secret", secret: "ticketing-auth", configuredKey: "token"},
 		{name: "Telegram notification Secret", secret: "telegram-auth", configuredKey: "token"},
 		{name: "different command key", secret: "tool-auth", configuredKey: "other-key"},
@@ -510,6 +511,7 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 			r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s, WithEngine(eng))
 			r.config.Engines.Default = eng.Name()
 			r.config.Engines.Command = &cfg
+			r.config.Callbacks.SigningSecret = "callback-auth"
 			r.config.Review = config.ReviewConfig{Backend: "coderabbit", Config: map[string]any{"api_key_secret": "review-auth"}}
 			r.config.Ticketing.Config = map[string]any{"token_secret": "ticketing-auth"}
 			r.config.Notifications.Channels = []config.ChannelConfig{

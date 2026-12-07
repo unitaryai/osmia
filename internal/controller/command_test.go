@@ -108,8 +108,8 @@ func TestCommandJobDispatch(t *testing.T) {
 func TestCommandJobCompletion(t *testing.T) {
 	const reportedFailure = `{"type": "result", "success": false, "summary": "admission_refused"}`
 	tests := []struct {
-		name, log, pods, wantReason                                            string
-		legacy, jobFailed, follow, renamed, wantRetry, wantFailure, noFallback bool
+		name, log, pods, wantReason                                                      string
+		legacy, jobFailed, deadline, follow, renamed, wantRetry, wantFailure, noFallback bool
 	}{
 		{name: "no result", wantFailure: true},
 		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, follow: true, wantFailure: true},
@@ -117,7 +117,7 @@ func TestCommandJobCompletion(t *testing.T) {
 		{name: "reported failure preserves the tool summary", log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
 		{name: "reported failure permits fallback", log: reportedFailure, wantRetry: true},
 		{name: "reported failure on non-zero exit preserves the tool summary", log: reportedFailure, jobFailed: true, noFallback: true, wantFailure: true, wantReason: "admission_refused"},
-		{name: "failed Job cannot succeed on a valid result", jobFailed: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "failed Job cannot succeed on a valid result", jobFailed: true, deadline: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
 		{name: "replacement pod supersedes cached result", log: commandSuccessLog, follow: true, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
 		{name: "another Job cannot supply result", log: commandSuccessLog, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
 		{name: "multiple successful pods make outcome unknown", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantFailure: true},
@@ -163,11 +163,14 @@ func TestCommandJobCompletion(t *testing.T) {
 				case "/api/v1/namespaces/test-ns/pods/replacement-pod/log":
 					contentType, body = "text/plain", commandSuccessLog
 				case "/apis/batch/v1/namespaces/test-ns/jobs/tool-job":
-					condition := "Complete"
+					condition, reason := "Complete", ""
 					if tt.jobFailed {
 						condition = "Failed"
 					}
-					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
+					if tt.deadline {
+						reason = "DeadlineExceeded"
+					}
+					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","reason":%q,"message":"job exited"}]}}`, condition, reason)
 				default:
 					if req.Method == http.MethodPost {
 						created++
@@ -204,10 +207,12 @@ func TestCommandJobCompletion(t *testing.T) {
 			if tt.wantFailure {
 				assert.Zero(t, created)
 				assert.Equal(t, taskrun.StateFailed, tr.State)
+				assert.Equal(t, tt.deadline, tr.DeadlineExceeded)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
 				if tt.wantReason != "" {
 					require.Len(t, tb.failReasons, 1)
 					assert.Contains(t, tb.failReasons[0], tt.wantReason)
+					assert.Contains(t, tr.FailureReason, tt.wantReason)
 				}
 				assert.Empty(t, tb.markedComplete)
 				return

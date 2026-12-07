@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -147,15 +149,29 @@ func classifyStatus(code int) (bool, error) {
 	}
 }
 
-// withoutURL drops the request URL that net/http puts in its errors. The
-// error is logged and stored on the run, and a callback URL can carry a
-// token in its path or query.
+// withoutURL drops any URL that net/http puts in its errors. The error is
+// logged and stored on the run, and a callback URL can carry a token in its
+// path or query. Besides the outer url.Error, the nested error can quote a
+// URL too: a malformed redirect Location, which a receiver could have built
+// from the callback URL, is reported in full. So the nested error is kept
+// only when it is a kind known to carry no URL; otherwise only its type is.
 func withoutURL(err error) error {
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
+	if !errors.As(err, &urlErr) {
+		return err
 	}
-	return err
+	inner := urlErr.Err
+	var opErr *net.OpError
+	switch {
+	case errors.Is(inner, context.Canceled),
+		errors.Is(inner, context.DeadlineExceeded),
+		errors.Is(inner, io.EOF),
+		errors.Is(inner, io.ErrUnexpectedEOF),
+		errors.As(inner, &opErr):
+		return inner
+	default:
+		return fmt.Errorf("%s request failed (%T)", urlErr.Op, inner)
+	}
 }
 
 // backoff returns the wait after the given failed attempt.

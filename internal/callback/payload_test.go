@@ -80,12 +80,13 @@ func TestFindingsOf(t *testing.T) {
 
 func TestNewPayload(t *testing.T) {
 	ended := time.Date(2026, 12, 7, 10, 30, 0, 0, time.FixedZone("CET", 3600))
-	tr := &taskrun.TaskRun{ID: "tr-1", TicketID: "TICKET-1", CostUSD: 0.42, UpdatedAt: ended}
+	tr := &taskrun.TaskRun{ID: "tr-1", TicketID: "TICKET-1", UpdatedAt: ended}
 	result := &engine.TaskResult{
-		Success:       false,
-		Summary:       "could not finish",
-		RawStructured: json.RawMessage(`{"items":[]}`),
-		TokenUsage:    &engine.TokenUsage{InputTokens: 1200, OutputTokens: 340},
+		Success:         false,
+		Summary:         "could not finish",
+		RawStructured:   json.RawMessage(`{"items":[]}`),
+		CostEstimateUSD: 0.42,
+		TokenUsage:      &engine.TokenUsage{InputTokens: 1200, OutputTokens: 340},
 	}
 
 	payload := newPayload(tr, StatusFailed, result, "agent reported failure: could not finish", 1024)
@@ -142,6 +143,38 @@ func TestEndedStatus(t *testing.T) {
 
 			assert.Equal(t, tt.wantEnded, ended)
 			assert.Equal(t, tt.want, status)
+		})
+	}
+}
+
+// TestNewPayloadUsageIsTheLatestAttempts checks that usage comes from the
+// latest attempt's result only. TaskRun.CostUSD is not reset between
+// attempts, so reading it would pair an earlier attempt's cost with this
+// attempt's tokens.
+func TestNewPayloadUsageIsTheLatestAttempts(t *testing.T) {
+	tr := &taskrun.TaskRun{ID: "tr-1", TicketID: "TICKET-1", CostUSD: 0.9}
+	tests := []struct {
+		name   string
+		result *engine.TaskResult
+		want   Usage
+	}{
+		{name: "no result", want: Usage{}},
+		{name: "result without cost", result: &engine.TaskResult{Summary: "done"}, want: Usage{}},
+		{
+			name: "result with cost",
+			result: &engine.TaskResult{
+				CostEstimateUSD: 0.12,
+				TokenUsage:      &engine.TokenUsage{InputTokens: 10, OutputTokens: 5},
+			},
+			want: Usage{CostUSD: 0.12, InputTokens: 10, OutputTokens: 5},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := newPayload(tr, StatusFailed, tt.result, "", 1024)
+
+			assert.Equal(t, tt.want, payload.Usage)
 		})
 	}
 }

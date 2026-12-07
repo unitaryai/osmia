@@ -70,7 +70,7 @@ func newPayload(tr *taskrun.TaskRun, status Status, result *engine.TaskResult, r
 		Summary:       summaryOf(result),
 		Findings:      findings,
 		FindingsError: findingsErr,
-		Usage:         usageOf(tr, result),
+		Usage:         usageOf(result),
 		EndedAt:       tr.UpdatedAt.UTC(),
 	}
 }
@@ -103,11 +103,16 @@ func summaryOf(result *engine.TaskResult) string {
 	return result.Summary
 }
 
-// usageOf reports the cost the stream reader last recorded on the run and
-// the token counts on the agent's result.
-func usageOf(tr *taskrun.TaskRun, result *engine.TaskResult) Usage {
-	usage := Usage{CostUSD: tr.CostUSD}
-	if result != nil && result.TokenUsage != nil {
+// usageOf reports the cost and token counts on the latest attempt's result.
+// They are read from the result rather than from TaskRun.CostUSD, which is
+// not reset between attempts, so a retry that reports no cost is never sent
+// an earlier attempt's.
+func usageOf(result *engine.TaskResult) Usage {
+	if result == nil {
+		return Usage{}
+	}
+	usage := Usage{CostUSD: result.CostEstimateUSD}
+	if result.TokenUsage != nil {
 		usage.InputTokens = result.TokenUsage.InputTokens
 		usage.OutputTokens = result.TokenUsage.OutputTokens
 	}

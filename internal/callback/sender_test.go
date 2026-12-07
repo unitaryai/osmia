@@ -168,6 +168,23 @@ func TestSenderErrorsDoNotRepeatTheURL(t *testing.T) {
 	assert.NotContains(t, err.Error(), rcv.server.URL)
 }
 
+// TestSenderErrorsDoNotRepeatAMalformedRedirect checks that a redirect whose
+// Location net/http cannot parse, which it quotes in full in its error, does
+// not put that Location in the error. A receiver could echo the callback URL,
+// and its token, in it.
+func TestSenderErrorsDoNotRepeatAMalformedRedirect(t *testing.T) {
+	rcv := newTestReceiver(t, func(w http.ResponseWriter) {
+		w.Header().Set("Location", "/results%zz?token=s3cret")
+		w.WriteHeader(http.StatusFound)
+	})
+
+	err := testSender(testSecret).Send(context.Background(), rcv.server.URL+"/results?token=s3cret", testPayload())
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "s3cret")
+	assert.NotContains(t, err.Error(), "%zz")
+}
+
 // TestSenderDoesNotFollowRedirects checks that a receiver cannot point the
 // signed request at a host the policy has not allowed.
 func TestSenderDoesNotFollowRedirects(t *testing.T) {

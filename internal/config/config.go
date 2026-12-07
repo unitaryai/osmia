@@ -44,9 +44,12 @@ type Config struct {
 
 // CallbacksConfig configures the callbacks that send a run's result to the
 // callback URL its task carried, once the run has ended. Callbacks are signed
-// with a shared secret read from a Kubernetes Secret; with no secret, or no
-// allowed host, every callback is refused and logged. See
-// docs/api/callbacks.md for the payload and how to verify it.
+// with a shared secret read from a Kubernetes Secret. SigningSecret and
+// AllowedHosts are set together or not at all: with neither, callbacks are
+// off and every callback is refused and logged; with only one, validation
+// fails, and a signing secret that cannot be read or is empty stops the
+// controller at start-up. See docs/api/callbacks.md for the payload and how
+// to verify it.
 type CallbacksConfig struct {
 	// SigningSecret names the Kubernetes Secret holding the HMAC key
 	// callbacks are signed with.

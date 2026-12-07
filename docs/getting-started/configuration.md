@@ -634,12 +634,17 @@ callbacks:
 Set `signing_secret` and `allowed_hosts` together, or neither. With only one
 of them, or a signing secret that is missing, unreadable or empty, the
 controller stops at start-up. Callbacks fail closed: with neither set, no
-callback is sent; nor is one sent to a URL that is not `https`, or whose host
-is not listed in `allowed_hosts`. Each refusal is logged and
-recorded on the run, and never changes the run's own outcome.
+callback is sent; nor is one sent to a URL that is not `https` (unless
+`allow_insecure_http` is on), or whose host is not listed in `allowed_hosts`.
+Each refusal is logged and recorded on the run, and never changes the run's
+own outcome.
+
+Create the Secret in the namespace the controller runs in (`osmia` in the
+[Kubernetes guide](kubernetes.md)):
 
 ```bash
 kubectl create secret generic osmia-callbacks \
+  --namespace osmia \
   --from-literal=signing_secret="$(openssl rand -hex 32)"
 ```
 

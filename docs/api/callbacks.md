@@ -70,13 +70,13 @@ X-Osmia-Signature: sha256=<hex digest>
 |---|---|---|
 | `version` | integer | Payload format version, currently `1`. It changes only when a field is removed or changes meaning. New fields may be added without a change, so ignore fields you do not know. |
 | `task_id` | string | The task the run was started for. |
-| `task_run_id` | string | The run. A run calls back at most once, apart from the rare repeat described below, so use this to discard a repeated delivery. |
+| `task_run_id` | string | The run. A run calls back once, but a delivery can be repeated (see below), so use this to discard repeats. |
 | `status` | string | `succeeded`, `failed` or `timed_out`. See [Statuses](#statuses). |
 | `reason` | string | Why the run failed, when Osmia recorded a reason. Omitted otherwise. |
 | `summary` | string | The agent's own summary of the run, when it gave one. Omitted otherwise. |
 | `findings` | any JSON value or `null` | The agent's structured output, passed through unchanged. `null` when there is none, it is not valid JSON, or it is larger than `callbacks.max_findings_bytes`. |
 | `findings_error` | string | Why `findings` is `null`. Omitted when `findings` is set. |
-| `usage` | object | `cost_usd`, `input_tokens` and `output_tokens` that the agent reported for its latest attempt. Zero when it reported none. |
+| `usage` | object | `cost_usd`, `input_tokens` and `output_tokens` from the final result of the run's latest attempt. Zero when that attempt reported no result. |
 | `ended_at` | string | When the run reached its final status, in RFC 3339 format, UTC. |
 
 The findings are whatever the agent produced as structured output, that is
@@ -167,9 +167,14 @@ controller.
 
 Before it sends anything, the controller records the callback on the run
 (`TaskRun.Callback`) and saves it, so the same run never calls back twice
-from one process. If the controller stops part way through a delivery, the
-next controller to start sends that callback again; that is the one case in
-which a receiver can see a repeat.
+from one process. A receiver can still see the same callback more than once:
+
+- when it handled a request but its answer was lost, or came after the
+  request timed out, the controller retries and sends the callback again;
+- when the controller stops part way through a delivery, the next controller
+  to start sends that callback again.
+
+Receivers should discard repeats by `task_run_id`.
 
 A callback is not sent, and the reason is logged and recorded on the run,
 when:

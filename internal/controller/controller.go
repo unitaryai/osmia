@@ -198,6 +198,17 @@ type Reconciler struct {
 	// callbacksInFlight counts callback deliveries still running in the
 	// background; see dispatchRunCallbacks.
 	callbacksInFlight sync.WaitGroup
+	// callbacksActive holds the IDs of runs whose callback this process is
+	// delivering, so resuming from the store never claims one twice.
+	// Guarded by mu.
+	callbacksActive map[string]struct{}
+	// replacedRuns holds ended runs replaced in taskRuns by a newer run for
+	// the same key before their callback was claimed; see trackRun.
+	// Guarded by mu.
+	replacedRuns []*taskrun.TaskRun
+	// callbacksResumed reports whether the stored callbacks have been
+	// resumed. Only the reconcile loop reads or writes it.
+	callbacksResumed bool
 }
 
 // ReconcilerOption configures the Reconciler.
@@ -446,6 +457,7 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 		logger:                 logger,
 		engines:                make(map[string]engine.ExecutionEngine),
 		taskRuns:               make(map[string]*taskrun.TaskRun),
+		callbacksActive:        make(map[string]struct{}),
 		engineChains:           make(map[string][]string),
 		streamReaders:          make(map[string]context.CancelFunc),
 		streamDone:             make(map[string]chan struct{}),
@@ -551,8 +563,9 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	jobsRecovered := r.restoreRunningJobs(ctx)
 
 	// Send the callbacks of runs that ended before the previous process
-	// stopped, but whose callback it never finished.
-	r.resumeRunCallbacks(ctx)
+	// stopped, but whose callback it never finished. Retried on later ticks
+	// if the store could not be read.
+	r.callbacksResumed = r.resumeRunCallbacks(ctx)
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -578,7 +591,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 	// Runs after the job checks below, so a run that ends on this tick
 	// calls back on this tick.
-	defer r.dispatchRunCallbacks(ctx)
+	defer r.runCallbacks(ctx)
 
 	if !jobsRecovered {
 		jobsRecovered = r.restoreRunningJobs(ctx)
@@ -791,7 +804,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		tr.ApprovalGateType = "pre_start"
 
 		r.mu.Lock()
-		r.taskRuns[idempotencyKey] = tr
+		r.trackRun(idempotencyKey, tr)
 		r.engineChains[idempotencyKey] = engineChain
 		tr.EngineChain = engineChain
 		r.mu.Unlock()
@@ -1433,7 +1446,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	tr.JobName = job.Name
 
 	r.mu.Lock()
-	r.taskRuns[idempotencyKey] = tr
+	r.trackRun(idempotencyKey, tr)
 	r.engineChains[idempotencyKey] = engineChain
 	tr.EngineChain = engineChain
 	r.mu.Unlock()
@@ -3832,7 +3845,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	// Register all task runs and their tournament roles.
 	r.mu.Lock()
 	for _, tr := range createdTaskRuns {
-		r.taskRuns[tr.IdempotencyKey] = tr
+		r.trackRun(tr.IdempotencyKey, tr)
 		r.engineChains[tr.IdempotencyKey] = []string{tr.CurrentEngine}
 		tr.EngineChain = []string{tr.CurrentEngine}
 		r.taskRunRole[tr.ID] = "candidate"
@@ -4095,7 +4108,7 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 	judgeTR.JobName = job.Name
 
 	r.mu.Lock()
-	r.taskRuns[judgeTR.IdempotencyKey] = judgeTR
+	r.trackRun(judgeTR.IdempotencyKey, judgeTR)
 	r.engineChains[judgeTR.IdempotencyKey] = []string{judgeEngineName}
 	judgeTR.EngineChain = []string{judgeEngineName}
 	r.taskRunRole[judgeTR.ID] = "judge"

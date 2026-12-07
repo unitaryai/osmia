@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -411,16 +412,37 @@ func endedCallbackRun(id, callbackURL string, state taskrun.State) *taskrun.Task
 }
 
 // TestShutdownLeavesCallbackPending checks that a delivery cut short by the
-// controller stopping is left for the next process to send.
+// controller's context ending, whether cancelled or past a deadline, is left
+// for the next process to send, while one that fails on a live context is
+// recorded as failed.
 func TestShutdownLeavesCallbackPending(t *testing.T) {
-	tr := endedCallbackRun("tr-1", "https://hooks.example.com/results", taskrun.StateSucceeded)
-	tr.Callback = &taskrun.CallbackDelivery{Status: "succeeded", Outcome: taskrun.CallbackPending}
-	r := NewReconciler(testConfig(), testLogger())
-	claim := callbackClaim{run: tr, snapshot: *tr, status: callback.StatusSucceeded}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want taskrun.CallbackOutcome
+	}{
+		{name: "cancelled", ctx: cancelled, err: fmt.Errorf("sending callback: %w", context.Canceled), want: taskrun.CallbackPending},
+		{name: "deadline", ctx: expired, err: fmt.Errorf("sending callback: %w", context.DeadlineExceeded), want: taskrun.CallbackPending},
+		{name: "request timeout on a live context", ctx: context.Background(), err: fmt.Errorf("attempt 5 of 5: %w", context.DeadlineExceeded), want: taskrun.CallbackFailed},
+	}
 
-	r.recordCallbackOutcome(context.Background(), claim, context.Canceled)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := endedCallbackRun("tr-1", "https://hooks.example.com/results", taskrun.StateSucceeded)
+			tr.Callback = &taskrun.CallbackDelivery{Status: "succeeded", Outcome: taskrun.CallbackPending}
+			r := NewReconciler(testConfig(), testLogger())
+			claim := callbackClaim{run: tr, snapshot: *tr, status: callback.StatusSucceeded}
 
-	assert.Equal(t, taskrun.CallbackPending, tr.Callback.Outcome)
+			r.recordCallbackOutcome(tt.ctx, claim, tt.err)
+
+			assert.Equal(t, tt.want, tr.Callback.Outcome)
+		})
+	}
 }
 
 // slowShutdownHandler is a callback handler that holds each delivery until

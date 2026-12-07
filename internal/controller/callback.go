@@ -40,18 +40,53 @@ func (r *Reconciler) recordJobFailureReason(tr *taskrun.TaskRun, conditionReason
 	r.mu.Unlock()
 }
 
-// dispatchRunCallbacks starts the callback of every tracked run that has
-// ended and carries a callback URL, once per run. Claiming a run records the
-// callback on it, under r.mu, before delivery starts, so a later pass never
-// sends it again. Delivery runs in the background, so a slow or unreachable
-// receiver never holds up the reconcile loop.
+// trackRun records tr as the tracked run for key. An ended run it replaces,
+// whose callback is still to be claimed, is kept in replacedRuns until the
+// next dispatch claims it, so a new trigger for the same ticket never loses
+// the previous run's callback. Callers hold r.mu.
+func (r *Reconciler) trackRun(key string, tr *taskrun.TaskRun) {
+	if old, ok := r.taskRuns[key]; ok && old != tr && awaitsCallback(old) {
+		r.replacedRuns = append(r.replacedRuns, old)
+	}
+	r.taskRuns[key] = tr
+}
+
+// awaitsCallback reports whether tr has ended, carries a callback URL and
+// has no callback record yet.
+func awaitsCallback(tr *taskrun.TaskRun) bool {
+	if tr.CallbackURL == "" || tr.Callback != nil {
+		return false
+	}
+	_, ended := callback.EndedStatus(tr)
+	return ended
+}
+
+// runCallbacks starts the callbacks of runs that have ended, and resumes
+// the stored ones if an earlier attempt to read them failed. It runs at the
+// end of each reconcile pass.
+func (r *Reconciler) runCallbacks(ctx context.Context) {
+	r.dispatchRunCallbacks(ctx)
+	if !r.callbacksResumed {
+		r.callbacksResumed = r.resumeRunCallbacks(ctx)
+	}
+}
+
+// dispatchRunCallbacks starts the callback of every tracked or replaced run
+// that has ended and carries a callback URL, once per run. Claiming a run
+// records the callback on it, under r.mu, before delivery starts, so a later
+// pass never sends it again. Delivery runs in the background, so a slow or
+// unreachable receiver never holds up the reconcile loop.
 func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
 	r.mu.Lock()
-	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns))
+	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns)+len(r.replacedRuns))
 	for _, tr := range r.taskRuns {
 		runs = append(runs, tr)
 	}
-	claims := claimCallbacks(runs, callbackNotTaken)
+	// Every replaced run has ended and awaits its callback, so this pass
+	// claims them all.
+	runs = append(runs, r.replacedRuns...)
+	r.replacedRuns = nil
+	claims := r.claimCallbacksLocked(runs, callbackNotTaken)
 	r.mu.Unlock()
 
 	r.startCallbacks(ctx, claims)
@@ -62,28 +97,65 @@ func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
 // ended before this process started, so they are not tracked and
 // dispatchRunCallbacks would never see them. A receiver may therefore get a
 // callback twice when the controller stopped mid-delivery; it can tell by the
-// task run ID.
-func (r *Reconciler) resumeRunCallbacks(ctx context.Context) {
+// task run ID. Runs this process tracks, or whose callback it is delivering,
+// are left alone: their stored copy can be stale. It reports false when the
+// store could not be read, so the caller can try again.
+func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
 	if r.taskRunStore == nil {
-		return
+		return true
 	}
-	runs, err := r.taskRunStore.List(ctx)
+	stored, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		r.logger.ErrorContext(ctx, "could not read task runs to resume their callbacks", "error", err)
-		return
+		r.logger.ErrorContext(ctx, "could not read task runs to resume their callbacks; will retry", "error", err)
+		return false
 	}
 
 	r.mu.Lock()
-	claims := claimCallbacks(runs, callbackUnfinished)
+	ownedHere := r.callbackRunIDsLocked()
+	runs := make([]*taskrun.TaskRun, 0, len(stored))
+	for _, tr := range stored {
+		if _, owned := ownedHere[tr.ID]; !owned {
+			runs = append(runs, tr)
+		}
+	}
+	claims := r.claimCallbacksLocked(runs, callbackUnfinished)
 	r.mu.Unlock()
 
 	r.startCallbacks(ctx, claims)
+	return true
+}
+
+// callbackRunIDsLocked returns the IDs of the runs whose callback this
+// process owns: those it tracks or has replaced, and those whose callback it
+// is delivering. Callers hold r.mu.
+func (r *Reconciler) callbackRunIDsLocked() map[string]struct{} {
+	ids := make(map[string]struct{}, len(r.taskRuns)+len(r.replacedRuns)+len(r.callbacksActive))
+	for _, tr := range r.taskRuns {
+		ids[tr.ID] = struct{}{}
+	}
+	for _, tr := range r.replacedRuns {
+		ids[tr.ID] = struct{}{}
+	}
+	for id := range r.callbacksActive {
+		ids[id] = struct{}{}
+	}
+	return ids
 }
 
 // waitForCallbacks blocks until every callback delivery started so far has
-// finished.
+// finished. Run calls it before returning.
 func (r *Reconciler) waitForCallbacks() {
 	r.callbacksInFlight.Wait()
+}
+
+// claimCallbacksLocked claims runs' callbacks with claimCallbacks and marks
+// each claimed run as being delivered by this process. Callers hold r.mu.
+func (r *Reconciler) claimCallbacksLocked(runs []*taskrun.TaskRun, eligible func(*taskrun.CallbackDelivery) bool) []callbackClaim {
+	claims := claimCallbacks(runs, eligible)
+	for _, claim := range claims {
+		r.callbacksActive[claim.snapshot.ID] = struct{}{}
+	}
+	return claims
 }
 
 // claimCallbacks marks as pending, and returns, the runs among runs that
@@ -136,9 +208,18 @@ func (r *Reconciler) startCallbacks(ctx context.Context, claims []callbackClaim)
 // can outlast the pass that started it.
 func (r *Reconciler) deliverCallback(claim callbackClaim) {
 	defer r.callbacksInFlight.Done()
+	defer r.releaseCallback(claim.snapshot.ID)
 	ctx := r.backgroundContext()
 	err := r.sendCallback(ctx, claim)
 	r.recordCallbackOutcome(ctx, claim, err)
+}
+
+// releaseCallback notes that this process is no longer delivering the
+// callback of the run with the given ID.
+func (r *Reconciler) releaseCallback(runID string) {
+	r.mu.Lock()
+	delete(r.callbacksActive, runID)
+	r.mu.Unlock()
 }
 
 // sendCallback calls the callback handler registered on the run's use case:
@@ -167,11 +248,14 @@ func (r *Reconciler) callbackHandlerFor(tr *taskrun.TaskRun) usecase.ResultHandl
 }
 
 // recordCallbackOutcome records on the run, saves and counts how its
-// callback delivery finished. A delivery cut short because the controller is
-// stopping stays pending, so the next process sends it again. The run's own
+// callback delivery finished. A delivery that ends while the controller is
+// stopping stays pending, so the next process sends it again; the receiver
+// may then see it twice and discards the repeat by task run ID. The run's own
 // state is never changed: a callback that fails does not fail the run.
 func (r *Reconciler) recordCallbackOutcome(ctx context.Context, claim callbackClaim, err error) {
-	if errors.Is(err, context.Canceled) {
+	// Any end of the controller's context, cancelled or past a deadline,
+	// means it is stopping; a delivery cut short then stays pending.
+	if ctx.Err() != nil {
 		r.logger.WarnContext(ctx, "callback interrupted by shutdown; it will be sent again on restart",
 			"task_run_id", claim.snapshot.ID,
 		)

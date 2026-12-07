@@ -127,7 +127,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if _, tracked := r.taskRuns[tr.IdempotencyKey]; tracked {
 		return false
 	}
-	r.taskRuns[tr.IdempotencyKey] = tr
+	r.trackRun(tr.IdempotencyKey, tr)
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
 		// cannot fall back to another engine if they fail.

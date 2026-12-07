@@ -40,8 +40,8 @@ const (
 func TestCommandJobCompletion(t *testing.T) {
 	const reportedFailure = `{"type": "result", "success": false, "summary": "admission_refused"}`
 	tests := []struct {
-		name, log, pods, wantReason                                            string
-		legacy, jobFailed, follow, renamed, wantRetry, wantFailure, noFallback bool
+		name, log, pods, wantReason                                                      string
+		legacy, jobFailed, deadline, follow, renamed, wantRetry, wantFailure, noFallback bool
 	}{
 		{name: "no result", wantFailure: true},
 		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
@@ -50,6 +50,7 @@ func TestCommandJobCompletion(t *testing.T) {
 		{name: "reported failure permits fallback", log: reportedFailure, wantRetry: true},
 		{name: "reported failure with non-zero exit preserves the tool summary", jobFailed: true, log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
 		{name: "failed Job cannot succeed on a valid result", jobFailed: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "timed-out Job cannot succeed on a valid result", jobFailed: true, deadline: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
 		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog},
 		{name: "replacement pod supersedes cached result", log: commandSuccessLog, follow: true, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
 		{name: "another Job cannot supply result", log: commandSuccessLog, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
@@ -94,11 +95,14 @@ func TestCommandJobCompletion(t *testing.T) {
 				case "/api/v1/namespaces/test-ns/pods/replacement-pod/log":
 					contentType, body = "text/plain", commandSuccessLog
 				case "/apis/batch/v1/namespaces/test-ns/jobs/tool-job":
-					condition := "Complete"
+					condition, reason := "Complete", ""
 					if tt.jobFailed {
 						condition = "Failed"
 					}
-					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
+					if tt.deadline {
+						reason = "DeadlineExceeded"
+					}
+					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","reason":%q,"message":"job exited"}]}}`, condition, reason)
 				default:
 					if req.Method == http.MethodPost {
 						created++
@@ -135,10 +139,12 @@ func TestCommandJobCompletion(t *testing.T) {
 			if tt.wantFailure {
 				assert.Zero(t, created)
 				assert.Equal(t, taskrun.StateFailed, tr.State)
+				assert.Equal(t, tt.deadline, tr.DeadlineExceeded)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
 				if tt.wantReason != "" {
 					require.Len(t, tb.failReasons, 1)
 					assert.Contains(t, tb.failReasons[0], tt.wantReason)
+					assert.Contains(t, tr.FailureReason, tt.wantReason)
 				}
 				assert.Empty(t, tb.markedComplete)
 				return
@@ -265,12 +271,20 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				}
 			})
 			k8s := kubernetes.NewForConfigOrDie(&rest.Config{Host: "https://kubernetes.example", Transport: client.Transport})
-			r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}),
+			eng := command.New(command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			})
+			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithEngine(&mockEngine{name: "codex"}),
 				WithTicketing(tb), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"))
 			defer r.stopEarly()
 			require.NoError(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: "https://gitlab.com/team/repo"}))
 			tr := r.taskRuns["TICKET-1-1"]
 			require.NotNil(t, tr)
+			if tt.fallback {
+				r.ticketCache[tr.TicketID] = ticketing.Ticket{ID: tr.TicketID, RepoURL: "https://gitlab.com/team/unmapped"}
+			}
 			r.checkJobStatus(ctx, tr)
 			wantJobs := int32(1)
 			if tt.fallback {
@@ -382,6 +396,7 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 			require.Len(t, runs, 1)
 			assert.Equal(t, taskrun.StateFailed, runs[0].State)
 			assert.True(t, runs[0].IsTerminal())
+			assert.Contains(t, runs[0].FailureReason, command.ErrNoRepositorySecret.Error())
 			assert.Empty(t, runs[0].JobName)
 			for _, action := range k8s.Actions() {
 				assert.False(t, action.Matches("create", "persistentvolumeclaims"), "refusal allocated a session PVC")

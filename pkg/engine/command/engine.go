@@ -175,6 +175,10 @@ func (*Engine) BuildPrompt(engine.Task) (string, error) { return "", nil }
 
 // BuildExecutionSpec combines the task environment with the configured container settings.
 func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig) (*engine.ExecutionSpec, error) {
+	if task.ExecutionMode == engine.ModeReadOnly {
+		return nil, fmt.Errorf("the command engine does not support execution mode %q", task.ExecutionMode)
+	}
+
 	var repositorySecret string
 	if e.config.UsesRepositorySecrets() {
 		canonical, ok := canonicalRepositoryURL(task.RepoURL)

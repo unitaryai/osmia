@@ -2355,9 +2355,22 @@ continuation, and pre-start approval paths start their <code>engine.Task</code> 
 that record rather than from the ticket, so a <code>read_only</code> run stays
 <code>read_only</code> on every attempt and across a controller restart. A run held
 before its first launch must have them recorded by whoever creates it.
-They are recorded per run rather than derived from <code>Definition</code>, because
-<code>CheckoutRef</code> varies per task, and because an explicit mode would change
-the behaviour of runs that today leave it unset.</p>
+The same paths give the engine the ticket's title, description, repository
+URL and labels, taken from the ticket cache when it has the ticket and
+otherwise from the copy recorded on the <code>TaskRun</code> at launch. After a
+restart, job recovery seeds the cache from that same copy for each run it
+adopts, so <code>taskForRun</code> normally reads the restored cache entry; the direct
+fallback to the <code>TaskRun</code> covers a run whose ticket is missing from the
+cache any other way. Either way, a <code>read_only</code> run still has the repository
+it reads after a restart. Review follow-ups, whose runs carry a synthetic
+ticket ID that never has a cache entry, record their task on the <code>TaskRun</code>
+too. A retry the failure diagnosis gives corrective instructions to replaces
+the description with those instructions; fallbacks and continuations keep
+the ticket's description. Labels are recorded from this change on, so a run
+saved before it has none to fall back to. The mode and ref are recorded per run rather than
+derived from <code>Definition</code>, because <code>CheckoutRef</code> varies per task, and
+because an explicit mode would change the behaviour of runs that today
+leave it unset.</p>
 <h2 id="6-result-handler-taxonomy">6. Result-handler taxonomy<a class="headerlink" href="#6-result-handler-taxonomy" title="Permanent link">&para;</a></h2>
 <p>Four handlers, one already implicit, one fixing existing warts, two new:</p>
 <ul>

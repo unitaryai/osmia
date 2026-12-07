@@ -47,9 +47,8 @@ func (c Config) Validate() error {
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	reserved := (engine.Task{}).Environment()
-	maps.Copy(reserved, followUpEnvironment(engine.Task{}))
-	for name := range reserved {
+	reserved := append(engine.TaskEnvironmentKeys(), slices.Sorted(maps.Keys(followUpEnvironment(engine.Task{})))...)
+	for _, name := range reserved {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}

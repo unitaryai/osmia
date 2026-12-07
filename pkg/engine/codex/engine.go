@@ -88,11 +88,7 @@ func (e *CodexEngine) BuildExecutionSpec(task engine.Task, config engine.EngineC
 		prompt,
 	}
 
-	env := map[string]string{
-		"OSMIA_TASK_ID":   task.ID,
-		"OSMIA_TICKET_ID": task.TicketID,
-		"OSMIA_REPO_URL":  task.RepoURL,
-	}
+	env := task.Environment()
 
 	// Merge any extra environment variables from the engine config.
 	for k, v := range config.Env {

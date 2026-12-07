@@ -89,6 +89,8 @@ func fullyPopulatedTaskRun() *TaskRun {
 		ReviewThreadID:        "thread-1",
 		ReviewPRURL:           "https://example.com/pr/1",
 		UseCase:               "ticketing",
+		ExecutionMode:         engine.ModeReadOnly,
+		CheckoutRef:           "refs/merge-requests/12/head",
 	}
 }
 
@@ -318,4 +320,34 @@ func TestSQLiteStore_Persistence(t *testing.T) {
 	got, err := store2.Get(ctx, "tr-persist")
 	require.NoError(t, err)
 	assert.Equal(t, "tr-persist", got.ID)
+}
+
+// TestSQLiteStore_LoadsRecordWithoutExecutionMode checks that a TaskRun stored
+// before ExecutionMode and CheckoutRef existed still loads, with both empty so
+// that its mode is inferred from the repository URL as before.
+func TestSQLiteStore_LoadsRecordWithoutExecutionMode(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	ctx := context.Background()
+	legacyJSON := `{"id":"tr-legacy","idempotency_key":"key-legacy","ticket_id":"TICKET-1",` +
+		`"engine":"claude-code","current_engine":"claude-code","state":"Running",` +
+		`"repo_url":"https://github.com/org/repo","retry_count":0,"max_retries":1,` +
+		`"heartbeat_ttl_seconds":300,"tokens_consumed":0,"files_changed":0,` +
+		`"tool_calls_total":0,"consecutive_identical_tools":0,"cost_usd":0,` +
+		`"created_at":"2026-01-15T08:00:00Z","updated_at":"2026-01-15T08:00:00Z"}`
+	_, err := store.db.ExecContext(ctx,
+		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"tr-legacy", "key-legacy", "TICKET-1", string(StateRunning), "", legacyJSON,
+		"2026-01-15T08:00:00Z", "2026-01-15T08:00:00Z",
+	)
+	require.NoError(t, err)
+
+	got, err := store.Get(ctx, "tr-legacy")
+	require.NoError(t, err)
+
+	assert.Empty(t, got.ExecutionMode)
+	assert.Empty(t, got.CheckoutRef)
+	assert.Equal(t, "https://github.com/org/repo", got.RepoURL)
 }

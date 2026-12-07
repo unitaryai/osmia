@@ -243,9 +243,15 @@ does that yet, so today only a caller that sets the field explicitly gets
 `read_only`. Every built-in engine's `BuildPrompt` and `BuildExecutionSpec`
 now branch on the resolved mode instead of `task.RepoURL != ""` directly,
 and the inferred default leaves existing callers' prompts and specs
-unchanged. Retry, fallback, and continuation paths in the controller
-rebuild `engine.Task` from the ticket, so they must carry `ExecutionMode`
-and `CheckoutRef` forward before any use case dispatches `read_only` work.
+unchanged. A run's `ExecutionMode` and `CheckoutRef` are recorded on its
+`TaskRun` when it is first launched, and the retry, engine fallback,
+continuation, and pre-start approval paths start their `engine.Task` from
+that record rather than from the ticket, so a `read_only` run stays
+`read_only` on every attempt and across a controller restart. A run held
+before its first launch must have them recorded by whoever creates it.
+They are recorded per run rather than derived from `Definition`, because
+`CheckoutRef` varies per task, and because an explicit mode would change
+the behaviour of runs that today leave it unset.
 
 ## 6. Result-handler taxonomy
 

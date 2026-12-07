@@ -1726,12 +1726,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	task := engine.Task{
-		ID:           tr.TicketID,
-		TicketID:     tr.TicketID,
-		TaskRunID:    tr.ID,
-		BranchPrefix: r.branchPrefix(),
-	}
+	task := r.taskForRun(tr)
 	r.mu.RLock()
 	fallbackCachedTicket, fallbackOK := r.ticketCache[tr.TicketID]
 	r.mu.RUnlock()
@@ -1959,26 +1954,19 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 		}
 	}
 
-	task := engine.Task{
-		ID:            cachedTicket.ID,
-		TicketID:      cachedTicket.ID,
-		TaskRunID:     tr.ID,
-		Title:         cachedTicket.Title,
-		Description:   cachedTicket.Description,
-		RepoURL:       cachedTicket.RepoURL,
-		TicketURL:     cachedTicket.ExternalURL,
-		BranchPrefix:  r.branchPrefix(),
-		Labels:        cachedTicket.Labels,
-		MemoryContext: memoryContext,
-	}
+	task := r.taskForRun(tr)
+	task.Title = cachedTicket.Title
+	task.Description = cachedTicket.Description
+	task.RepoURL = cachedTicket.RepoURL
+	task.TicketURL = cachedTicket.ExternalURL
+	task.Labels = cachedTicket.Labels
+	task.MemoryContext = memoryContext
 
 	// Record the ticket on the TaskRun, as launchTaskRun does, so a run
 	// re-adopted after a restart or followed up for review still has it when
 	// the ticket cache is empty.
 	r.mu.Lock()
-	tr.TicketTitle = task.Title
-	tr.TicketDescription = task.Description
-	tr.RepoURL = task.RepoURL
+	recordTaskOnRun(tr, task)
 	r.mu.Unlock()
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
@@ -2376,13 +2364,8 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		desc = cachedTicket.Description
 	}
 
-	task := engine.Task{
-		ID:           tr.TicketID,
-		TicketID:     tr.TicketID,
-		TaskRunID:    tr.ID,
-		SessionID:    tr.SessionID,
-		BranchPrefix: r.branchPrefix(),
-	}
+	task := r.taskForRun(tr)
+	task.SessionID = tr.SessionID
 	if hasTicket {
 		task.Title = cachedTicket.Title
 		task.RepoURL = cachedTicket.RepoURL
@@ -3184,12 +3167,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		desc = prompt
 	}
 
-	task := engine.Task{
-		ID:           tr.TicketID,
-		TicketID:     tr.TicketID,
-		TaskRunID:    tr.ID,
-		BranchPrefix: r.branchPrefix(),
-	}
+	task := r.taskForRun(tr)
 	if hasTicket {
 		task.Title = cachedTicket.Title
 		task.RepoURL = cachedTicket.RepoURL

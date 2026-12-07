@@ -143,6 +143,18 @@ type TaskRun struct {
 	TicketDescription string `json:"ticket_description,omitempty"`
 	RepoURL           string `json:"repo_url,omitempty"`
 
+	// ExecutionMode and CheckoutRef record the engine.Task fields of the
+	// same names that this run was launched with. Retries, engine fallbacks
+	// and continuations rebuild the task from the ticket, which does not
+	// carry them, so they are read back from here; without them a read_only
+	// run would be retried as clone_push_mr. A run held before its first
+	// launch, for example at pre-start approval, must have them set by
+	// whoever creates it. Empty means the mode was not chosen explicitly and
+	// is inferred from the repository URL, which is also how TaskRuns
+	// persisted before these fields existed behave.
+	ExecutionMode engine.ExecutionMode `json:"execution_mode,omitempty"`
+	CheckoutRef   string               `json:"checkout_ref,omitempty"`
+
 	// UseCase records which registered internal/usecase Definition this
 	// TaskRun belongs to (for example "ticketing" or "incident-triage"),
 	// set at creation time. TaskRuns persisted before this field existed

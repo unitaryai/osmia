@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -140,6 +141,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}
 	return true

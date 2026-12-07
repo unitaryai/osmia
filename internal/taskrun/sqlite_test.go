@@ -89,6 +89,10 @@ func fullyPopulatedTaskRun() *TaskRun {
 		ReviewThreadID:        "thread-1",
 		ReviewPRURL:           "https://example.com/pr/1",
 		UseCase:               "ticketing",
+		TicketTitle:           "Fix the flaky test",
+		TicketDescription:     "The integration test fails one run in ten.",
+		RepoURL:               "https://github.com/org/repo",
+		TicketLabels:          []string{"osmia", "flaky"},
 		ExecutionMode:         engine.ModeReadOnly,
 		CheckoutRef:           "refs/merge-requests/12/head",
 		CallbackURL:           "https://hooks.example.com/results",
@@ -390,5 +394,39 @@ func TestSQLiteStore_LoadsRecordWithoutCallback(t *testing.T) {
 	assert.Nil(t, got.Callback)
 	assert.Empty(t, got.FailureReason)
 	assert.False(t, got.DeadlineExceeded)
+	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
+}
+
+// TestSQLiteStore_LoadsRecordWithoutTicketLabels checks that a TaskRun stored
+// before TicketLabels existed still loads, with no labels and the rest of
+// its ticket intact.
+func TestSQLiteStore_LoadsRecordWithoutTicketLabels(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	ctx := context.Background()
+	legacyJSON := `{"id":"tr-legacy","idempotency_key":"key-legacy","ticket_id":"TICKET-1",` +
+		`"engine":"claude-code","current_engine":"claude-code","state":"Running",` +
+		`"ticket_title":"Fix the flaky test","ticket_description":"It fails one run in ten.",` +
+		`"repo_url":"https://github.com/org/repo","execution_mode":"read_only",` +
+		`"retry_count":0,"max_retries":1,` +
+		`"heartbeat_ttl_seconds":300,"tokens_consumed":0,"files_changed":0,` +
+		`"tool_calls_total":0,"consecutive_identical_tools":0,"cost_usd":0,` +
+		`"created_at":"2026-01-15T08:00:00Z","updated_at":"2026-01-15T08:00:00Z"}`
+	_, err := store.db.ExecContext(ctx,
+		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"tr-legacy", "key-legacy", "TICKET-1", string(StateRunning), "", legacyJSON,
+		"2026-01-15T08:00:00Z", "2026-01-15T08:00:00Z",
+	)
+	require.NoError(t, err)
+
+	got, err := store.Get(ctx, "tr-legacy")
+	require.NoError(t, err)
+
+	assert.Empty(t, got.TicketLabels)
+	assert.Equal(t, "Fix the flaky test", got.TicketTitle)
+	assert.Equal(t, "It fails one run in ten.", got.TicketDescription)
+	assert.Equal(t, "https://github.com/org/repo", got.RepoURL)
 	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
 }

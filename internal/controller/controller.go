@@ -1769,12 +1769,6 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	}
 
 	task := r.taskForRun(tr)
-	r.mu.RLock()
-	fallbackCachedTicket, fallbackOK := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
-	if fallbackOK {
-		task.TicketURL = fallbackCachedTicket.ExternalURL
-	}
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)
@@ -1996,12 +1990,9 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 		}
 	}
 
+	// The ticket is in the cache, checked above, so taskForRun takes the
+	// ticket fields from it.
 	task := r.taskForRun(tr)
-	task.Title = cachedTicket.Title
-	task.Description = cachedTicket.Description
-	task.RepoURL = cachedTicket.RepoURL
-	task.TicketURL = cachedTicket.ExternalURL
-	task.Labels = cachedTicket.Labels
 	task.MemoryContext = memoryContext
 
 	// Record the ticket on the TaskRun, as launchTaskRun does, so a run
@@ -2389,10 +2380,6 @@ func (r *Reconciler) resolveContinuationApproval(ctx context.Context, tr *taskru
 // Claude Code session via --resume. Unlike launchRetryJob, it does not
 // increment RetryCount or inject diagnosis prompts.
 func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.TaskRun) {
-	r.mu.RLock()
-	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
-
 	eng, ok := r.engines[tr.CurrentEngine]
 	if !ok {
 		r.logger.ErrorContext(ctx, "continuation engine not registered",
@@ -2402,20 +2389,8 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		return
 	}
 
-	desc := ""
-	if hasTicket {
-		desc = cachedTicket.Description
-	}
-
 	task := r.taskForRun(tr)
 	task.SessionID = tr.SessionID
-	if hasTicket {
-		task.Title = cachedTicket.Title
-		task.RepoURL = cachedTicket.RepoURL
-		task.TicketURL = cachedTicket.ExternalURL
-		task.Labels = cachedTicket.Labels
-	}
-	task.Description = desc
 
 	// If a prior run already opened an MR, pass its URL so the continuation
 	// agent pushes to the existing branch rather than creating a duplicate MR.
@@ -3189,10 +3164,6 @@ func (r *Reconciler) hasApprovalGate(gate string) bool {
 // If prompt is non-empty it overrides the original ticket description; this
 // allows the diagnosis subsystem to inject corrective instructions.
 func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, prompt string) {
-	r.mu.RLock()
-	cachedTicket, hasTicket := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
-
 	eng, ok := r.engines[tr.CurrentEngine]
 	if !ok {
 		r.logger.ErrorContext(ctx, "retry engine not registered",
@@ -3202,22 +3173,10 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	desc := ""
-	if hasTicket {
-		desc = cachedTicket.Description
-	}
-	if prompt != "" {
-		desc = prompt
-	}
-
 	task := r.taskForRun(tr)
-	if hasTicket {
-		task.Title = cachedTicket.Title
-		task.RepoURL = cachedTicket.RepoURL
-		task.TicketURL = cachedTicket.ExternalURL
-		task.Labels = cachedTicket.Labels
+	if prompt != "" {
+		task.Description = prompt
 	}
-	task.Description = desc
 
 	// If the previous attempt pushed to a branch, pass it so the retry
 	// agent can clone that branch and continue from the prior work.

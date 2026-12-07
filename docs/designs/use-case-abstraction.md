@@ -252,9 +252,14 @@ continuation, and pre-start approval paths start their `engine.Task` from
 that record rather than from the ticket, so a `read_only` run stays
 `read_only` on every attempt and across a controller restart. A run held
 before its first launch must have them recorded by whoever creates it.
-They are recorded per run rather than derived from `Definition`, because
-`CheckoutRef` varies per task, and because an explicit mode would change
-the behaviour of runs that today leave it unset.
+The same paths give the engine the ticket's title, description, repository
+URL and labels, taken from the ticket cache when it has the ticket and
+otherwise from the copy recorded on the `TaskRun` at launch, so a
+`read_only` run still has the repository it reads after a restart has
+emptied the cache. The mode and ref are recorded per run rather than
+derived from `Definition`, because `CheckoutRef` varies per task, and
+because an explicit mode would change the behaviour of runs that today
+leave it unset.
 
 ## 6. Result-handler taxonomy
 

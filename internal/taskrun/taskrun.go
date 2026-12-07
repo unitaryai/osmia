@@ -164,14 +164,17 @@ type TaskRun struct {
 	// ReviewPRURL is the PR/MR URL used for SCM reply and thread resolution.
 	ReviewPRURL string `json:"review_pr_url,omitempty"`
 
-	// TicketTitle, TicketDescription and RepoURL record the ticket this run
-	// was launched for. The review poller needs them to follow up on the
-	// PR/MR the run opens, and the only other copy is the controller's
-	// in-memory ticket cache, which a restart empties. Persisting them here
-	// lets review monitoring resume after a restart.
-	TicketTitle       string `json:"ticket_title,omitempty"`
-	TicketDescription string `json:"ticket_description,omitempty"`
-	RepoURL           string `json:"repo_url,omitempty"`
+	// TicketTitle, TicketDescription, RepoURL and TicketLabels record the
+	// ticket this run was launched for. The review poller needs them to
+	// follow up on the PR/MR the run opens, and retries, engine fallbacks and
+	// continuations give them to the engine again. The only other copy is the
+	// controller's in-memory ticket cache, which a restart empties.
+	// Persisting them here lets both carry on after a restart. TaskRuns
+	// persisted before TicketLabels existed load with no labels.
+	TicketTitle       string   `json:"ticket_title,omitempty"`
+	TicketDescription string   `json:"ticket_description,omitempty"`
+	RepoURL           string   `json:"repo_url,omitempty"`
+	TicketLabels      []string `json:"ticket_labels,omitempty"`
 
 	// ExecutionMode and CheckoutRef record the engine.Task fields of the
 	// same names that this run was launched with. Retries, engine fallbacks

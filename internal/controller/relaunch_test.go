@@ -355,8 +355,9 @@ func TestRelaunchKeepsExecutionMode(t *testing.T) {
 
 // TestRetryAfterRestartKeepsExecutionMode follows a read_only run from its
 // first launch, through the task run store, to a retry by a controller that
-// has only the stored copy: the mode and ref must survive both the store and
-// the empty ticket cache that a restart leaves behind.
+// has only the stored copy: the mode and ref, and the ticket's title,
+// description, repository and labels, must survive both the store and the
+// empty ticket cache that a restart leaves behind.
 func TestRetryAfterRestartKeepsExecutionMode(t *testing.T) {
 	ctx := context.Background()
 	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
@@ -376,7 +377,10 @@ func TestRetryAfterRestartKeepsExecutionMode(t *testing.T) {
 			ID:            "TICKET-1",
 			TicketID:      "TICKET-1",
 			TaskRunID:     first.ID,
+			Title:         "Review the change",
+			Description:   "Read the merge request and report what it breaks.",
 			RepoURL:       "https://github.com/org/repo",
+			Labels:        []string{"osmia", "review"},
 			ExecutionMode: engine.ModeReadOnly,
 			CheckoutRef:   readOnlyRef,
 			CallbackURL:   testCallbackURL,
@@ -401,6 +405,10 @@ func TestRetryAfterRestartKeepsExecutionMode(t *testing.T) {
 	assert.Equal(t, readOnlyRef, eng.lastTask.CheckoutRef)
 	assert.Equal(t, testCallbackURL, eng.lastTask.CallbackURL)
 	assert.Equal(t, testCallbackURL, stored.CallbackURL)
+	assert.Equal(t, "Review the change", eng.lastTask.Title)
+	assert.Equal(t, "Read the merge request and report what it breaks.", eng.lastTask.Description)
+	assert.Equal(t, "https://github.com/org/repo", eng.lastTask.RepoURL)
+	assert.Equal(t, []string{"osmia", "review"}, eng.lastTask.Labels)
 }
 
 // heldTaskRun returns a run held at the pre-start approval gate, before its

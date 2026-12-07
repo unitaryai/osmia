@@ -269,11 +269,19 @@ type volumeBinding struct {
 	readOnly bool
 }
 
+// buildVolumes converts engine VolumeMount specs into K8s Volumes and VolumeMounts.
+// The volume source is chosen in priority order: PVCName > ConfigMapName > emptyDir.
+// When ConfigMapKey is also set alongside ConfigMapName, only that key is projected.
+//
+// PVC deduplication: when two mounts share the same PVCName, only one K8s Volume is
+// emitted for that claim. Subsequent mounts reuse the first volume's name so that the
+// kubelet volume manager sees a single PVC and can call NodePublishVolume once. Without
+// this, the kubelet deadlocks when two Volume specs reference identical claims.
 func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount, map[string]volumeBinding) {
 	if len(mounts) == 0 {
 		return nil, nil, nil
 	}
-	// Reuse one volume per claim so kubelet publishes each PVC only once.
+	// pvcVolumeName maps a PVC claim name to the first Volume name declared for it.
 	pvcVolumeName := make(map[string]string)
 	bindings := make(map[string]volumeBinding, len(mounts))
 	volumes := make([]corev1.Volume, 0, len(mounts))
@@ -283,6 +291,7 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 
 		if m.PVCName != "" {
 			if existing, ok := pvcVolumeName[m.PVCName]; ok {
+				// Reuse the already-declared volume rather than emitting a duplicate.
 				binding.name = existing
 			} else {
 				pvcVolumeName[m.PVCName] = m.Name

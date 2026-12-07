@@ -434,6 +434,8 @@ func TestReconcileOnce_ConcurrentJobLimit(t *testing.T) {
 		WithK8sClient(k8s),
 		WithNamespace("test-ns"),
 	)
+	// tick only polls once running jobs are recovered; there are none here.
+	r.jobsRecovered.Store(true)
 
 	ctx := context.Background()
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
+	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -42,9 +43,9 @@ func TestAdmitTicketAtCapacity(t *testing.T) {
 		RepoURL: "https://git.example.com/acme/app.git",
 	}
 
-	admitted := h.r.admitTicket(context.Background(), ticket)
+	err := h.r.AdmitTicket(context.Background(), ticket)
 
-	assert.False(t, admitted)
+	assert.ErrorIs(t, err, webhook.ErrTicketsAtCapacity)
 	assert.Len(t, h.engine.tasks, 1, "only the review task is launched")
 	_, tracked := h.r.GetTaskRun(ticket.ID)
 	assert.False(t, tracked)
@@ -101,4 +102,41 @@ func TestAdoptTaskRunSkipsTicketCacheForReview(t *testing.T) {
 			assert.Equal(t, taskrun.StateRunning, tr.State)
 		})
 	}
+}
+
+// TestAdmitTicketBeforeRecovery checks that a ticket is refused, not
+// launched, until the Jobs a previous process left running are adopted.
+func TestAdmitTicketBeforeRecovery(t *testing.T) {
+	h := newReviewHarness(t, reviewTestConfig())
+	h.r.jobsRecovered.Store(false)
+
+	err := h.r.AdmitTicket(context.Background(), ticketing.Ticket{
+		ID:      "TICKET-1",
+		Title:   "Fix something",
+		RepoURL: "https://git.example.com/acme/app.git",
+	})
+
+	assert.ErrorIs(t, err, webhook.ErrTicketsNotReady)
+	assert.Empty(t, h.engine.tasks)
+}
+
+// TestAdmitTicketInProgressAtCapacity checks that a ticket delivered again
+// while its run is in progress is not refused at the limit: it launches
+// nothing, so a sender that redelivers events is not told to retry.
+func TestAdmitTicketInProgressAtCapacity(t *testing.T) {
+	cfg := reviewTestConfig()
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	h := newReviewHarness(t, cfg)
+	ticket := ticketing.Ticket{
+		ID:      "TICKET-1",
+		Title:   "Fix something",
+		RepoURL: "https://git.example.com/acme/app.git",
+	}
+	require.NoError(t, h.r.AdmitTicket(context.Background(), ticket))
+	require.Len(t, h.engine.tasks, 1)
+
+	err := h.r.AdmitTicket(context.Background(), ticket)
+
+	assert.NoError(t, err)
+	assert.Len(t, h.engine.tasks, 1, "the redelivered ticket launches nothing")
 }

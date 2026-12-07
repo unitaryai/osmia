@@ -53,7 +53,7 @@ guardrails:
 | Guard | Effect |
 |-------|--------|
 | `max_cost_per_job` | Terminates jobs exceeding the USD budget |
-| `max_concurrent_jobs` | Queues new tickets when limit is reached |
+| `max_concurrent_jobs` | Leaves polled tickets for a later poll, and refuses webhook tickets and review tasks with `429`, when the limit is reached |
 | `max_job_duration_minutes` | Sets `activeDeadlineSeconds` on K8s Jobs |
 | `allowed_repos` | Rejects tickets for repositories not matching glob patterns |
 | `blocked_file_patterns` | Injected into engine hooks to prevent modification |

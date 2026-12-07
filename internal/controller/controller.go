@@ -682,39 +682,9 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) error {
 
 	r.logger.InfoContext(ctx, "polled ready tickets", "count", len(tickets))
 
-	for _, ticket := range tickets {
-		if !r.admitTicket(ctx, ticket) {
-			break
-		}
-	}
+	r.admitPolledTickets(ctx, tickets)
 
 	return nil
-}
-
-// admitTicket processes ticket if the controller is below its concurrent
-// job limit, and reports whether it was. The limit is checked again, with
-// a fresh count, under admissionMu, which is held until the ticket's run is
-// tracked: a review task submitted while the tickets were being polled may
-// have taken a slot, and must not be able to take one between this check
-// and the launch.
-func (r *Reconciler) admitTicket(ctx context.Context, ticket ticketing.Ticket) bool {
-	r.admissionMu.Lock()
-	defer r.admissionMu.Unlock()
-
-	if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); active >= limit {
-		r.logger.InfoContext(ctx, "at concurrent job limit, leaving remaining tickets for a later poll",
-			"active", active,
-			"max", limit,
-		)
-		return false
-	}
-	if err := r.ProcessTicket(ctx, ticket); err != nil {
-		r.logger.ErrorContext(ctx, "failed to process ticket",
-			"ticket_id", ticket.ID,
-			"error", err,
-		)
-	}
-	return true
 }
 
 // ProcessTicket handles a single ticket: validates guard rails, creates
@@ -722,7 +692,7 @@ func (r *Reconciler) admitTicket(ctx context.Context, ticket ticketing.Ticket) b
 // that the webhook server adapter can feed tickets into the reconciler.
 func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket) error {
 	// Generate idempotency key.
-	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
+	idempotencyKey := ticketIdempotencyKey(ticket.ID)
 
 	// Check for existing TaskRun (idempotency).
 	r.mu.RLock()
@@ -1396,7 +1366,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		return
 	}
 
-	idempotencyKey := fmt.Sprintf("%s-1", ticket.ID)
+	idempotencyKey := ticketIdempotencyKey(ticket.ID)
 	tr := taskrun.New(
 		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
 		idempotencyKey,
@@ -3776,7 +3746,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 		// the ticket is polled again before the tournament completes.
 		var idempotencyKey string
 		if i == 0 {
-			idempotencyKey = fmt.Sprintf("%s-1", ticket.ID)
+			idempotencyKey = ticketIdempotencyKey(ticket.ID)
 		} else {
 			idempotencyKey = fmt.Sprintf("%s-t%d", ticket.ID, i)
 		}

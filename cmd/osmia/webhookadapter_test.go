@@ -31,3 +31,21 @@ func TestWebhookAdapterUsesAdmission(t *testing.T) {
 
 	assert.ErrorIs(t, err, webhook.ErrTicketsNotReady)
 }
+
+// TestIncidentAdapterUsesAdmission checks that incident.io events go through
+// the controller's admission check: before job recovery a fresh controller
+// refuses them with an error the webhook server answers with 503.
+func TestIncidentAdapterUsesAdmission(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	adapter := &incidentAdapter{
+		reconciler: controller.NewReconciler(&config.Config{}, logger),
+		logger:     logger,
+	}
+
+	err := adapter.HandleIncidentEvent(context.Background(), webhook.IncidentEvent{
+		EventType: webhook.EventIncidentCreatedV2,
+		Incident:  webhook.IncidentV2{ID: "01HZINCIDENT"},
+	})
+
+	assert.ErrorIs(t, err, webhook.ErrTicketsNotReady)
+}

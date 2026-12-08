@@ -736,7 +736,7 @@ func (r *Reconciler) ticketProvider() string {
 	return r.config.Ticketing.Backend
 }
 
-func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket ticketing.Ticket, checkAdmission func() error) error {
+func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket ticketing.Ticket, checkAdmission func(string) (bool, error)) error {
 	shadow := r.config.Shadow
 	backend := r.ticketingForPolicy(shadow)
 	// Generate idempotency key.
@@ -760,25 +760,14 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		}
 	}
 
-	// Check for existing TaskRun (idempotency).
-	r.mu.RLock()
-	if existing, ok := r.taskRuns[idempotencyKey]; ok {
-		r.mu.RUnlock()
-		if !existing.IsTerminal() {
-			r.logger.InfoContext(ctx, "task run already exists, skipping",
-				"ticket_id", ticket.ID,
-				"state", existing.State,
-			)
-			return nil
-		}
-	} else {
-		r.mu.RUnlock()
-	}
-
 	if checkAdmission != nil {
-		if err := checkAdmission(); err != nil {
+		inProgress, err := checkAdmission(idempotencyKey)
+		if err != nil || inProgress {
 			return err
 		}
+	} else if r.runInProgress(idempotencyKey) {
+		r.logger.InfoContext(ctx, "task run already exists, skipping", "ticket_id", ticket.ID)
+		return nil
 	}
 
 	if !shadow {

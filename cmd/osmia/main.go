@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -1298,15 +1299,22 @@ type incidentAdapter struct {
 }
 
 // HandleIncidentEvent feeds a parsed incident.io webhook event into the
-// controller. An error is returned so that the webhook server responds
-// with a non-2xx status, prompting the sender to retry.
+// controller, through the same admission check as tickets and review
+// tasks. An error is returned so that the webhook server responds with a
+// non-2xx status, prompting the sender to retry. A refusal at the
+// concurrent job limit or before job recovery is returned as is, for the
+// webhook server to answer with 429 or 503 and log.
 func (a *incidentAdapter) HandleIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
 	a.logger.Info("processing incident.io webhook event",
 		"event_type", evt.EventType,
 		"incident_id", evt.Incident.ID,
 		"incident_reference", evt.Incident.Reference,
 	)
-	if err := a.reconciler.ProcessIncidentEvent(ctx, evt); err != nil {
+	err := a.reconciler.AdmitIncidentEvent(ctx, evt)
+	if errors.Is(err, webhook.ErrTicketsAtCapacity) || errors.Is(err, webhook.ErrTicketsNotReady) {
+		return err
+	}
+	if err != nil {
 		a.logger.Error("failed to process incident.io webhook event",
 			"event_type", evt.EventType,
 			"incident_id", evt.Incident.ID,

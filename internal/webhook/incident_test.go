@@ -436,29 +436,59 @@ func TestHandleIncidentIO_NoHandlerConfigured(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 }
 
-func TestHandleIncidentIO_HandlerError(t *testing.T) {
-	// When the IncidentHandler returns an error, the server must respond
-	// 5xx so the sender (incident.io / Svix) retries the delivery.
-	secret := newSvixSecret(t)
-	cfg := &IncidentIOConfig{AuthMode: "svix", Secret: secret}
-	handler := &mockIncidentHandler{err: fmt.Errorf("downstream boom")}
-	srv, err := NewServer(testLogger(), &mockEventHandler{},
-		WithIncidentConfig(cfg),
-		WithIncidentHandler(handler),
-	)
-	require.NoError(t, err)
+// TestHandleIncidentIOHandlerErrors checks the answer incident.io gets when
+// the handler does not accept an event: 429 or 503 with Retry-After for a
+// refusal it should deliver again later, and 500 for any other error. Every
+// one is non-2xx, so incident.io retries the delivery.
+func TestHandleIncidentIOHandlerErrors(t *testing.T) {
+	tests := []struct {
+		name           string
+		err            error
+		wantStatus     int
+		wantRetryAfter string
+	}{
+		{
+			name:           "at the concurrent job limit",
+			err:            fmt.Errorf("%w: 1 of 1 jobs active", ErrTicketsAtCapacity),
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: "60",
+		},
+		{
+			name:           "still recovering running jobs",
+			err:            ErrTicketsNotReady,
+			wantStatus:     http.StatusServiceUnavailable,
+			wantRetryAfter: "30",
+		},
+		{
+			name:       "any other error",
+			err:        fmt.Errorf("downstream boom"),
+			wantStatus: http.StatusInternalServerError,
+		},
+	}
 
-	body := []byte(incidentCreatedV2Payload)
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/incident-io",
-		bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	signSvix(t, req, secret, body, time.Now(), "msg_test_003")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secret := newSvixSecret(t)
+			handler := &mockIncidentHandler{err: tt.err}
+			srv, err := NewServer(testLogger(), &mockEventHandler{},
+				WithIncidentConfig(&IncidentIOConfig{AuthMode: "svix", Secret: secret}),
+				WithIncidentHandler(handler),
+			)
+			require.NoError(t, err)
+			body := []byte(incidentCreatedV2Payload)
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/incident-io",
+				bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			signSvix(t, req, secret, body, time.Now(), "msg_test_003")
+			rec := httptest.NewRecorder()
 
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
-	assert.Equal(t, http.StatusInternalServerError, rec.Code)
-	assert.Len(t, handler.calls, 1, "handler was invoked even though it returned an error")
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantRetryAfter, rec.Header().Get("Retry-After"))
+			assert.Len(t, handler.calls, 1)
+		})
+	}
 }
 
 func TestIncidentIOConfig_Prepare(t *testing.T) {

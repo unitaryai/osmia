@@ -94,6 +94,10 @@ func TestParseReviewTaskRequestRejectsInvalidContextRepos(t *testing.T) {
 			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"docs"}},
 			map[string]any{"repo_url": "https://git.example.com/acme/lib/.git", "paths": []string{"api"}},
 		}, wantErr: "context_repos[1].repo_url repeats context_repos[0]"},
+		{name: "repository inside another's .git", repos: []any{
+			map[string]any{"repo_url": "https://git.example.com/acme/lib/.git/sub", "paths": []string{"api"}},
+			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"docs"}},
+		}, wantErr: "context repository 0: repository URL must not have a .git segment"},
 		{name: "nested repository with overlapping paths", repos: []any{
 			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"sub"}},
 			map[string]any{"repo_url": "https://git.example.com/acme/lib/sub", "paths": []string{"docs"}},

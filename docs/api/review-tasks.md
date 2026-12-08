@@ -55,7 +55,7 @@ review_tasks:
 | `review_tasks.allowed_models` | None | Models a review task may ask for. When empty, a task may not choose a model. |
 | `review_tasks.allowed_plugin_profiles` | None | Claude Code plugin profiles a review task may choose with an `osmia-plugins:<profile>` label. When empty, a task may not choose one and runs with the default plugins only. |
 | `review_tasks.allowed_context_repos` | None | Repositories a review task may ask to have mounted read-only as [context](#context-repositories), as patterns in the syntax of `guardrails.allowed_repos`. When empty, a task may not ask for any. |
-| `review_tasks.context_repo_clone.image` | The agent's image | Image of the init containers that fetch context repositories. It needs `/bin/sh` and git 2.25 or later. When unset, each attempt uses the image of the engine it runs on, so after a fallback to an engine whose image lacks them the attempt fails to start; set it to an image you know has them if review tasks may fall back. |
+| `review_tasks.context_repo_clone.image` | The agent's image | Image of the init containers that fetch context repositories. It needs `/bin/sh` and git 2.30 or later. When unset, each attempt uses the image of the engine it runs on, so after a fallback to an engine whose image lacks them the attempt fails to start; set it to an image you know has them if review tasks may fall back. |
 | `review_tasks.context_repo_clone.token_secret` | None | Name of the Kubernetes Secret, in the agents' namespace, holding a token with read access to the context repositories. Only the init containers get it. When unset, context repositories are fetched without credentials. |
 | `review_tasks.context_repo_clone.token_secret_key` | `token` | Key within that Secret. |
 | `review_tasks.context_repo_clone.token_host` | None | The host, with its port if it has one, the token is for, such as `git.example.com`. Required with `token_secret`. Only context repositories on this host get the token, and git is configured to answer credential requests for this host only, so a repository elsewhere or a redirect to another host never receives it. |
@@ -144,13 +144,16 @@ that uses it.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `review_tasks.allowed_context_repos`; `guardrails.allowed_repos` does not apply. The same repository may appear only once, however its URL is spelt: `acme/lib`, `acme//lib`, `acme/./lib` and `acme/lib.git` are the same. |
+| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `review_tasks.allowed_context_repos`; `guardrails.allowed_repos` does not apply. Two entries may not resolve to the same mount directory (see below): `acme/lib`, `acme//lib`, `acme/./lib` and `acme/lib.git` all do. A `.git` segment other than a trailing one is refused. |
 | `ref` | string | No | The branch, tag or full commit ID to read, at most 255 characters of letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit, that git accepts as a ref name: no empty component, no component starting with `.` or ending in `.lock`, no `..` and no trailing `.`. Defaults to the repository's default branch. |
 | `paths` | array of strings | Yes | 1 to 50 files or directories to check out, relative to the repository's root, each at most 256 characters of letters, digits, `.`, `_`, `-` and `/`, without `.` or `..` segments. Nothing outside them is checked out. |
 
-Before the agent starts, one init container per repository fetches it with a
-shallow, sparse fetch of just `ref` and `paths`, then deletes its `.git`
-directory. The agent finds each repository, read-only, at
+Before the agent starts, one init container per repository does a shallow
+fetch of `ref`, checks out only `paths`, then deletes its `.git` directory.
+The fetch asks the server to leave out file contents until the checkout
+needs them, so a server that supports partial fetches sends only those of
+`paths`; one that does not sends them all, but nothing outside `paths` is
+checked out. The agent finds each repository, read-only, at
 `/context/<host>/<path>`, where `<host>/<path>` comes from `repo_url` without
 a trailing `.git`: `https://git.example.com/acme/shared-lib.git` is at
 `/context/git.example.com/acme/shared-lib`. The agent's environment variable
@@ -176,13 +179,20 @@ including an init container or native sidecar, would get that Secret
 through `env` or `envFrom`, or which has a `secret` or `projected` volume
 holding it, is refused, so use a Secret of its own: not, for example, one an
 engine reads its own credentials from. The init containers run as a
-non-root user, with no privileges and a read-only root filesystem, and write
-to a scratch volume of at most 1 GiB. A repository or ref that cannot be fetched fails the
+non-root user, with no privileges and a read-only root filesystem, each
+requesting 100m CPU and 128 MiB of memory, limited to 1 CPU and 512 MiB,
+and write to a scratch volume with a 1 GiB size limit. The kubelet evicts
+the pod once it sees the volume above that, so it is not a hard limit on
+what a clone writes. A repository or ref that cannot be fetched fails the
 init container, so the agent never starts and the attempt fails like any
 other; a path that does not exist at `ref` is simply absent.
 
 Context repositories need the Kubernetes job builder or the sandbox
-builder; the local Docker backend refuses them.
+builder; on the local Docker backend a task that asks for them is refused
+with `400`. Every attempt checks them against the current
+`review_tasks.allowed_context_repos`, so a retry or fallback after the list
+changed, for example across a controller restart, fails the run rather than
+fetch a repository the list no longer names.
 
 ---
 

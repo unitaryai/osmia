@@ -16,8 +16,14 @@ import (
 
 // buildExecutionSpec asks eng for the spec of task and adds the context
 // repositories task asks for. Every launch of a task that can carry
-// context repositories, first or later attempt, builds its spec here.
+// context repositories, first or later attempt, builds its spec here, so
+// it checks them against the current allow-list: a retry or fallback of a
+// run recovered after a restart must not fetch a repository the allow-list
+// no longer names. The caller's relaunch handling fails such a run.
 func (r *Reconciler) buildExecutionSpec(eng engine.ExecutionEngine, task engine.Task, cfg engine.EngineConfig) (*engine.ExecutionSpec, error) {
+	if err := r.checkReviewContextRepos(task.ContextRepos); err != nil {
+		return nil, err
+	}
 	spec, err := eng.BuildExecutionSpec(task, cfg)
 	if err != nil {
 		return nil, err
@@ -45,11 +51,26 @@ func (r *Reconciler) contextRepoMounts(repos []engine.ContextRepo) *engine.Conte
 	return mounts
 }
 
-// checkReviewContextRepos refuses a context repository that
+// ContextReposSupporter is implemented by a JobBuilder that can tell
+// whether the jobs it builds can mount context repositories. A builder
+// that does not implement it is taken to support them.
+type ContextReposSupporter interface {
+	SupportsContextRepos() bool
+}
+
+// checkReviewContextRepos refuses context repositories the job builder
+// cannot mount, and a context repository that
 // review_tasks.allowed_context_repos does not allow. The list is separate
 // from guardrails.allowed_repos: a repository an agent may read for
 // context is not one it may be pointed at to change.
 func (r *Reconciler) checkReviewContextRepos(repos []engine.ContextRepo) error {
+	if len(repos) == 0 {
+		return nil
+	}
+	if s, ok := r.jobBuilder.(ContextReposSupporter); ok && !s.SupportsContextRepos() {
+		return fmt.Errorf("%w: context_repos are not supported by this deployment's execution backend",
+			webhook.ErrReviewTaskInvalid)
+	}
 	allowed := r.config.ReviewTasks.AllowedContextRepos
 	for i, repo := range repos {
 		if !slices.ContainsFunc(allowed, func(pattern string) bool { return matchGlob(pattern, repo.RepoURL) }) {

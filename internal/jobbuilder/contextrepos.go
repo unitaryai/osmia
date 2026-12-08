@@ -34,9 +34,26 @@ const (
 	contextDefaultRef = "HEAD"
 )
 
-// contextReposSizeLimit bounds the scratch volume the context repositories
-// are written to, so a large repository cannot fill the node's disk.
+// contextReposSizeLimit is the size limit of the scratch volume the context
+// repositories are written to. It is an eviction threshold, not a hard
+// limit: the kubelet evicts the pod once it sees the volume above it, so a
+// clone may write past it for a while, but a large repository cannot keep
+// filling the node's disk.
 var contextReposSizeLimit = resource.MustParse("1Gi")
+
+// contextCloneResources are the requests and limits of each clone init
+// container, so the pod is admitted in a namespace whose ResourceQuota
+// requires them even without a LimitRange to supply defaults.
+var contextCloneResources = corev1.ResourceRequirements{
+	Requests: corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("100m"),
+		corev1.ResourceMemory: resource.MustParse("128Mi"),
+	},
+	Limits: corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("1"),
+		corev1.ResourceMemory: resource.MustParse("512Mi"),
+	},
+}
 
 // contextCredentialHelper is a git credential helper that answers with the
 // user name and token from the environment, so the token is never written
@@ -60,7 +77,9 @@ const contextCredentialConfig = `credential.https://${` + contextCloneHostEnv + 
 // settings on to the fetches it starts itself. Its arguments are the
 // repository URL, the ref, the directory and one sparse-checkout pattern
 // per path. They are passed as arguments, never put into the script, so no
-// value from a request is ever parsed by the shell.
+// value from a request is ever parsed by the shell. The ref is fetched as
+// the refspec "<ref>:", which stores nothing but FETCH_HEAD, so that git
+// never reads it as a keyword: a bare "tag" would ask for a tag name.
 const contextCloneScript = `set -eu
 url=$1 ref=$2 dest=$3
 shift 3
@@ -72,7 +91,7 @@ fi
 git init -q "$dest"
 cd "$dest"
 printf '%s\n' "$@" | git sparse-checkout set --no-cone --stdin
-remote_git fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref"
+remote_git fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref:"
 remote_git checkout -q FETCH_HEAD
 rm -rf .git
 `
@@ -172,6 +191,7 @@ func contextCloneContainer(index int, repo engine.ContextRepo, dir string, mount
 			Name:      contextReposVolumeName,
 			MountPath: ContextReposMountPath,
 		}},
+		Resources:       *contextCloneResources.DeepCopy(),
 		SecurityContext: restrictedSecurityContext(),
 	}
 }

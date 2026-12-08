@@ -12,6 +12,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/internal/jobbuilder"
+	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
@@ -144,4 +146,62 @@ func TestReviewTaskRetryKeepsContextRepos(t *testing.T) {
 	require.Len(t, jobs.specs, 2, "the failed attempt must be retried")
 	assert.Equal(t, jobs.specs[0].ContextRepos, jobs.specs[1].ContextRepos)
 	assert.Equal(t, h.engine.tasks[0].ContextRepos, h.engine.tasks[1].ContextRepos)
+}
+
+// TestReviewTaskRetryRechecksContextReposAgainstTheAllowList narrows the
+// allow-list after the first attempt, as a restart with new configuration
+// would, and checks the retry is not started and the run fails.
+func TestReviewTaskRetryRechecksContextReposAgainstTheAllowList(t *testing.T) {
+	jobs := &recordingJobBuilder{}
+	h := newReviewHarness(t, contextReviewConfig(), WithJobBuilder(jobs))
+	fields := h.validReviewFields()
+	fields["context_repos"] = []any{libContextRepo()}
+	tr := h.accepted(h.submit(fields))
+	h.r.mu.Lock()
+	h.r.config.ReviewTasks.AllowedContextRepos = []string{"https://git.example.com/other/*"}
+	h.r.mu.Unlock()
+
+	h.endJob(tr, batchv1.JobFailed)
+	tickAndWait(h.r)
+
+	assert.Len(t, jobs.specs, 1, "the retry must not start with a repository the allow-list no longer names")
+	assert.Equal(t, taskrun.StateFailed, tr.State)
+	assert.Equal(t, "retry could not be started", tr.FailureReason)
+}
+
+// The local Docker builder must keep telling admission it cannot mount
+// context repositories.
+var _ ContextReposSupporter = (*jobbuilder.DockerBuilder)(nil)
+
+// noContextReposJobBuilder is a job builder, like the local Docker one,
+// whose jobs cannot mount context repositories.
+type noContextReposJobBuilder struct {
+	recordingJobBuilder
+}
+
+func (b *noContextReposJobBuilder) SupportsContextRepos() bool { return false }
+
+func TestReviewTaskRejectsContextReposTheJobBuilderCannotMount(t *testing.T) {
+	jobs := &noContextReposJobBuilder{}
+	h := newReviewHarness(t, contextReviewConfig(), WithJobBuilder(jobs))
+	fields := h.validReviewFields()
+	fields["context_repos"] = []any{libContextRepo()}
+
+	rec := h.submit(fields)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Contains(t, resp["error"], "context_repos are not supported")
+	assert.Empty(t, h.engine.tasks, "no run may start")
+	assert.Empty(t, jobs.specs)
+}
+
+func TestReviewTaskWithoutContextReposRunsOnAJobBuilderThatCannotMountThem(t *testing.T) {
+	jobs := &noContextReposJobBuilder{}
+	h := newReviewHarness(t, contextReviewConfig(), WithJobBuilder(jobs))
+
+	h.accepted(h.submit(h.validReviewFields()))
+
+	assert.Len(t, jobs.specs, 1)
 }

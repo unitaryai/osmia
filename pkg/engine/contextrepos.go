@@ -49,7 +49,8 @@ type ContextRepoMounts struct {
 // ContextRepoDir returns the directory, relative to ContextReposMountPath, a
 // context repository is mounted at: its URL's host, lower-cased, and path,
 // without a trailing ".git". It refuses a URL that is not a plain https URL
-// naming a repository, since the directory is built from it.
+// naming a repository, or that has a ".git" segment before its end, since
+// the directory is built from it.
 func ContextRepoDir(repoURL string) (string, error) {
 	u, err := url.Parse(repoURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
@@ -58,6 +59,12 @@ func ContextRepoDir(repoURL string) (string, error) {
 	repoPath := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
 	if repoPath == "" || slices.Contains(strings.Split(repoPath, "/"), "..") {
 		return "", fmt.Errorf("repository URL must name a repository")
+	}
+	// Each clone writes, then deletes, a .git directory in its own
+	// directory, so a repository placed inside another's .git would be
+	// deleted with it.
+	if slices.ContainsFunc(strings.Split(repoPath, "/"), func(s string) bool { return strings.EqualFold(s, ".git") }) {
+		return "", fmt.Errorf("repository URL must not have a .git segment other than a trailing one")
 	}
 	return path.Join(strings.ToLower(u.Host), repoPath), nil
 }

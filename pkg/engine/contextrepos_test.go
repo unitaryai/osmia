@@ -33,6 +33,8 @@ func TestContextRepoDirRefusesURLsItCannotPlace(t *testing.T) {
 		"https://git.example.com/acme/../../etc",
 		"https://user:pass@git.example.com/acme/lib.git",
 		"https://git.example.com/acme/lib?x=1",
+		"https://git.example.com/acme/lib/.git/sub",
+		"https://git.example.com/acme/lib/.GIT/sub",
 	} {
 		t.Run(repoURL, func(t *testing.T) {
 			_, err := ContextRepoDir(repoURL)

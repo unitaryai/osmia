@@ -1,6 +1,7 @@
 package jobbuilder
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -216,6 +218,19 @@ func TestBuildGivesContextCloneContainersARestrictiveSecurityContext(t *testing.
 	}
 }
 
+func TestBuildGivesContextCloneContainersResourceRequestsAndLimits(t *testing.T) {
+	pod := buildPod(t, contextReposSpec())
+
+	clones := filterCloneContainers(pod.InitContainers)
+	require.NotEmpty(t, clones)
+	for _, c := range clones {
+		for _, resource := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+			assert.Contains(t, c.Resources.Requests, resource, "%s needs a %s request for a ResourceQuota", c.Name, resource)
+			assert.Contains(t, c.Resources.Limits, resource, "%s needs a %s limit for a ResourceQuota", c.Name, resource)
+		}
+	}
+}
+
 func TestBuildRefusesContextReposWhenTheAgentAlsoGetsTheCloneSecret(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -415,7 +430,7 @@ func TestContextCloneScriptFetchesOnlyTheAskedForPaths(t *testing.T) {
 	for name, token := range map[string]string{"without a token": "", "with a token": "example-token"} {
 		t.Run(name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "context", "lib")
-			cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone",
+			cmd := gitTestCommand(t, "/bin/sh", "-c", contextCloneScript, "context-clone",
 				"file://"+src, "next", dest, "/docs", "/api/schema.proto")
 			cmd.Env = append(os.Environ(), contextCloneTokenEnv+"="+token, contextCloneUsernameEnv+"=x-access-token",
 				contextCloneHostEnv+"=git.example.com", contextCredentialHelperEnv+"="+contextCredentialHelper)
@@ -428,6 +443,48 @@ func TestContextCloneScriptFetchesOnlyTheAskedForPaths(t *testing.T) {
 			assert.NoFileExists(t, filepath.Join(dest, "api", "other.proto"))
 			assert.NoDirExists(t, filepath.Join(dest, "internal"))
 			assert.NoDirExists(t, filepath.Join(dest, ".git"), "git metadata, including the remote, must not reach the agent")
+		})
+	}
+}
+
+// TestContextCloneScriptFetchesAnyRefNameAndLeavesAbsentPathsOut checks a
+// branch whose name is a git fetch keyword is fetched as a branch, and that
+// a path missing at the ref leaves nothing behind rather than failing.
+func TestContextCloneScriptFetchesAnyRefNameAndLeavesAbsentPathsOut(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGitConfig(t)
+	src := filepath.Join(t.TempDir(), "src")
+	writeFile(t, filepath.Join(src, "docs", "guide.md"), "guide")
+	runGit(t, src, "init", "-q", "-b", "main")
+	runGit(t, src, "add", ".")
+	runGit(t, src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
+	runGit(t, src, "branch", "tag")
+
+	tests := []struct {
+		name    string
+		ref     string
+		path    string
+		present bool
+	}{
+		{name: "branch named tag", ref: "tag", path: "/docs", present: true},
+		{name: "absent path", ref: "main", path: "/missing", present: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "context", "lib")
+			cmd := gitTestCommand(t, "/bin/sh", "-c", contextCloneScript, "context-clone", "file://"+src, tt.ref, dest, tt.path)
+
+			out, err := cmd.CombinedOutput()
+
+			require.NoError(t, err, string(out))
+			if tt.present {
+				assertFileContent(t, filepath.Join(dest, "docs", "guide.md"), "guide")
+			} else {
+				assert.NoDirExists(t, filepath.Join(dest, "docs"))
+			}
+			assert.NoDirExists(t, filepath.Join(dest, ".git"))
 		})
 	}
 }
@@ -447,7 +504,7 @@ func TestContextCredentialConfigAnswersOnlyForTheTokenHost(t *testing.T) {
 	t.Setenv(contextCloneTokenEnv, "example-token")
 	t.Setenv(contextCredentialHelperEnv, contextCredentialHelper)
 	fill := func(host string) (string, error) {
-		cmd := exec.Command("/bin/sh", "-c", `git -c "`+contextCredentialConfig+`" credential fill`)
+		cmd := gitTestCommand(t, "/bin/sh", "-c", `git -c "`+contextCredentialConfig+`" credential fill`)
 		cmd.Stdin = strings.NewReader("protocol=https\nhost=" + host + "\n\n")
 		out, err := cmd.CombinedOutput()
 		return string(out), err
@@ -503,7 +560,7 @@ func TestContextCloneScriptKeepsItsGitSettingsForTheCheckoutFetch(t *testing.T) 
 	runGit(t, src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
 	trace := filepath.Join(t.TempDir(), "trace.json")
 	dest := filepath.Join(t.TempDir(), "context", "lib")
-	cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone", "file://"+src, "main", dest, "/docs")
+	cmd := gitTestCommand(t, "/bin/sh", "-c", contextCloneScript, "context-clone", "file://"+src, "main", dest, "/docs")
 	cmd.Env = append(os.Environ(), contextCloneTokenEnv+"=example-token", contextCloneUsernameEnv+"=x-access-token",
 		contextCloneHostEnv+"=git.example.com", contextCredentialHelperEnv+"="+contextCredentialHelper,
 		"GIT_TRACE2_EVENT="+trace, "GIT_TRACE2_CONFIG_PARAMS=http.followRedirects,credential.*")
@@ -581,7 +638,7 @@ func TestContextCloneScriptRefusesARedirect(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			targetHits.Store(0)
 			dest := filepath.Join(t.TempDir(), "context", "lib")
-			cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone",
+			cmd := gitTestCommand(t, "/bin/sh", "-c", contextCloneScript, "context-clone",
 				srv.URL+"/acme/lib.git", "main", dest, "/docs")
 			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0",
 				contextCloneTokenEnv+"="+token, contextCloneUsernameEnv+"=x-access-token",
@@ -605,7 +662,7 @@ func TestContextCredentialHelperAnswersWithTheTokenFromTheEnvironment(t *testing
 	isolateGitConfig(t)
 	t.Setenv(contextCloneUsernameEnv, "x-access-token")
 	t.Setenv(contextCloneTokenEnv, "example-token")
-	cmd := exec.Command("git", "-c", "credential.helper="+contextCredentialHelper, "credential", "fill")
+	cmd := gitTestCommand(t, "git", "-c", "credential.helper="+contextCredentialHelper, "credential", "fill")
 	cmd.Stdin = strings.NewReader("protocol=https\nhost=git.example.com\n\n")
 
 	out, err := cmd.CombinedOutput()
@@ -629,6 +686,28 @@ func isolateGitConfig(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// Git prefers these to the working directory, so one set in the
+	// invoking shell would point the fixtures and clones at another
+	// repository. t.Setenv restores them after the test.
+	for _, name := range []string{
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
+		"GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_WORK_TREE",
+	} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+}
+
+// gitTestTimeout bounds each command a test runs, so a stalled git or
+// shell fails that test with its output instead of hanging the package.
+const gitTestTimeout = 30 * time.Second
+
+// gitTestCommand returns a command that is killed after gitTestTimeout.
+func gitTestCommand(t *testing.T, name string, args ...string) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), gitTestTimeout)
+	t.Cleanup(cancel)
+	return exec.CommandContext(ctx, name, args...)
 }
 
 func writeFile(t *testing.T, path, content string) {
@@ -639,7 +718,7 @@ func writeFile(t *testing.T, path, content string) {
 
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := gitTestCommand(t, "git", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))

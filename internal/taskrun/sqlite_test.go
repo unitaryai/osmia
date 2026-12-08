@@ -444,6 +444,29 @@ func TestSQLiteStore_LoadsRecordWithoutTicketLabels(t *testing.T) {
 	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
 }
 
+func TestClaimKeepsLegacyRunActiveDuringContinuationApproval(t *testing.T) {
+	stores := map[string]func(*testing.T) TaskRunStore{
+		"memory": func(*testing.T) TaskRunStore { return NewMemoryStore() },
+		"sqlite": func(t *testing.T) TaskRunStore { return newTestSQLiteStore(t, ":memory:") },
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store := open(t)
+			held := New("held", "held", "42", "claude-code")
+			held.State, held.ApprovalGateType = StateNeedsHuman, "continuation"
+			held.JobName, held.ConcurrencyKey = "earlier-job", "shared"
+			require.NoError(t, store.Save(ctx, held))
+
+			waiting := New("waiting", "waiting", "43", "claude-code")
+			waiting.ConcurrencyKey = "shared"
+			claimed, err := store.Claim(ctx, waiting, 2)
+			require.NoError(t, err)
+			assert.False(t, claimed, "continuation approval must keep the recovered key reserved")
+		})
+	}
+}
+
 func TestSQLiteClaimIgnoresSupersededRunningRows(t *testing.T) {
 	for _, ticketID := range []string{"original-story", "another-story"} {
 		t.Run(ticketID, func(t *testing.T) {

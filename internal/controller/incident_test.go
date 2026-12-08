@@ -9,9 +9,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -101,6 +104,41 @@ func incidentTestConfig() *config.Config {
 			Engine: "claude-code",
 		},
 	}
+}
+
+func TestIncidentRecoverySettlesMissingJobWithoutHandback(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("create", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTimeoutError("create response lost", 0)
+	})
+	store := taskrun.NewMemoryStore()
+	backend := newMockTicketing(nil)
+	start := func() *Reconciler {
+		return NewReconciler(incidentTestConfig(), testLogger(), WithK8sClient(client),
+			WithNamespace("test-ns"), WithTaskRunStore(store), WithTicketing(backend),
+			WithJobBuilder(&mockJobBuilder{}), WithEngine(&recordingEngine{name: "claude-code"}))
+	}
+	evt := incidentTestEvent("01HZ7SBAB75D1ZSVMD8Z9CP80G")
+	r := start()
+	r.jobsRecovered.Store(true)
+	require.Error(t, r.AdmitIncidentEvent(ctx, evt))
+	runs, err := store.ListByTicketID(ctx, evt.Incident.ID)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	run := runs[0]
+	require.NotEmpty(t, run.PendingJobName)
+	run.JobCreateDeadline = time.Now().Add(-time.Hour)
+	require.NoError(t, store.Save(ctx, run))
+
+	restarted := start()
+	require.True(t, restarted.restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateFailed, saved.State)
+	assert.False(t, saved.PendingMissingJobReport)
+	assert.False(t, restarted.recoverClaims.Load())
+	assert.Empty(t, backend.markedFailed)
 }
 
 func TestProcessIncidentEvent(t *testing.T) {

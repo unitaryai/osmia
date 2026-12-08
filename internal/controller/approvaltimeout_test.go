@@ -87,6 +87,39 @@ func TestUnansweredPreMergeApprovalReleasesActiveJob(t *testing.T) {
 	assert.InDelta(t, before-1, testutil.ToFloat64(metrics.ActiveJobs), 0)
 }
 
+type approvalSaveDeadlineStore struct {
+	*taskrun.MemoryStore
+	firstDeadline time.Time
+	attempts      int
+}
+
+func (s *approvalSaveDeadlineStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	s.attempts++
+	if s.attempts == 1 {
+		s.firstDeadline, _ = ctx.Deadline()
+		return context.DeadlineExceeded
+	}
+	return s.MemoryStore.Save(ctx, tr)
+}
+
+func TestUnansweredApprovalBoundsAndRetriesTerminalSave(t *testing.T) {
+	ctx := t.Context()
+	tr := taskrun.New("tr-approval", "approval", "42", "claude-code")
+	require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+	store := &approvalSaveDeadlineStore{MemoryStore: taskrun.NewMemoryStore()}
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store))
+	r.approvalCleanupTimeout = time.Second
+
+	started := time.Now()
+	r.failUnansweredApproval(ctx, tr, "timed out")
+	assert.False(t, store.firstDeadline.Before(started), "the terminal save needs its own deadline")
+	assert.False(t, store.firstDeadline.After(time.Now().Add(time.Second)))
+	require.NoError(t, r.retryTerminalSaves(ctx))
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateFailed, saved.State)
+}
+
 // hangingApprovalBackend never finishes cancelling, like a Slack request that
 // never gets a response, until its context ends.
 type hangingApprovalBackend struct {

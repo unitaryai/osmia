@@ -167,7 +167,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
 			  AND json_extract(content_json, '$.shadow') IS NOT 1
 			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1
-			       OR (json_extract(content_json, '$.review_pr_url') != '' AND job_name != ''))
+			       OR (job_name != '' AND (state = 'NeedsHuman' OR json_extract(content_json, '$.review_pr_url') != '')))
 			  AND (NULLIF(json_extract(content_json, '$.tournament_id'), '') IS NOT NULL OR id = (
 				SELECT latest.id FROM task_runs AS latest
 				WHERE latest.idempotency_key = run.idempotency_key

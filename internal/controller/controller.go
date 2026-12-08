@@ -92,8 +92,9 @@ type Reconciler struct {
 	reviewRestorePending          bool
 	reviewRestorePRs              map[string]struct{}
 
-	terminalMu    sync.Mutex
-	terminalSaves map[string]taskrun.TaskRun
+	terminalMu       sync.Mutex
+	terminalSaves    map[string]taskrun.TaskRun
+	ticketProgressMu sync.Mutex
 
 	mu                    sync.RWMutex
 	taskRuns              map[string]*taskrun.TaskRun // keyed by idempotency key
@@ -1096,8 +1097,13 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 }
 
 func (r *Reconciler) markStoryInProgress(ctx context.Context, tr *taskrun.TaskRun) {
-	if err := r.markRunInProgress(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to mark ticket in progress", "ticket_id", tr.TicketID, "error", err)
+	r.ticketProgressMu.Lock()
+	defer r.ticketProgressMu.Unlock()
+	r.mu.RLock()
+	terminal := tr.IsTerminal()
+	r.mu.RUnlock()
+	if pending, commentPending := r.updateStoryProgress(ctx, tr, terminal); pending || commentPending {
+		r.saveStoryProgress(ctx, tr, pending, commentPending)
 	}
 }
 
@@ -1164,7 +1170,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	running := make([]*taskrun.TaskRun, 0)
 	for _, tr := range r.taskRuns {
 		if (tr.State == taskrun.StateRunning && tr.JobName != "") || tr.PendingJobName != "" ||
-			(tr.PendingMarkInProgress && !tr.IsTerminal()) {
+			tr.PendingStartComment || (tr.PendingMarkInProgress && !tr.IsTerminal()) {
 			running = append(running, tr)
 		}
 	}
@@ -1174,6 +1180,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 		r.mu.RLock()
 		pending := tr.PendingJobName
 		checkJob := tr.State == taskrun.StateRunning
+		retryProgress := tr.PendingMarkInProgress || tr.PendingStartComment
 		r.mu.RUnlock()
 		if pending != "" {
 			r.checkUnconfirmedJob(ctx, tr, pending)
@@ -1182,7 +1189,9 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 		if checkJob {
 			r.checkJobStatus(ctx, tr)
 		}
-		r.retryMarkInProgress(ctx, tr)
+		if retryProgress {
+			r.retryMarkInProgress(ctx, tr)
+		}
 	}
 }
 
@@ -1838,7 +1847,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	defer r.cleanupHeartbeat(tr.ID)
 	r.terminalMu.Lock()
 	err := r.saveTerminalRunLocked(ctx, tr)
-	if err != nil && !tr.Shadow && r.ticketing != nil && r.hasTicketLifecycle(tr) {
+	if err != nil && !tr.Shadow && r.ticketing != nil && r.hasRecoveryHandback(tr) {
 		pending := r.terminalSaves[tr.ID]
 		pending.PendingMissingJobReport = true
 		r.terminalSaves[tr.ID] = pending
@@ -3182,7 +3191,10 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, threadRef s
 	cleanupCtx := context.WithoutCancel(ctx)
 	timeout := r.approvalCleanupTimeoutOrDefault()
 	ticketCtx, cancel := context.WithTimeout(cleanupCtx, timeout)
+	// Finish an in-flight progress write before handing back the story.
+	r.ticketProgressMu.Lock()
 	markErr := r.ticketing.MarkFailed(ticketCtx, ticketID, reason.full())
+	r.ticketProgressMu.Unlock()
 	cancel()
 	if markErr != nil {
 		r.logger.ErrorContext(ctx, "failed to mark ticket failed", "ticket_id", ticketID, "error", markErr)

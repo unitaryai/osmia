@@ -117,7 +117,7 @@ func (m *MemoryStore) canClaimLocked(tr *TaskRun, maxActive int) bool {
 		if existing.ID == tr.ID || existing.Shadow || existing.IsTerminal() ||
 			(existing.TournamentID == "" && latest[existing.IdempotencyKey].ID != existing.ID) ||
 			((existing.State == StateQueued || existing.State == StateNeedsHuman) &&
-				!existing.Claimed && (existing.ReviewPRURL == "" || existing.JobName == "")) {
+				!existing.Claimed && (existing.JobName == "" || (existing.State != StateNeedsHuman && existing.ReviewPRURL == ""))) {
 			continue
 		}
 		if sameClaimScope(&existing, tr) ||

@@ -26,6 +26,7 @@ import (
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
 
 func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
@@ -741,6 +742,65 @@ func TestTerminalSaveRetryDeliversFailureWithoutRestart(t *testing.T) {
 			} else {
 				assert.Empty(t, backend.markedFailed)
 			}
+			require.Len(t, receiver.received(), 1)
+			assert.Equal(t, callback.StatusFailed, receiver.onlyCallback().payload.Status)
+		})
+	}
+}
+
+func TestTerminalSaveRetryHandsBackOnlyTheReviewFollowUp(t *testing.T) {
+	run := runningCallbackRun("")
+	run.TicketID, run.ParentTicketID, run.ReviewPRURL = "42-review-follow-up", "42", releaseRequest
+	store := &terminalSaveFailure{MemoryStore: taskrun.NewMemoryStore(), fail: true}
+	backend := newMockTicketing(nil)
+	r := callbackReconciler(run, finishedJob(batchv1.JobFailed, "", ""),
+		WithTaskRunStore(store), WithTicketing(backend))
+
+	tickAndWait(r)
+	require.Equal(t, run.ID, store.id)
+	require.Empty(t, backend.markedFailed)
+	tickAndWait(r)
+
+	assert.Equal(t, []string{run.TicketID}, backend.markedFailed)
+}
+
+func TestTerminalSaveRetryDeliversFailureAfterPermanentHandbackError(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		backend ticketing.Backend
+	}{
+		{"forbidden", &missingJobReportBackend{
+			mockTicketing: newMockTicketing(nil), err: ticketing.HTTPStatusError(http.StatusForbidden),
+		}},
+		{"invalid story ID", shortcut.NewShortcutBackend("", 0, testLogger())},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			receiver := newCallbackReceiver(t, http.StatusNoContent)
+			run := runningCallbackRun(receiver.url())
+			store := &terminalSaveFailure{MemoryStore: taskrun.NewMemoryStore(), fail: true}
+			handler := testCallbackHandler(callbackSecret)
+			r := callbackReconciler(run, finishedJob(batchv1.JobFailed, "", ""),
+				WithTaskRunStore(store), WithTicketing(tt.backend), WithCallbackHandler(handler))
+			r.checkRunningJobs(ctx)
+			require.Equal(t, run.ID, store.id)
+			require.NoError(t, r.retryTerminalSaves(ctx))
+			saved, err := store.Get(ctx, run.ID)
+			require.NoError(t, err)
+			require.True(t, saved.PendingMissingJobReport)
+
+			restarted := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store),
+				WithK8sClient(fake.NewSimpleClientset()), WithTicketing(tt.backend), WithCallbackHandler(handler))
+			require.True(t, restarted.restoreRunningJobs(ctx))
+			restarted.runCallbacks(ctx)
+			restarted.waitForCallbacks()
+			restarted.runCallbacks(ctx)
+			restarted.waitForCallbacks()
+
+			saved, err = store.Get(ctx, run.ID)
+			require.NoError(t, err)
+			assert.False(t, saved.PendingMissingJobReport)
+			assert.False(t, restarted.recoverClaims.Load())
 			require.Len(t, receiver.received(), 1)
 			assert.Equal(t, callback.StatusFailed, receiver.onlyCallback().payload.Status)
 		})

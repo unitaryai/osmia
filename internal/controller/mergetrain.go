@@ -24,14 +24,14 @@ func (r *Reconciler) reconcileMergeReleaseTrain(ctx context.Context, destination
 			if len(train.queued) == 0 {
 				return nil, nil, nil
 			}
-			comments, duplicates = train.closeSuperseded()
-			if train.inFlight || train.newest == nil {
-				return comments, nil, nil
-			}
 			origin := train.newest
-			if origin.ConcurrencyKey == "" && r.config.Concurrency.KeyFrom != nil && useCaseFor(origin) == usecase.NameTicketing {
+			if origin != nil && origin.ConcurrencyKey == "" && r.config.Concurrency.KeyFrom != nil && useCaseFor(origin) == usecase.NameTicketing {
 				unkeyed = origin
 				return nil, nil, errReleaseOriginNeedsKey
+			}
+			comments, duplicates = train.closeSuperseded()
+			if train.inFlight || origin == nil {
+				return comments, nil, nil
 			}
 			var claimErr error
 			claim, claimErr = r.newMergeReleaseClaim(origin, observedReleaseKey(origin))
@@ -48,6 +48,20 @@ func (r *Reconciler) reconcileMergeReleaseTrain(ctx context.Context, destination
 		}
 		// Fetch the story outside the store transaction, then recheck the train.
 		origin, err := r.backfillStoredConcurrencyKey(ctx, unkeyed)
+		if isPermanentTicketError(err) {
+			r.logger.WarnContext(ctx, "could not resolve concurrency key for merge release", "task_run_id", unkeyed.ID, "error", err)
+			_, err := r.taskRunStore.UpdateIfState(ctx, unkeyed.ID, unkeyed.State, func(run *taskrun.TaskRun) (bool, error) {
+				if run.ConcurrencyKey != "" || run.MergeReleaseWatch != taskrun.MergeReleasePending {
+					return false, nil
+				}
+				run.MergeReleaseWatch = taskrun.MergeReleaseClosed
+				return true, nil
+			})
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil || origin.ConcurrencyKey == "" {
 			return err
 		}

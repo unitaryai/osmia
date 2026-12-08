@@ -364,6 +364,8 @@ func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
 }
 
 func (b *ShortcutBackend) resolveCustomField(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	body, err := b.doGet(ctx, b.baseURL+"/custom-fields")
 	if err != nil {
 		return fmt.Errorf("listing Shortcut custom fields: %w", err)
@@ -859,9 +861,9 @@ func findDoneStateInWorkflow(wf *scWorkflow) (int64, error) {
 	return 0, fmt.Errorf("no done-type state found in workflow %q", wf.Name)
 }
 
-// resolveInProgressStateName returns the destination for the current trigger
-// state and reports whether the story is already at a configured destination.
-func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string) (string, bool, error) {
+// resolveInProgressStateName returns the destination and reports whether the
+// story should keep its current state.
+func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string, requireTrigger bool) (string, bool, error) {
 	if len(b.workflowMappings) == 0 {
 		return b.inProgressStateName, false, nil
 	}
@@ -873,6 +875,9 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 
 	if index, ok := b.triggerMappingByStateID[story.WorkflowStateID]; ok {
 		return b.workflowMappings[index].InProgressState, false, nil
+	}
+	if requireTrigger {
+		return "", true, nil
 	}
 	for _, wf := range b.workflows {
 		for _, state := range wf.States {
@@ -910,7 +915,7 @@ func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) e
 			slog.String("error", err.Error()),
 		)
 	}
-	return b.moveStoryInProgress(ctx, ticketID)
+	return b.moveStoryInProgress(ctx, ticketID, false)
 }
 
 // MarkRunInProgress checks for an existing task-run start comment before updating the story.
@@ -919,7 +924,10 @@ func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskR
 		return b.MarkInProgress(ctx, ticketID)
 	}
 	commentErr := b.RetryRunStartComment(ctx, ticketID, taskRunID)
-	if err := b.moveStoryInProgress(ctx, ticketID); err != nil {
+	if err := b.moveStoryInProgress(ctx, ticketID, true); err != nil {
+		if commentErr != nil {
+			return errors.Join(commentErr, fmt.Errorf("%w: %w", ticketing.ErrRunStatusPending, err))
+		}
 		return err
 	}
 	return commentErr
@@ -986,13 +994,13 @@ func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, er
 	return b.tokenMemberID, nil
 }
 
-func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string) error {
+func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string, requireTrigger bool) error {
 	// Determine which in-progress state name to use for this story.
-	inProgressStateName, alreadyMoved, err := b.resolveInProgressStateName(ctx, ticketID)
+	inProgressStateName, skipMove, err := b.resolveInProgressStateName(ctx, ticketID, requireTrigger)
 	if err != nil {
 		return fmt.Errorf("resolving in-progress state for story %s: %w", ticketID, err)
 	}
-	if alreadyMoved {
+	if skipMove {
 		return nil
 	}
 
@@ -1067,7 +1075,7 @@ func (b *ShortcutBackend) MarkComplete(ctx context.Context, ticketID string, res
 func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reason string) error {
 	storyID, err := strconv.ParseInt(ticketID, 10, 64)
 	if err != nil || storyID <= 0 {
-		return fmt.Errorf("invalid Shortcut story ID %q", ticketID)
+		return fmt.Errorf("%w: Shortcut story ID %q", ticketing.ErrInvalidTicketID, ticketID)
 	}
 	if err := b.updateFailedStory(ctx, storyID); err != nil {
 		return err

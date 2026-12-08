@@ -209,7 +209,17 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason s
 		r.mu.Unlock()
 		return
 	}
+	key := target.IdempotencyKey
+	if r.repoURLHandbacks == nil {
+		r.repoURLHandbacks = make(map[string]struct{})
+	}
+	r.repoURLHandbacks[key] = struct{}{}
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.repoURLHandbacks, key)
+		r.mu.Unlock()
+	}()
 
 	if r.taskRunStore != nil {
 		if err := r.saveFailedRun(ctx, target); err != nil {

@@ -255,6 +255,12 @@ func (c *Config) Validate() error {
 		return errs.ToAggregate()
 	}
 
+	if name := c.Execution.ServiceAccountName; name != "" {
+		if msgs := apivalidation.ValidateServiceAccountName(name, false); len(msgs) > 0 {
+			return field.Invalid(field.NewPath("execution", "service_account_name"), name, strings.Join(msgs, "; "))
+		}
+	}
+
 	if err := validateNonNegativeFloat("guardrails.max_job_duration_minutes", float64(c.GuardRails.MaxJobDurationMinutes)); err != nil {
 		return err
 	}

@@ -936,7 +936,12 @@ func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskR
 // RetryRunStartComment ensures the run has a start comment without moving the story.
 func (b *ShortcutBackend) RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error {
 	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
-		// A comment endpoint's 404 does not mean the story is gone.
+		if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
+			if _, storyErr := b.fetchStory(ctx, ticketID); errors.Is(storyErr, ticketing.HTTPStatusError(http.StatusNotFound)) {
+				return storyErr
+			}
+		}
+		// Only a 404 from the story endpoint makes the comment unnecessary.
 		return fmt.Errorf("%w on story %s: %v", ticketing.ErrRunStartCommentPending, ticketID, err)
 	}
 	return nil
@@ -944,28 +949,36 @@ func (b *ShortcutBackend) RetryRunStartComment(ctx context.Context, ticketID, ta
 
 func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {
 	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(taskRunID)))
+	exists, err := b.hasStoryComment(ctx, ticketID, marker)
+	if err != nil || exists {
+		return err
+	}
+	return b.AddComment(ctx, ticketID, startComment+"\n\n"+marker)
+}
+
+func (b *ShortcutBackend) hasStoryComment(ctx context.Context, ticketID, marker string) (bool, error) {
 	endpoint := fmt.Sprintf("%s/stories/%s/comments", b.baseURL, url.PathEscape(ticketID))
 	body, err := b.doGet(ctx, endpoint)
 	if err != nil {
-		return fmt.Errorf("listing story comments: %w", err)
+		return false, fmt.Errorf("listing story comments: %w", err)
 	}
 	var comments []struct {
 		AuthorID string `json:"author_id"`
 		Text     string `json:"text"`
 	}
 	if err := json.Unmarshal(body, &comments); err != nil {
-		return fmt.Errorf("decoding story comments: %w", err)
+		return false, fmt.Errorf("decoding story comments: %w", err)
 	}
 	memberID, err := b.authenticatedMemberID(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, existing := range comments {
 		if existing.AuthorID == memberID && slices.Contains(strings.Split(existing.Text, "\n"), marker) {
-			return nil
+			return true, nil
 		}
 	}
-	return b.AddComment(ctx, ticketID, startComment+"\n\n"+marker)
+	return false, nil
 }
 
 func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, error) {
@@ -1073,14 +1086,32 @@ func (b *ShortcutBackend) MarkComplete(ctx context.Context, ticketID string, res
 
 // MarkFailed labels the story, applies any configured handback, and posts the failure reason.
 func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reason string) error {
+	return b.markFailed(ctx, ticketID, reason, "")
+}
+
+// MarkRunFailed records a failure once for the given task run.
+func (b *ShortcutBackend) MarkRunFailed(ctx context.Context, ticketID, taskRunID, reason string) error {
+	marker := fmt.Sprintf("<!-- osmia-failure:%x -->", sha256.Sum256([]byte(taskRunID)))
+	return b.markFailed(ctx, ticketID, reason, marker)
+}
+
+func (b *ShortcutBackend) markFailed(ctx context.Context, ticketID, reason, marker string) error {
 	storyID, err := strconv.ParseInt(ticketID, 10, 64)
 	if err != nil || storyID <= 0 {
 		return fmt.Errorf("%w: Shortcut story ID %q", ticketing.ErrInvalidTicketID, ticketID)
 	}
+	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
+	if marker != "" {
+		exists, err := b.hasStoryComment(ctx, ticketID, marker)
+		if err != nil || exists {
+			return err
+		}
+		comment += "\n\n" + marker
+	}
 	if err := b.updateFailedStory(ctx, storyID); err != nil {
 		return err
 	}
-	return b.AddComment(ctx, ticketID, fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason))
+	return b.AddComment(ctx, ticketID, comment)
 }
 
 func (b *ShortcutBackend) handbackEnabled() bool {

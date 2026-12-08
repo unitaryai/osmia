@@ -38,7 +38,6 @@ import (
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/webhook"
-	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
@@ -1760,57 +1759,230 @@ func TestNormalLaunchRetainsPendingStartComment(t *testing.T) {
 	assert.Equal(t, []string{story.ID}, backend.markedProgress)
 }
 
-type blockedProgressBackend struct {
-	*mockTicketing
-	entered, release, completed chan struct{}
+type interruptedProgressSaveStore struct {
+	*taskrun.MemoryStore
+	interrupt bool
 }
 
-func (b *blockedProgressBackend) MarkRunInProgress(ctx context.Context, _, _ string) error {
-	close(b.entered)
-	select {
-	case <-b.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+func (s *interruptedProgressSaveStore) UpdateIfState(ctx context.Context, id string, state taskrun.State, update func(*taskrun.TaskRun) (bool, error)) (*taskrun.TaskRun, error) {
+	if s.interrupt {
+		return nil, context.Canceled
+	}
+	return s.MemoryStore.UpdateIfState(ctx, id, state, update)
+}
+
+func TestLaunchPersistsTicketProgressBeforeFirstWrite(t *testing.T) {
+	for name, gate := range map[string]string{"normal": "", "after approval": "pre_start"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &interruptedProgressSaveStore{MemoryStore: taskrun.NewMemoryStore(), interrupt: true}
+			client := fake.NewSimpleClientset()
+			backend := &recoveringStartComment{mockTicketing: newMockTicketing(nil)}
+			cfg := testConfig()
+			if gate != "" {
+				cfg.GuardRails.ApprovalGates = []string{gate}
+			}
+			start := func() *Reconciler {
+				return NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+					WithK8sClient(client), WithNamespace(recoveryNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)),
+					WithEngine(&mockEngine{name: "claude-code"}))
+			}
+			story := ticketing.Ticket{ID: "42", RepoURL: "https://github.com/acme/widgets"}
+			r := start()
+			require.NoError(t, r.ProcessTicket(ctx, story))
+			if gate != "" {
+				waiting, ok := r.GetTaskRun(story.ID + "-1")
+				require.True(t, ok)
+				require.NoError(t, r.ResolveApproval(ctx, waiting.ID, true, "reviewer"))
+			}
+			runs, err := store.ListByTicketID(ctx, story.ID)
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			require.Equal(t, taskrun.StateRunning, runs[0].State)
+			assert.True(t, runs[0].PendingMarkInProgress)
+			assert.True(t, runs[0].PendingStartComment)
+
+			store.interrupt = false
+			restarted := start()
+			require.True(t, restarted.restoreRunningJobs(ctx))
+			restarted.checkRunningJobs(ctx)
+			restarted.checkRunningJobs(ctx)
+			saved, err := store.Get(ctx, runs[0].ID)
+			require.NoError(t, err)
+			assert.False(t, saved.PendingMarkInProgress)
+			assert.False(t, saved.PendingStartComment)
+			assert.Equal(t, 1, backend.commentAttempts)
+		})
 	}
 }
 
-func (b *blockedProgressBackend) MarkComplete(context.Context, string, engine.TaskResult) error {
-	close(b.completed)
+func TestRecoveryClearsPendingCommentWhenShortcutStoryIsDeleted(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	run := runningRun("deleted-story", "42", "finished", time.Now())
+	run.TicketID, run.State, run.PendingStartComment = "42", taskrun.StateSucceeded, true
+	require.NoError(t, store.Save(ctx, run))
+	for _, deleted := range []bool{false, true} {
+		transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+			status, body := http.StatusNotFound, "{}"
+			switch req.Method + " " + req.URL.Path {
+			case "GET /stories/42/comments":
+			case "GET /stories/42":
+				if !deleted {
+					status, body = http.StatusOK, `{"id":42}`
+				}
+			default:
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		backend := shortcut.NewShortcutBackend("test-token", 0, testLogger(), shortcut.WithBaseURL("http://shortcut.invalid"),
+			shortcut.WithHTTPClient(&http.Client{Transport: transport}))
+		r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+			WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+		require.True(t, r.restoreRunningJobs(ctx))
+		saved, err := store.Get(ctx, run.ID)
+		require.NoError(t, err)
+		assert.Equal(t, !deleted, saved.PendingStartComment)
+		assert.Equal(t, !deleted, r.recoverClaims.Load())
+	}
+}
+
+type missingJobReportSaveStore struct {
+	*taskrun.MemoryStore
+	interrupt bool
+}
+
+func (s *missingJobReportSaveStore) Save(ctx context.Context, run *taskrun.TaskRun) error {
+	if s.interrupt && !run.PendingMissingJobReport {
+		return context.Canceled
+	}
+	return s.MemoryStore.Save(ctx, run)
+}
+
+type missingJobNotifier struct {
+	spyNotifier
+	err error
+}
+
+func (n *missingJobNotifier) UpdateMessage(ctx context.Context, ref, message string) error {
+	if n.err != nil {
+		return n.err
+	}
+	return n.spyNotifier.UpdateMessage(ctx, ref, message)
+}
+
+func TestMissingJobReportSurvivesRestartWithoutDuplicateComment(t *testing.T) {
+	ctx := t.Context()
+	store := &missingJobReportSaveStore{MemoryStore: taskrun.NewMemoryStore(), interrupt: true}
+	run := runningRun("missing-job", "42", "gone", time.Now())
+	run.TicketID, run.State, run.PendingMissingJobReport = "42", taskrun.StateFailed, true
+	run.NotificationThreadRef, run.FailureReason = "thread-ref", "job gone"
+	require.NoError(t, store.Save(ctx, run))
+	var comments []map[string]string
+	transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, "{}"
+		switch req.Method + " " + req.URL.Path {
+		case "PUT /stories/bulk":
+		case "GET /member":
+			body = `{"id":"osmia"}`
+		case "GET /stories/42/comments":
+			encoded, err := json.Marshal(comments)
+			require.NoError(t, err)
+			body = string(encoded)
+		case "POST /stories/42/comments":
+			var comment map[string]string
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&comment))
+			comment["author_id"] = "osmia"
+			comments = append(comments, comment)
+			status = http.StatusCreated
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	backend := shortcut.NewShortcutBackend("test-token", 0, testLogger(), shortcut.WithBaseURL("http://shortcut.invalid"),
+		shortcut.WithHTTPClient(&http.Client{Transport: transport}))
+	notifier := &missingJobNotifier{err: errors.New("notification unavailable")}
+	recover := func() {
+		r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+			WithNotifier(notifier), WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+		require.True(t, r.restoreRunningJobs(ctx))
+	}
+	recover()
+	require.Len(t, comments, 1)
+
+	store.interrupt = false
+	recover()
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.PendingMissingJobReport)
+	assert.Len(t, comments, 1)
+
+	notifier.err = nil
+	store.interrupt = true
+	recover()
+	assert.Equal(t, []string{"❌ *Osmia failed:* 42"}, notifier.updates)
+	store.interrupt = false
+	recover()
+	saved, err = store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.PendingMissingJobReport)
+	assert.Len(t, comments, 1)
+}
+
+type progressLockBackend struct {
+	*mockTicketing
+	checkLock func()
+}
+
+func (b *progressLockBackend) MarkRunInProgress(context.Context, string, string) error {
+	b.checkLock()
 	return nil
+}
+
+type approvalLockStore struct {
+	*taskrun.MemoryStore
+	checkLock func()
+}
+
+func (s *approvalLockStore) SaveIfState(ctx context.Context, run *taskrun.TaskRun, state taskrun.State) (bool, error) {
+	if run.State == taskrun.StateSucceeded {
+		s.checkLock()
+	}
+	return s.MemoryStore.SaveIfState(ctx, run, state)
 }
 
 func TestProgressRetryFinishesBeforeApprovalCompletesStory(t *testing.T) {
 	ctx := t.Context()
-	store := taskrun.NewMemoryStore()
+	store := &approvalLockStore{MemoryStore: taskrun.NewMemoryStore()}
 	tr := runningRun("tr-approval", "approval", "job", time.Now())
 	require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
 	tr.ApprovalGateType = "pre_merge"
 	tr.PendingMarkInProgress = true
+	tr.CurrentEngine = "command"
 	require.NoError(t, store.Save(ctx, tr))
-	backend := &blockedProgressBackend{newMockTicketing(nil), make(chan struct{}), make(chan struct{}), make(chan struct{})}
-	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend))
+	backend := &progressLockBackend{mockTicketing: newMockTicketing(nil)}
+	cfg := testConfig()
+	cfg.MergeRelease.Enabled = true
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithTicketing(backend))
 	r.taskRuns[tr.IdempotencyKey] = tr
-	retried := make(chan struct{})
-	go func() {
-		r.checkRunningJobs(ctx)
-		close(retried)
-	}()
-	select {
-	case <-backend.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("progress retry did not start")
+
+	// Both writes must hold the same mutex. Probe it inside each write
+	// so a goroutine scheduling delay cannot hide a missing lock.
+	var writes []string
+	checkLock := func(write string) {
+		writes = append(writes, write)
+		if r.ticketProgressMu.TryLock() {
+			r.ticketProgressMu.Unlock()
+			t.Errorf("%s ran without holding the ticket progress mutex", write)
+		}
 	}
-	approved := make(chan error, 1)
-	go func() { approved <- r.ResolveApproval(ctx, tr.ID, true, "reviewer") }()
-	select {
-	case <-backend.completed:
-		t.Error("approval completed the story while a progress write was in flight")
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(backend.release)
-	<-retried
-	require.NoError(t, <-approved)
+	backend.checkLock = func() { checkLock("progress update") }
+	store.checkLock = func() { checkLock("approval save") }
+	r.checkRunningJobs(ctx)
+	require.NoError(t, r.ResolveApproval(ctx, tr.ID, true, "reviewer"))
+	assert.Equal(t, []string{"progress update", "approval save"}, writes)
 	saved, err := store.Get(ctx, tr.ID)
 	require.NoError(t, err)
 	assert.Equal(t, taskrun.StateSucceeded, saved.State)

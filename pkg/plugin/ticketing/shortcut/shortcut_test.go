@@ -838,6 +838,8 @@ func TestShortcutBackend_MarkRunInProgress_CommentListFailureIsRetryable(t *test
 				switch r.Method + " " + r.URL.Path {
 				case "GET /stories/42/comments":
 					w.WriteHeader(status)
+				case "GET /stories/42":
+					_, _ = w.Write([]byte(`{"id":42}`))
 				case "GET /member":
 					_, _ = w.Write([]byte(`{"id":"osmia"}`))
 				case "POST /stories/42/labels":

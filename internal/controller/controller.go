@@ -1079,7 +1079,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 					)
 				}
 			} else {
-				r.markStoryInProgress(ctx, tr)
+				r.retryMarkInProgress(ctx, tr)
 			}
 		},
 		LogMessage: "job created",
@@ -1096,15 +1096,9 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	return err
 }
 
-func (r *Reconciler) markStoryInProgress(ctx context.Context, tr *taskrun.TaskRun) {
-	r.ticketProgressMu.Lock()
-	defer r.ticketProgressMu.Unlock()
-	r.mu.RLock()
-	terminal := tr.IsTerminal()
-	r.mu.RUnlock()
-	if pending, commentPending := r.updateStoryProgress(ctx, tr, terminal); pending || commentPending {
-		r.saveStoryProgress(ctx, tr, pending, commentPending)
-	}
+func (r *Reconciler) queueStoryProgress(tr *taskrun.TaskRun) {
+	tr.PendingMarkInProgress = r.ticketing != nil
+	_, tr.PendingStartComment = r.ticketing.(ticketing.RunStartCommenter)
 }
 
 func (r *Reconciler) markRunInProgress(ctx context.Context, tr *taskrun.TaskRun) error {
@@ -2215,6 +2209,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 
 	r.mu.Lock()
 	tr.JobName = job.Name
+	r.queueStoryProgress(tr)
 
 	// Persist state (includes NotificationThreadRef set above).
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -2229,7 +2224,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
 
-	r.markStoryInProgress(ctx, tr)
+	r.retryMarkInProgress(ctx, tr)
 
 	if r.engineEmitsStream(engineName) {
 		r.startStreamReader(ctx, tr)
@@ -3218,21 +3213,23 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, threadRef s
 	return nil
 }
 
-// updateNotificationStatus updates the original notification message in-place
-// with a brief status line. This keeps the main channel clean — only the
-// original message changes, no new messages are posted.
-func (r *Reconciler) updateNotificationStatus(ctx context.Context, threadRef string, status string) {
+// updateNotificationStatus edits the original message and reports whether
+// every channel succeeded.
+func (r *Reconciler) updateNotificationStatus(ctx context.Context, threadRef string, status string) bool {
 	if threadRef == "" {
-		return
+		return true
 	}
+	updated := true
 	for _, n := range r.notifiers {
 		if err := n.UpdateMessage(ctx, threadRef, status); err != nil {
+			updated = false
 			r.logger.WarnContext(ctx, "failed to update notification status",
 				"channel", n.Name(),
 				"error", err,
 			)
 		}
 	}
+	return updated
 }
 
 // injectThreadRef adds SLACK_THREAD_TS to the engine config's Env map so that

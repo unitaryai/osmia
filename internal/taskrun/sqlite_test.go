@@ -467,6 +467,43 @@ func TestClaimKeepsLegacyRunActiveDuringContinuationApproval(t *testing.T) {
 	}
 }
 
+func TestClaimRecoversLegacyPreMergeApprovalsOneAtATime(t *testing.T) {
+	stores := map[string]func(*testing.T) TaskRunStore{
+		"memory": func(*testing.T) TaskRunStore { return NewMemoryStore() },
+		"sqlite": func(t *testing.T) TaskRunStore { return newTestSQLiteStore(t, ":memory:") },
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store := open(t)
+			first := New("first", "first", "42", "claude-code")
+			second := New("second", "second", "43", "claude-code")
+			for _, run := range []*TaskRun{first, second} {
+				run.State, run.ApprovalGateType = StateNeedsHuman, "pre_merge"
+				run.JobName, run.ConcurrencyKey = run.ID+"-old-job", "shared"
+				require.NoError(t, store.Save(ctx, run))
+			}
+			newRun := New("new", "new", "44", "claude-code")
+			claimed, err := store.Claim(ctx, newRun, 1)
+			require.NoError(t, err)
+			require.False(t, claimed)
+
+			claimed, err = store.Claim(ctx, first, 1)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			claimed, err = store.Claim(ctx, second, 1)
+			require.NoError(t, err)
+			require.False(t, claimed)
+
+			require.NoError(t, first.Transition(StateSucceeded))
+			require.NoError(t, store.Save(ctx, first))
+			claimed, err = store.Claim(ctx, second, 1)
+			require.NoError(t, err)
+			assert.True(t, claimed)
+		})
+	}
+}
+
 func TestSQLiteClaimIgnoresSupersededRunningRows(t *testing.T) {
 	for _, ticketID := range []string{"original-story", "another-story"} {
 		t.Run(ticketID, func(t *testing.T) {

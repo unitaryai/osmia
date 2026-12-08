@@ -160,7 +160,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 
 	// The promoted timestamp has second precision. Read the fractional part
 	// from the JSON to order legacy rows updated in the same second.
-	// Keep legacy continuation holds reserved against new work while allowing
+	// Keep legacy approval holds reserved against new work while allowing
 	// them to reclaim capacity one at a time.
 	result, err := executor.ExecContext(ctx, `
 		WITH active AS (
@@ -169,7 +169,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
 			  AND json_extract(content_json, '$.shadow') IS NOT 1
 			  AND NOT (? = 'NeedsHuman' AND state = 'NeedsHuman'
-			           AND json_extract(content_json, '$.approval_gate_type') IS 'continuation'
+			           AND COALESCE(json_extract(content_json, '$.approval_gate_type'), '') IN ('continuation', 'pre_merge')
 			           AND json_extract(content_json, '$.claimed') IS NOT 1)
 			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1
 			       OR (job_name != '' AND (state = 'NeedsHuman' OR json_extract(content_json, '$.review_pr_url') != '')))

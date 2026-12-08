@@ -62,6 +62,11 @@ type RunStartCommenter interface {
 	RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error
 }
 
+// RunFailureMarker reports a failure idempotently for one task run.
+type RunFailureMarker interface {
+	MarkRunFailed(ctx context.Context, ticketID, taskRunID, reason string) error
+}
+
 // Backend is the interface that ticketing backends must implement.
 // It provides operations for polling, updating, and commenting on tickets.
 type Backend interface {

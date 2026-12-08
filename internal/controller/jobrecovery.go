@@ -395,15 +395,22 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 			continue
 		}
 		ticketID := tr.TicketID
-		var reported bool
 		// A newer claim owns any subsequent status changes for this story.
 		if latest[ticketID] == tr {
-			var err error
-			reported, err = r.reportMissingJob(ctx, ticketID, tr.FailureReason)
+			reported, err := r.reportMissingJob(ctx, tr)
 			if err != nil {
 				r.logger.WarnContext(ctx, "will retry reporting missing job", "ticket_id", ticketID, "error", err)
 				r.recoverClaims.Store(true)
 				continue
+			}
+			if reported && tr.NotificationThreadRef != "" {
+				notifyCtx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+				updated := r.updateNotificationStatus(notifyCtx, tr.NotificationThreadRef, fmt.Sprintf("❌ *Osmia failed:* %s", ticketID))
+				cancel()
+				if !updated {
+					r.recoverClaims.Store(true)
+					continue
+				}
 			}
 		}
 		saved := *tr
@@ -413,19 +420,20 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 			r.recoverClaims.Store(true)
 			continue
 		}
-		if reported && saved.NotificationThreadRef != "" {
-			notifyCtx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
-			r.updateNotificationStatus(notifyCtx, saved.NotificationThreadRef, fmt.Sprintf("❌ *Osmia failed:* %s", ticketID))
-			cancel()
-		}
 		r.queueFailedCallback(&saved)
 	}
 }
 
-func (r *Reconciler) reportMissingJob(ctx context.Context, ticketID, reason string) (bool, error) {
+func (r *Reconciler) reportMissingJob(ctx context.Context, tr *taskrun.TaskRun) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 	defer cancel()
-	err := r.ticketing.MarkFailed(ctx, ticketID, reason)
+	ticketID := tr.TicketID
+	var err error
+	if backend, ok := r.ticketing.(ticketing.RunFailureMarker); ok {
+		err = backend.MarkRunFailed(ctx, ticketID, tr.ID, tr.FailureReason)
+	} else {
+		err = r.ticketing.MarkFailed(ctx, ticketID, tr.FailureReason)
+	}
 	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
 		if fetcher, ok := r.ticketing.(ticketing.TicketFetcher); ok {
 			// A handback can also get a 404 from an endpoint other than the story.

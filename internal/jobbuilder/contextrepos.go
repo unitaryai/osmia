@@ -52,10 +52,13 @@ const contextCredentialConfig = `credential.https://${` + contextCloneHostEnv + 
 
 // contextCloneScript fetches one repository, shallow and sparse, into a
 // directory, then deletes its git metadata so that nothing in the directory
-// names the remote or can fetch from it. Its arguments are the repository
-// URL, the ref, the directory and one sparse-checkout pattern per path.
-// They are passed as arguments, never put into the script, so no value
-// from a request is ever parsed by the shell.
+// names the remote or can fetch from it. Every fetch refuses HTTP
+// redirects (http.followRedirects=false, not git's default of following
+// the first one), so a fetch only ever talks to the host its URL names.
+// Its arguments are the repository URL, the ref, the directory and one
+// sparse-checkout pattern per path. They are passed as arguments, never
+// put into the script, so no value from a request is ever parsed by the
+// shell.
 const contextCloneScript = `set -eu
 url=$1 ref=$2 dest=$3
 shift 3
@@ -63,10 +66,10 @@ git init -q "$dest"
 cd "$dest"
 printf '%s\n' "$@" | git sparse-checkout set --no-cone --stdin
 if [ -n "${OSMIA_CONTEXT_CLONE_TOKEN:-}" ]; then
-  git -c "` + contextCredentialConfig + `" \
+  git -c http.followRedirects=false -c "` + contextCredentialConfig + `" \
     fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref"
 else
-  git fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref"
+  git -c http.followRedirects=false fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref"
 fi
 git checkout -q FETCH_HEAD
 rm -rf .git

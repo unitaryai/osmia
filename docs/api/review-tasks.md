@@ -162,6 +162,9 @@ The token in `review_tasks.context_repo_clone.token_secret` is given only to
 the clone init containers of repositories on
 `review_tasks.context_repo_clone.token_host`, and git in them sends it to
 that host only; repositories on other hosts are fetched without credentials.
+The fetches do not follow HTTP redirects, so `repo_url` must be the
+repository's final, canonical URL: a renamed or moved repository whose old
+URL redirects fails to fetch rather than being followed.
 The agent's container gets no environment variable or volume carrying it. A Job in which any other container,
 including an init container or native sidecar, would get that Secret
 through `env` or `envFrom`, or which has a `secret` or `projected` volume

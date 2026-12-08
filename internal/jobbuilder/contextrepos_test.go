@@ -1,10 +1,13 @@
 package jobbuilder
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -446,6 +449,54 @@ func TestContextCredentialConfigAnswersOnlyForTheTokenHost(t *testing.T) {
 		out, err := fill(host)
 		assert.Error(t, err, "git must not find credentials for %s", host)
 		assert.NotContains(t, out, "example-token", host)
+	}
+}
+
+// TestContextCloneScriptTurnsOffRedirectsOnEveryFetch checks both fetch
+// paths, with and without a token, set http.followRedirects=false.
+func TestContextCloneScriptTurnsOffRedirectsOnEveryFetch(t *testing.T) {
+	fetches := strings.Count(contextCloneScript, " fetch ")
+	require.Equal(t, 2, fetches, "the script has a fetch with and one without a token")
+
+	assert.Equal(t, fetches, strings.Count(contextCloneScript, "git -c http.followRedirects=false "),
+		"every fetch must refuse redirects")
+}
+
+// TestContextCloneScriptRefusesARedirect runs the clone script against a
+// local HTTP server that redirects every request, and checks git fails
+// without ever requesting the redirect's target.
+func TestContextCloneScriptRefusesARedirect(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGitConfig(t)
+	var targetHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/moved/") {
+			targetHits.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		http.Redirect(w, r, "/moved"+r.URL.Path+"?"+r.URL.RawQuery, http.StatusMovedPermanently)
+	}))
+	t.Cleanup(srv.Close)
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	for name, token := range map[string]string{"without a token": "", "with a token": "example-token"} {
+		t.Run(name, func(t *testing.T) {
+			targetHits.Store(0)
+			dest := filepath.Join(t.TempDir(), "context", "lib")
+			cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone",
+				srv.URL+"/acme/lib.git", "main", dest, "/docs")
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0",
+				contextCloneTokenEnv+"="+token, contextCloneUsernameEnv+"=x-access-token",
+				contextCloneHostEnv+"="+host, contextCredentialHelperEnv+"="+contextCredentialHelper)
+
+			out, err := cmd.CombinedOutput()
+
+			require.Error(t, err, "a redirect must fail the clone")
+			assert.Zero(t, targetHits.Load(), "git followed the redirect: %s", out)
+		})
 	}
 }
 

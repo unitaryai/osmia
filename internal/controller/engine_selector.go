@@ -13,6 +13,11 @@ import (
 
 const engineLabelPrefix = "osmia:engine:"
 
+func (r *Reconciler) hasEngine(name string) bool {
+	_, ok := r.engines[name]
+	return ok
+}
+
 // EngineSelector determines the ordered list of engines to use for a ticket.
 type EngineSelector interface {
 	// SelectEngines returns an ordered list of engine names to attempt for
@@ -54,14 +59,7 @@ func (s *DefaultEngineSelector) SelectEngines(ticket ticketing.Ticket) []string 
 	}
 
 	// Build the chain: [default] + fallback_engines, filtered to registered engines.
-	candidates := make([]string, 0, 1+len(s.cfg.Engines.FallbackEngines))
-
-	defaultEngine := s.cfg.Engines.Default
-	if defaultEngine == "" {
-		defaultEngine = "claude-code"
-	}
-	candidates = append(candidates, defaultEngine)
-	candidates = append(candidates, s.cfg.Engines.FallbackEngines...)
+	candidates := s.cfg.Engines.DefaultChain()
 
 	result := make([]string, 0, len(candidates))
 	for _, name := range candidates {

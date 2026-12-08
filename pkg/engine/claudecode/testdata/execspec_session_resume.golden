@@ -21,6 +21,7 @@
     "CLAUDE_CONFIG_DIR": "/session/claude",
     "OSMIA_REPO_URL": "https://github.com/org/repo",
     "OSMIA_TASK_ID": "task-resume-1",
+    "OSMIA_TASK_RUN_ID": "tr-resume-1",
     "OSMIA_TICKET_ID": "TICKET-100"
   },
   "secret_key_refs": {

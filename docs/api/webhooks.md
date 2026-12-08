@@ -50,6 +50,9 @@ A sender that does not redeliver events after a `429` or `503` loses those
 tickets, unless the configured ticketing backend also returns them when it
 is next polled.
 
+incident.io events are admitted against the same limit. See
+[incident.io: concurrent job limit](#incidentio-concurrent-job-limit).
+
 ---
 
 ## GitHub
@@ -354,7 +357,8 @@ field_mapping:
 ## incident.io
 
 The incident.io endpoint routes webhook events through a parallel
-reconciler entry point (`Reconciler.ProcessIncidentEvent`) rather than
+reconciler entry point (`Reconciler.AdmitIncidentEvent`, which checks the
+concurrent job limit and calls `Reconciler.ProcessIncidentEvent`) rather than
 the SCM ticketing pipeline that backs the other endpoints, so the
 controller does not require a repository or merge-request lifecycle for
 these events. The endpoint is intended for triage and similar use cases
@@ -385,6 +389,29 @@ incident.io emits). Configure via `webhook.incident_io`:
 
 Other event types are rejected with 400. To extend this, add a constant and a case in
 `internal/webhook/incident.go`.
+
+### incident.io: concurrent job limit
+
+Incident events are admitted against `guardrails.max_concurrent_jobs`,
+sharing the limit with tickets and review tasks:
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | The event was accepted. An event whose run is still in progress (same incident and event type) is accepted without starting another run, even at the limit. |
+| `429 Too Many Requests` | The controller is already running `guardrails.max_concurrent_jobs` jobs. The answer carries `Retry-After: 60`. Nothing is queued. |
+| `503 Service Unavailable` | The controller has just started and is still adopting the Jobs a previous process left running. The answer carries `Retry-After: 30`. |
+| `500 Internal Server Error` | The event could not be processed for another reason. |
+
+A refused incident is not lost: incident.io retries any non-2xx answer
+with backoff over the following 24 hours (see incident.io's
+[webhook documentation](https://docs.incident.io/api-reference/webhooks)).
+Its documentation describes its own backoff and does not mention
+`Retry-After`, so treat the header as advisory: a refused incident's triage
+run can start some time after the incident was opened. An
+event still refused after 24 hours is dropped, and can be replayed from
+incident.io's webhook settings. incident.io disables an endpoint whose
+deliveries keep failing for five days, so a limit that is reached for long
+periods needs raising rather than leaving incidents to retry.
 
 ### Fields surfaced to the agent
 

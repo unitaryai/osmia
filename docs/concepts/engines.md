@@ -131,6 +131,8 @@ competitive_execution:
 
 The `default_candidates` value sets how many engines are launched. Osmia selects engines from the configured fallback chain in order, so with `default: claude-code` and `fallback_engines: [codex, aider]`, a 2-candidate tournament runs Claude Code and Codex.
 
+When competitive execution is enabled, an explicit `judge_engine` must name a configured prompt engine with a readable decision stream. Currently, only `claude-code` meets both requirements. Change any other explicit judge to `claude-code` before upgrading to avoid a startup error.
+
 To specify engines explicitly for a tournament, use `candidate_engines` per task label (see [Per-task engine override](#per-task-engine-override)).
 
 ### Tournament lifecycle
@@ -147,7 +149,7 @@ graph LR
 
 1. Competing: all candidate engines run simultaneously in isolated worktrees. The controller watches each candidate's PRM scores as they stream in.
 2. Early termination: if any candidate's PRM score exceeds `early_termination_threshold` (default 0.6), remaining candidates are cancelled immediately and that candidate wins. This avoids paying for redundant runs when one engine is clearly ahead.
-3. Judging: once all candidates have finished (or been eliminated), the judge engine receives a structured prompt with each candidate's diff, summary, cost, duration, and PRM scores. It responds with a `winner_index` and reasoning.
+3. Judging: once all candidates have finished (or been eliminated), the judge engine receives a structured prompt with each candidate's diff, summary, cost, duration, and PRM scores. It responds with a `winner_index` and reasoning. A failed judge run or a missing or invalid winner index cancels the tournament and marks the ticket as failed.
 4. Winner selected: the winning candidate's changes are used to open the pull request. Losing candidates' worktrees are discarded.
 
 ### Judging rubric

@@ -25,15 +25,46 @@ func (r *Reconciler) AdmitTicket(ctx context.Context, ticket ticketing.Ticket) e
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
 
-	if !r.ticketRunInProgress(ticket) {
-		if !r.jobsRecovered.Load() {
-			return webhook.ErrTicketsNotReady
-		}
-		if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); active >= limit {
-			return fmt.Errorf("%w: %d of %d jobs active", webhook.ErrTicketsAtCapacity, active, limit)
-		}
+	if err := r.checkAdmission(ticketIdempotencyKey(ticket.ID)); err != nil {
+		return err
 	}
 	return r.ProcessTicket(ctx, ticket)
+}
+
+// AdmitIncidentEvent processes an incident.io event if the controller may
+// start new work, and is how events delivered to the incident.io webhook
+// are launched. It refuses like AdmitTicket, with errors wrapping
+// webhook.ErrTicketsNotReady or webhook.ErrTicketsAtCapacity, and lets an
+// event whose run is still in progress through even at the limit, since
+// ProcessIncidentEvent skips it. It holds admissionMu like AdmitTicket, so
+// incidents, tickets and review tasks share one limit. Any other error is
+// ProcessIncidentEvent's.
+func (r *Reconciler) AdmitIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
+	r.admissionMu.Lock()
+	defer r.admissionMu.Unlock()
+
+	if err := r.checkAdmission(incidentIdempotencyKey(evt)); err != nil {
+		return err
+	}
+	return r.ProcessIncidentEvent(ctx, evt)
+}
+
+// checkAdmission reports whether the work tracked under idempotencyKey may
+// be processed now. Work whose run is still in progress launches nothing,
+// so it always may. Otherwise it is refused until running jobs are
+// recovered and while the concurrent job limit is reached. The caller must
+// hold admissionMu.
+func (r *Reconciler) checkAdmission(idempotencyKey string) error {
+	if r.runInProgress(idempotencyKey) {
+		return nil
+	}
+	if !r.jobsRecovered.Load() {
+		return webhook.ErrTicketsNotReady
+	}
+	if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); active >= limit {
+		return fmt.Errorf("%w: %d of %d jobs active", webhook.ErrTicketsAtCapacity, active, limit)
+	}
+	return nil
 }
 
 // admitPolledTickets admits polled tickets in order. It stops at the first
@@ -85,13 +116,14 @@ func (r *Reconciler) admitFollowUps(ctx context.Context, reqs []reviewpoller.Fol
 	}
 }
 
-// ticketRunInProgress reports whether ticket already has a run that has not
-// ended, which ProcessTicket would leave alone rather than launch another.
-func (r *Reconciler) ticketRunInProgress(ticket ticketing.Ticket) bool {
+// runInProgress reports whether the work tracked under idempotencyKey
+// already has a run that has not ended, which ProcessTicket and
+// ProcessIncidentEvent leave alone rather than launch another.
+func (r *Reconciler) runInProgress(idempotencyKey string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	existing, ok := r.taskRuns[ticketIdempotencyKey(ticket.ID)]
+	existing, ok := r.taskRuns[idempotencyKey]
 	return ok && !existing.IsTerminal()
 }
 

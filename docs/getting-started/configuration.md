@@ -682,7 +682,7 @@ review_tasks:
   context_repo_clone:                    # how context repositories are fetched, by init containers only
     image: ""                            # image with sh and git (default: the agent's image)
     token_secret: ""                     # Secret holding a read token (default: fetch without credentials)
-    token_secret_key: "token"            # key within it (default: token)
+    token_secret_key: ""                 # key within it; set only with token_secret (default: token)
     token_host: ""                       # the only host the token is sent to (required with token_secret)
     username: "x-access-token"           # user name sent with the token (default: x-access-token)
 ```

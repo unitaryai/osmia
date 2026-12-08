@@ -155,7 +155,7 @@ func (t Task) validateCheckoutRef() error {
 	if ref == "" {
 		return nil
 	}
-	if !shellSafeRefPattern.MatchString(ref) || !isValidGitRefName(ref) {
+	if !shellSafeRefPattern.MatchString(ref) || !IsValidGitRefName(ref) {
 		return fmt.Errorf("checkout ref %q is not a plain git ref", ref)
 	}
 	if isAbbreviatedCommitID(ref) {
@@ -166,10 +166,10 @@ func (t Task) validateCheckoutRef() error {
 	return nil
 }
 
-// isValidGitRefName applies the git check-ref-format rules that the shell-safe
+// IsValidGitRefName applies the git check-ref-format rules that the shell-safe
 // character set does not already enforce: no "..", no empty component, and
 // no component that starts with '.' or ends with ".lock", and no trailing '.'.
-func isValidGitRefName(ref string) bool {
+func IsValidGitRefName(ref string) bool {
 	if strings.Contains(ref, "..") || strings.HasSuffix(ref, ".") {
 		return false
 	}

@@ -62,6 +62,69 @@ func ContextRepoDir(repoURL string) (string, error) {
 	return path.Join(strings.ToLower(u.Host), repoPath), nil
 }
 
+// ContextRepoConflict is the error CheckContextRepoLayout returns for two
+// context repositories that cannot both be fetched.
+type ContextRepoConflict struct {
+	// Index is the later of the two repositories, Other the earlier.
+	Index, Other int
+	// SameDir is true when both are mounted at the same directory, and
+	// false when one is mounted inside the other and their paths overlap.
+	SameDir bool
+}
+
+func (e *ContextRepoConflict) Error() string {
+	if e.SameDir {
+		return fmt.Sprintf("context repository %d: same directory as context repository %d", e.Index, e.Other)
+	}
+	return fmt.Sprintf("context repository %d: its paths overlap those of context repository %d", e.Index, e.Other)
+}
+
+// CheckContextRepoLayout refuses repos that cannot all be fetched into
+// their directories: one ContextRepoDir cannot place, two at the same
+// directory, or two where one is mounted inside the other and the paths
+// they check out overlap. Git does not overwrite a file another clone has
+// written, so such a pair would fail the pod's init containers. A nested
+// pair whose paths do not overlap is allowed.
+func CheckContextRepoLayout(repos []ContextRepo) error {
+	dirs := make([]string, 0, len(repos))
+	for i, repo := range repos {
+		dir, err := ContextRepoDir(repo.RepoURL)
+		if err != nil {
+			return fmt.Errorf("context repository %d: %w", i, err)
+		}
+		for j, other := range dirs {
+			if other == dir {
+				return &ContextRepoConflict{Index: i, Other: j, SameDir: true}
+			}
+			if checkedOutPathsOverlap(other, repos[j].Paths, dir, repo.Paths) {
+				return &ContextRepoConflict{Index: i, Other: j}
+			}
+		}
+		dirs = append(dirs, dir)
+	}
+	return nil
+}
+
+// checkedOutPathsOverlap reports whether a path checked out below dirA and
+// one checked out below dirB are the same, or one contains the other.
+// Paths of repositories whose directories are not nested never overlap.
+func checkedOutPathsOverlap(dirA string, pathsA []string, dirB string, pathsB []string) bool {
+	for _, a := range pathsA {
+		for _, b := range pathsB {
+			fullA, fullB := path.Join(dirA, a), path.Join(dirB, b)
+			if pathContains(fullA, fullB) || pathContains(fullB, fullA) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pathContains reports whether the clean path inner is outer or below it.
+func pathContains(outer, inner string) bool {
+	return inner == outer || strings.HasPrefix(inner, outer+"/")
+}
+
 // writeContextRepos tells the agent where its context repositories are.
 // It writes nothing when there are none.
 func writeContextRepos(b *strings.Builder, repos []ContextRepo) {

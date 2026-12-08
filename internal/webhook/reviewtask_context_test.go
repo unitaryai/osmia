@@ -21,6 +21,11 @@ func TestParseReviewTaskRequestAcceptsContextRepos(t *testing.T) {
 			"repo_url": "https://git.example.com/acme/consumer",
 			"paths":    []string{"internal/client"},
 		},
+		map[string]any{
+			"repo_url": "https://git.example.com/acme/lib/sub",
+			"ref":      "0123456789abcdef0123456789abcdef01234567",
+			"paths":    []string{"docs"},
+		},
 	}
 
 	got, err := parseReviewTaskRequest(reviewTaskJSON(t, fields))
@@ -29,6 +34,7 @@ func TestParseReviewTaskRequestAcceptsContextRepos(t *testing.T) {
 	assert.Equal(t, []ReviewContextRepo{
 		{RepoURL: "https://git.example.com/acme/lib.git", Ref: "main", Paths: []string{"api/schema.proto", "docs", ".github/workflows"}},
 		{RepoURL: "https://git.example.com/acme/consumer", Paths: []string{"internal/client"}},
+		{RepoURL: "https://git.example.com/acme/lib/sub", Ref: "0123456789abcdef0123456789abcdef01234567", Paths: []string{"docs"}},
 	}, got.ContextRepos)
 }
 
@@ -57,6 +63,11 @@ func TestParseReviewTaskRequestRejectsInvalidContextRepos(t *testing.T) {
 		{name: "ref starting with a dash", repos: repo(func(r map[string]any) { r["ref"] = "--upload-pack=x" }), wantErr: "context_repos[0].ref must be"},
 		{name: "ref with a space", repos: repo(func(r map[string]any) { r["ref"] = "a b" }), wantErr: "context_repos[0].ref must be"},
 		{name: "ref with a dot-dot", repos: repo(func(r map[string]any) { r["ref"] = "main..other" }), wantErr: "context_repos[0].ref must be"},
+		{name: "ref ending in .lock", repos: repo(func(r map[string]any) { r["ref"] = "main.lock" }), wantErr: "context_repos[0].ref must be"},
+		{name: "ref ending in a slash", repos: repo(func(r map[string]any) { r["ref"] = "main/" }), wantErr: "context_repos[0].ref must be"},
+		{name: "ref ending in a dot", repos: repo(func(r map[string]any) { r["ref"] = "main." }), wantErr: "context_repos[0].ref must be"},
+		{name: "ref with an empty component", repos: repo(func(r map[string]any) { r["ref"] = "release//1" }), wantErr: "context_repos[0].ref must be"},
+		{name: "ref with a component starting with a dot", repos: repo(func(r map[string]any) { r["ref"] = "release/.1" }), wantErr: "context_repos[0].ref must be"},
 		{name: "no paths", repos: repo(func(r map[string]any) { delete(r, "paths") }), wantErr: "context_repos[0].paths must hold between 1 and 50 entries"},
 		{name: "too many paths", repos: repo(func(r map[string]any) { r["paths"] = make([]string, 51) }), wantErr: "context_repos[0].paths must hold between 1 and 50 entries"},
 		{name: "absolute path", repos: repo(func(r map[string]any) { r["paths"] = []string{"/etc"} }), wantErr: "context_repos[0].paths[0] must be"},
@@ -71,6 +82,22 @@ func TestParseReviewTaskRequestRejectsInvalidContextRepos(t *testing.T) {
 			map[string]any{"repo_url": "https://git.example.com/acme/lib.git", "paths": []string{"docs"}},
 			map[string]any{"repo_url": "https://git.example.com/acme/lib.git", "paths": []string{"api"}},
 		}, wantErr: "context_repos[1].repo_url repeats context_repos[0]"},
+		{name: "repeated repository through an empty segment", repos: []any{
+			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"docs"}},
+			map[string]any{"repo_url": "https://git.example.com/acme//lib", "paths": []string{"api"}},
+		}, wantErr: "context_repos[1].repo_url repeats context_repos[0]"},
+		{name: "repeated repository through a dot segment", repos: []any{
+			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"docs"}},
+			map[string]any{"repo_url": "https://git.example.com/acme/./lib", "paths": []string{"api"}},
+		}, wantErr: "context_repos[1].repo_url repeats context_repos[0]"},
+		{name: "repeated repository through a .git segment", repos: []any{
+			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"docs"}},
+			map[string]any{"repo_url": "https://git.example.com/acme/lib/.git", "paths": []string{"api"}},
+		}, wantErr: "context_repos[1].repo_url repeats context_repos[0]"},
+		{name: "nested repository with overlapping paths", repos: []any{
+			map[string]any{"repo_url": "https://git.example.com/acme/lib", "paths": []string{"sub"}},
+			map[string]any{"repo_url": "https://git.example.com/acme/lib/sub", "paths": []string{"docs"}},
+		}, wantErr: "context_repos[1].paths overlap those of context_repos[0]"},
 	}
 
 	for _, tt := range tests {

@@ -144,8 +144,8 @@ that uses it.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `review_tasks.allowed_context_repos`; `guardrails.allowed_repos` does not apply. The same repository may appear only once. |
-| `ref` | string | No | The branch, tag or full commit ID to read, at most 255 characters of letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit. Defaults to the repository's default branch. |
+| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `review_tasks.allowed_context_repos`; `guardrails.allowed_repos` does not apply. The same repository may appear only once, however its URL is spelt: `acme/lib`, `acme//lib`, `acme/./lib` and `acme/lib.git` are the same. |
+| `ref` | string | No | The branch, tag or full commit ID to read, at most 255 characters of letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit, that git accepts as a ref name: no empty component, no component starting with `.` or ending in `.lock`, no `..` and no trailing `.`. Defaults to the repository's default branch. |
 | `paths` | array of strings | Yes | 1 to 50 files or directories to check out, relative to the repository's root, each at most 256 characters of letters, digits, `.`, `_`, `-` and `/`, without `.` or `..` segments. Nothing outside them is checked out. |
 
 Before the agent starts, one init container per repository fetches it with a
@@ -158,6 +158,12 @@ a trailing `.git`: `https://git.example.com/acme/shared-lib.git` is at
 engine gives the agent list each mounted repository, with its directory, ref
 and paths, so the prompt need only say why they are there.
 
+A repository may be mounted inside another's directory, for example
+`https://git.example.com/acme/lib/sub` inside `https://git.example.com/acme/lib`,
+only if the paths they check out do not overlap: `lib` with `paths: ["sub"]`
+and `lib/sub` with any paths is refused with `400`, since both would write
+below `/context/git.example.com/acme/lib/sub`.
+
 The token in `review_tasks.context_repo_clone.token_secret` is given only to
 the clone init containers of repositories on
 `review_tasks.context_repo_clone.token_host`, and git in them sends it to
@@ -169,8 +175,8 @@ The agent's container gets no environment variable or volume carrying it. A Job 
 including an init container or native sidecar, would get that Secret
 through `env` or `envFrom`, or which has a `secret` or `projected` volume
 holding it, is refused, so use a Secret of its own: not, for example, one an
-engine reads its own credentials from. The init containers run as the
-agent's user, with no privileges and a read-only root filesystem, and write
+engine reads its own credentials from. The init containers run as a
+non-root user, with no privileges and a read-only root filesystem, and write
 to a scratch volume of at most 1 GiB. A repository or ref that cannot be fetched fails the
 init container, so the agent never starts and the attempt fails like any
 other; a path that does not exist at `ref` is simply absent.

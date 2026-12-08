@@ -1,10 +1,13 @@
 package webhook
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 // Limits on the context repositories of a review task. They bound the work
@@ -56,50 +59,73 @@ func (b *reviewTaskBody) contextRepos() []ReviewContextRepo {
 	return repos
 }
 
-// validateContextRepos checks each context repository. Whether a repository
-// may be used is the controller's decision, against its allow-list.
+// validateContextRepos checks each context repository, and that they can
+// all be fetched side by side: no two at the same directory, and none
+// inside another with paths that overlap (see
+// engine.CheckContextRepoLayout). Whether a repository may be used is the
+// controller's decision, against its allow-list.
 func (b *reviewTaskBody) validateContextRepos() error {
 	if len(b.ContextRepos) > maxReviewContextRepos {
 		return fmt.Errorf("context_repos must hold at most %d entries", maxReviewContextRepos)
 	}
-	seen := make(map[string]int, len(b.ContextRepos))
 	for i, repo := range b.ContextRepos {
-		field := fmt.Sprintf("context_repos[%d]", i)
-		key, err := validateContextRepo(field, repo)
-		if err != nil {
+		if err := validateContextRepo(fmt.Sprintf("context_repos[%d]", i), repo); err != nil {
 			return err
 		}
-		if first, ok := seen[key]; ok {
-			return fmt.Errorf("%s.repo_url repeats context_repos[%d]", field, first)
+	}
+	err := engine.CheckContextRepoLayout(b.contextRepoSpecs())
+	var conflict *engine.ContextRepoConflict
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &conflict) && conflict.SameDir:
+		return fmt.Errorf("context_repos[%d].repo_url repeats context_repos[%d]", conflict.Index, conflict.Other)
+	case errors.As(err, &conflict):
+		return fmt.Errorf("context_repos[%d].paths overlap those of context_repos[%d], which is mounted around it", conflict.Index, conflict.Other)
+	default:
+		return fmt.Errorf("context_repos: %w", err)
+	}
+}
+
+// contextRepoSpecs returns the context repositories of b as the engine
+// describes them.
+func (b *reviewTaskBody) contextRepoSpecs() []engine.ContextRepo {
+	repos := make([]engine.ContextRepo, 0, len(b.ContextRepos))
+	for _, r := range b.ContextRepos {
+		repos = append(repos, engine.ContextRepo{RepoURL: r.RepoURL, Ref: r.Ref, Paths: r.Paths})
+	}
+	return repos
+}
+
+// validateContextRepo checks one context repository.
+func validateContextRepo(field string, repo reviewContextRepoBody) error {
+	u, err := parseRepoURL(field+".repo_url", repo.RepoURL)
+	if err != nil {
+		return err
+	}
+	repoPath := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
+	if repoPath == "" || slices.Contains(strings.Split(repoPath, "/"), "..") {
+		return fmt.Errorf("%s.repo_url must name a repository", field)
+	}
+	if repo.Ref != "" && !validContextRef(repo.Ref) {
+		return fmt.Errorf("%s.ref must be a git ref name of at most %d characters of letters, digits, '.', '_', '/' and '-', starting with a letter or digit, with no empty component, no component starting with '.' or ending in '.lock', no '..' and no trailing '.'", field, maxReviewRefLength)
+	}
+	if len(repo.Paths) == 0 || len(repo.Paths) > maxReviewContextPaths {
+		return fmt.Errorf("%s.paths must hold between 1 and %d entries", field, maxReviewContextPaths)
+	}
+	for j, p := range repo.Paths {
+		if !validContextPath(p) {
+			return fmt.Errorf("%s.paths[%d] must be a relative path of at most %d characters of letters, digits, '.', '_', '-' and '/', without '.' or '..' segments", field, j, maxReviewContextPathLength)
 		}
-		seen[key] = i
 	}
 	return nil
 }
 
-// validateContextRepo checks one context repository and returns a key that
-// is the same for two URLs naming the same repository.
-func validateContextRepo(field string, repo reviewContextRepoBody) (string, error) {
-	u, err := parseRepoURL(field+".repo_url", repo.RepoURL)
-	if err != nil {
-		return "", err
-	}
-	repoPath := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
-	if repoPath == "" || slices.Contains(strings.Split(repoPath, "/"), "..") {
-		return "", fmt.Errorf("%s.repo_url must name a repository", field)
-	}
-	if repo.Ref != "" && (len(repo.Ref) > maxReviewRefLength || !reviewContextRefPattern.MatchString(repo.Ref) || strings.Contains(repo.Ref, "..")) {
-		return "", fmt.Errorf("%s.ref must be at most %d characters of letters, digits, '.', '_', '/' and '-', starting with a letter or digit, without '..'", field, maxReviewRefLength)
-	}
-	if len(repo.Paths) == 0 || len(repo.Paths) > maxReviewContextPaths {
-		return "", fmt.Errorf("%s.paths must hold between 1 and %d entries", field, maxReviewContextPaths)
-	}
-	for j, p := range repo.Paths {
-		if !validContextPath(p) {
-			return "", fmt.Errorf("%s.paths[%d] must be a relative path of at most %d characters of letters, digits, '.', '_', '-' and '/', without '.' or '..' segments", field, j, maxReviewContextPathLength)
-		}
-	}
-	return strings.ToLower(u.Host) + repoPath, nil
+// validContextRef reports whether ref is safe to pass to git as an argument
+// and a ref name git fetch accepts, so a task is never started with a ref
+// that cannot be fetched.
+func validContextRef(ref string) bool {
+	return len(ref) <= maxReviewRefLength && reviewContextRefPattern.MatchString(ref) && engine.IsValidGitRefName(ref)
 }
 
 // validContextPath reports whether p names a file or directory inside a

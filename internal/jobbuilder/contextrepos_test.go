@@ -1,6 +1,7 @@
 package jobbuilder
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -377,6 +378,17 @@ func TestBuildRefusesTwoContextReposInTheSameDirectory(t *testing.T) {
 	assert.Contains(t, err.Error(), "context repository 1")
 }
 
+func TestBuildRefusesNestedContextReposWhosePathsOverlap(t *testing.T) {
+	spec := contextReposSpec()
+	spec.ContextRepos.Repos[0].Paths = []string{"sub"}
+	spec.ContextRepos.Repos[1] = engine.ContextRepo{RepoURL: "https://git.example.com/acme/lib/sub", Paths: []string{"docs"}}
+
+	_, err := NewJobBuilder("osmia-agents").Build("tr-1", "claude-code", spec)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context repository 1: its paths overlap those of context repository 0")
+}
+
 // TestContextCloneScriptFetchesOnlyTheAskedForPaths runs the init
 // container's script against a local repository, to check that it leaves
 // only the asked-for paths, at the asked-for ref, and no git metadata.
@@ -452,14 +464,97 @@ func TestContextCredentialConfigAnswersOnlyForTheTokenHost(t *testing.T) {
 	}
 }
 
-// TestContextCloneScriptTurnsOffRedirectsOnEveryFetch checks both fetch
-// paths, with and without a token, set http.followRedirects=false.
-func TestContextCloneScriptTurnsOffRedirectsOnEveryFetch(t *testing.T) {
-	fetches := strings.Count(contextCloneScript, " fetch ")
-	require.Equal(t, 2, fetches, "the script has a fetch with and one without a token")
+// TestContextCloneScriptTurnsOffRedirectsOnEveryRemoteCommand checks both
+// definitions of remote_git, with and without a token, set
+// http.followRedirects=false, and that only commands that never reach the
+// remote call git directly.
+func TestContextCloneScriptTurnsOffRedirectsOnEveryRemoteCommand(t *testing.T) {
+	assert.Equal(t, 2, strings.Count(contextCloneScript, "remote_git() { git -c http.followRedirects=false "),
+		"remote_git must refuse redirects with and without a token")
 
-	assert.Equal(t, fetches, strings.Count(contextCloneScript, "git -c http.followRedirects=false "),
-		"every fetch must refuse redirects")
+	for _, line := range strings.Split(contextCloneScript, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "remote_git() {") {
+			continue
+		}
+		_, after, found := strings.Cut(line, "git ")
+		if !found || strings.HasPrefix(line, "remote_git ") {
+			continue
+		}
+		assert.True(t, strings.HasPrefix(after, "init ") || strings.HasPrefix(after, "sparse-checkout "),
+			"%q calls git directly; a command that can reach the remote must use remote_git", line)
+	}
+}
+
+// TestContextCloneScriptKeepsItsGitSettingsForTheCheckoutFetch runs the
+// clone script against a repository that serves partial fetches, so the
+// checkout fetches the blobs the first fetch left out. That fetch must run
+// with the same redirect and credential settings as the first.
+func TestContextCloneScriptKeepsItsGitSettingsForTheCheckoutFetch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGitConfig(t)
+	src := filepath.Join(t.TempDir(), "src")
+	writeFile(t, filepath.Join(src, "docs", "guide.md"), "guide")
+	runGit(t, src, "init", "-q", "-b", "main")
+	runGit(t, src, "config", "uploadpack.allowFilter", "true")
+	runGit(t, src, "add", ".")
+	runGit(t, src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
+	trace := filepath.Join(t.TempDir(), "trace.json")
+	dest := filepath.Join(t.TempDir(), "context", "lib")
+	cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone", "file://"+src, "main", dest, "/docs")
+	cmd.Env = append(os.Environ(), contextCloneTokenEnv+"=example-token", contextCloneUsernameEnv+"=x-access-token",
+		contextCloneHostEnv+"=git.example.com", contextCredentialHelperEnv+"="+contextCredentialHelper,
+		"GIT_TRACE2_EVENT="+trace, "GIT_TRACE2_CONFIG_PARAMS=http.followRedirects,credential.*")
+
+	out, err := cmd.CombinedOutput()
+
+	require.NoError(t, err, string(out))
+	assertFileContent(t, filepath.Join(dest, "docs", "guide.md"), "guide")
+	params := checkoutFetchParams(t, trace)
+	require.NotNil(t, params, "the checkout did not fetch; the test no longer covers the lazy fetch")
+	assert.Equal(t, "false", params["http.followredirects"])
+	assert.Equal(t, contextCredentialHelper, params["credential.https://git.example.com.helper"])
+}
+
+// checkoutFetchParams returns the configuration parameters, by lower-cased
+// name, of the fetch a checkout started, from a trace2 event log, or nil if
+// the checkout started none.
+func checkoutFetchParams(t *testing.T, tracePath string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(tracePath)
+	require.NoError(t, err)
+	type event struct {
+		Event     string `json:"event"`
+		SID       string `json:"sid"`
+		Hierarchy string `json:"hierarchy"`
+		Param     string `json:"param"`
+		// Value is a string for def_param, but an object for other events.
+		Value json.RawMessage `json:"value"`
+	}
+	var events []event
+	fetchSIDs := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var e event
+		require.NoError(t, json.Unmarshal([]byte(line), &e))
+		events = append(events, e)
+		if e.Event == "cmd_name" && e.Hierarchy == "checkout/fetch" {
+			fetchSIDs[e.SID] = true
+		}
+	}
+	if len(fetchSIDs) == 0 {
+		return nil
+	}
+	params := make(map[string]string)
+	for _, e := range events {
+		if e.Event == "def_param" && fetchSIDs[e.SID] {
+			var value string
+			require.NoError(t, json.Unmarshal(e.Value, &value))
+			params[strings.ToLower(e.Param)] = value
+		}
+	}
+	return params
 }
 
 // TestContextCloneScriptRefusesARedirect runs the clone script against a

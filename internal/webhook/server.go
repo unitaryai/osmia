@@ -41,17 +41,16 @@ type Server struct {
 	// Without this handler, the /webhooks/incident-io endpoint responds 500.
 	incidentHandler IncidentHandler
 
+	// reviewTasks, when set, configures the review task endpoint. Without
+	// it the endpoint is not registered and answers 404.
+	reviewTasks *ReviewTaskConfig
+
 	// approvalHandler, when set, receives approval/rejection callbacks from
 	// interactive webhook sources (e.g. Slack buttons) instead of forwarding
 	// them as tickets.
 	approvalHandler ApprovalHandler
 
-	// shortcutTargetStateID, when non-zero, restricts Shortcut webhook
-	// processing to story_update events where the workflow state changed to
-	// this specific ID. Events that do not represent this transition are
-	// acknowledged but not forwarded to the controller, preventing log noise
-	// from unrelated story edits.
-	shortcutTargetStateID int64
+	shortcutBackend ShortcutBackend
 
 	// githubTriggerLabels, when non-empty, restricts GitHub webhook processing
 	// to issues that carry at least one of these labels. This mirrors the
@@ -118,13 +117,10 @@ func WithIncidentHandler(h IncidentHandler) Option {
 	}
 }
 
-// WithShortcutTargetStateID restricts Shortcut webhook handling to story
-// updates where the workflow state transitioned to id. Set this to the same
-// workflow state ID configured on the Shortcut ticketing backend so that only
-// relevant state transitions trigger task processing.
-func WithShortcutTargetStateID(id int64) Option {
+// WithShortcutBackend configures story lookup and eligibility checks for Shortcut deliveries.
+func WithShortcutBackend(backend ShortcutBackend) Option {
 	return func(s *Server) error {
-		s.shortcutTargetStateID = id
+		s.shortcutBackend = backend
 		return nil
 	}
 }
@@ -176,6 +172,9 @@ func NewServer(logger *slog.Logger, handler EventHandler, opts ...Option) (*Serv
 	s.mux.HandleFunc("POST /webhooks/generic", s.handleGeneric)
 	s.mux.HandleFunc("POST /webhooks/incident-io", s.handleIncidentIO)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	if s.reviewTasks != nil {
+		s.mux.HandleFunc("POST "+ReviewTasksPath, s.handleReviewTask)
+	}
 
 	return s, nil
 }

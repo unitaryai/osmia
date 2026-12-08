@@ -187,6 +187,10 @@ type EngineConfig struct {
 	ToolBlacklist      []string          `json:"tool_blacklist,omitempty"`
 	JSONSchema         string            `json:"json_schema,omitempty"`
 	AppendSystemPrompt string            `json:"append_system_prompt,omitempty"`
+	// Model, when non-empty, is the model the agent uses for this run in
+	// place of the engine's own default. Only engines that implement
+	// ModelSelector honour it; callers must check that before setting it.
+	Model string `json:"model,omitempty"`
 	// StreamingEnabled enables streaming output mode (stream-json) even
 	// without a JSON schema. When true, the engine uses --output-format
 	// stream-json and --verbose for richer event data.

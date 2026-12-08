@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -107,8 +108,9 @@ func TestCommandJobDispatch(t *testing.T) {
 
 func TestCommandJobCompletion(t *testing.T) {
 	const reportedFailure = `{"type": "result", "success": false, "summary": "admission_refused"}`
+	const waiting = `"waiting":{"reason":"ImagePullBackOff"}`
 	tests := []struct {
-		name, log, pods, wantReason                                                      string
+		name, log, pods, followPods, wantReason                                          string
 		legacy, jobFailed, deadline, follow, renamed, wantRetry, wantFailure, noFallback bool
 	}{
 		{name: "no result", wantFailure: true},
@@ -125,6 +127,9 @@ func TestCommandJobCompletion(t *testing.T) {
 		{name: "unknown termination blocks fallback", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), log: reportedFailure, wantFailure: true, wantReason: "job exited"},
 		{name: "pre-start deadline permits fallback", jobFailed: true, pods: neverStartedCommandPod, wantRetry: true},
 		{name: "started command with no result blocks fallback", jobFailed: true, wantFailure: true},
+		{name: "container cannot run permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"ContainerCannotRun"}`, 1), wantRetry: true},
+		{name: "start error permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"StartError"}`, 1), wantRetry: true},
+		{name: "missing previously started pod blocks fallback", jobFailed: true, followPods: ownedCommandPod, pods: " ", wantFailure: true, wantReason: "job exited"},
 		{name: "legacy engine can succeed without a result", legacy: true},
 	}
 
@@ -145,7 +150,11 @@ func TestCommandJobCompletion(t *testing.T) {
 				switch req.URL.Path {
 				case "/api/v1/namespaces/test-ns/pods":
 					pods := tt.pods
-					if tt.follow && strings.Contains(pods, "replacement-pod") && req.URL.Query().Get("labelSelector") == "batch.kubernetes.io/job-name=tool-job" {
+					following := strings.HasPrefix(req.URL.Query().Get("labelSelector"), batchv1.JobNameLabel+"=")
+					if tt.followPods != "" && (pods == "" || following) {
+						pods = tt.followPods
+					}
+					if following && tt.follow && strings.Contains(pods, "replacement-pod") {
 						pods = strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1)
 					}
 					if pods == "" {
@@ -156,6 +165,9 @@ func TestCommandJobCompletion(t *testing.T) {
 					}
 					body = `{"kind":"PodList","apiVersion":"v1","items":[` + pods + `]}`
 				case "/api/v1/namespaces/test-ns/pods/tool-pod/log":
+					if tt.followPods != "" {
+						return commandAPIResponse(http.StatusBadRequest, "text/plain", "log unavailable"), nil
+					}
 					contentType, body = "text/plain", tt.log
 					if strings.Contains(tt.pods, "replacement-pod") {
 						body = `{"type":"result","success":true,"summary":"earlier pod"}`
@@ -192,8 +204,11 @@ func TestCommandJobCompletion(t *testing.T) {
 				r.engineChains[tr.IdempotencyKey] = []string{eng.Name(), "codex"}
 			}
 
-			if tt.follow {
+			if tt.follow || tt.followPods != "" {
 				r.startStreamReader(ctx, tr)
+			}
+			if tt.followPods != "" {
+				r.drainStreamReader(ctx, tr.ID)
 			}
 			r.checkJobStatus(ctx, tr)
 
@@ -291,6 +306,8 @@ func commandEngine() *command.Engine {
 
 func TestCommandJobLaunchCollectsResult(t *testing.T) {
 	const shadowResult = ` {"type":"result", "success":true, "summary":"checked", "diff":"a < b"} `
+	const costLog = "{\"type\":\"cost\",\"input_tokens\":10,\"output_tokens\":5,\"cost_usd\":0.01}\n" +
+		"{\"type\":\"cost\",\"input_tokens\":20,\"output_tokens\":7,\"cost_usd\":0.02}\n"
 	tests := []struct {
 		name          string
 		fallback      bool
@@ -298,11 +315,14 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 		followError   bool
 		snapshotFails int32
 		wantFailure   bool
+		costLog       string
 	}{
 		{name: "fallback follows command pod logs", fallback: true, snapshotFails: 10},
 		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1},
 		{name: "shadow stores the streamed result without writing to the ticket", shadow: true, snapshotFails: 10},
 		{name: "shadow stores the recovered result without writing to the ticket", shadow: true, followError: true},
+		{name: "transport failure recovers result and latest cost from completed logs", followError: true, snapshotFails: 1, costLog: costLog},
+		{name: "completed logs without cost record zero usage", followError: true},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
 	}
 	for _, tt := range tests {
@@ -348,7 +368,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 							return commandAPIResponse(http.StatusOK, "text/plain", resultLog), nil
 						}
 					} else if reads.Add(1) > tt.snapshotFails {
-						return commandAPIResponse(http.StatusOK, "text/plain", resultLog), nil
+						return commandAPIResponse(http.StatusOK, "text/plain", tt.costLog+resultLog), nil
 					}
 					return commandAPIResponse(http.StatusInternalServerError, "text/plain", "log unavailable"), nil
 				default:
@@ -399,6 +419,13 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			require.NotNil(t, tr.Result)
 			assert.Equal(t, commandSummary+"\n\n"+commandMRURL, tr.Result.Summary)
 			assert.Empty(t, tr.Result.RawResult)
+			if tt.costLog != "" {
+				assert.Equal(t, 0.02, tr.Result.CostEstimateUSD)
+				assert.Equal(t, &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}, tr.Result.TokenUsage)
+			} else {
+				assert.Zero(t, tr.Result.CostEstimateUSD)
+				assert.Equal(t, &engine.TokenUsage{}, tr.Result.TokenUsage)
+			}
 		})
 	}
 }

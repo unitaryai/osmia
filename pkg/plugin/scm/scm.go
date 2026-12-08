@@ -34,14 +34,24 @@ type ReviewComment struct {
 
 // PullRequest represents a pull request or merge request created by an agent.
 type PullRequest struct {
-	ID          string `json:"id"`
-	Number      int    `json:"number"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	URL         string `json:"url"`
-	BranchName  string `json:"branch_name"`
-	BaseBranch  string `json:"base_branch"`
-	State       string `json:"state"` // "open", "closed", "merged"
+	// SourceRepoURL is the SCM-reported repository that owns BranchName.
+	SourceRepoURL string `json:"source_repo_url,omitempty"`
+	// HeadSHA is the current commit on the source branch.
+	HeadSHA         string    `json:"head_sha,omitempty"`
+	ID              string    `json:"id"`
+	Number          int       `json:"number"`
+	Title           string    `json:"title"`
+	Description     string    `json:"description"`
+	URL             string    `json:"url"`
+	BranchName      string    `json:"branch_name"`
+	BaseBranch      string    `json:"base_branch"`
+	State           string    `json:"state"` // "open", "closed", "merged"
+	MergeSHA        string    `json:"merge_sha,omitempty"`
+	ProjectID       int64     `json:"project_id,omitempty"`
+	SourceProjectID int64     `json:"source_project_id,omitempty"`
+	Author          string    `json:"author,omitempty"`
+	CreatedAt       time.Time `json:"created_at,omitempty"`
+	MergedAt        time.Time `json:"merged_at,omitempty"`
 }
 
 // CreatePullRequestInput contains the parameters for creating a new
@@ -77,9 +87,8 @@ type Backend interface {
 	// ReplyToComment posts a reply to an existing comment on a pull or
 	// merge request. When threadID is non-empty, the reply is posted
 	// directly to that discussion thread (most reliable for DiffNotes).
-	// When threadID is empty, the implementation looks up the thread from
-	// commentID. Falls back to a standalone note if the thread cannot be
-	// determined.
+	// With only commentID, it looks up the thread.
+	// With no matching thread, including when both IDs are empty, it posts a standalone note.
 	ReplyToComment(ctx context.Context, prURL string, commentID string, threadID string, body string) error
 
 	// ResolveThread marks a review thread as resolved. Implementations

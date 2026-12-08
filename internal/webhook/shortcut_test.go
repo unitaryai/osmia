@@ -6,14 +6,121 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
 
+const testShortcutSecret = "test-shortcut-secret"
+
+// newShortcutRequest builds a Shortcut delivery signed with testShortcutSecret.
+func newShortcutRequest(body []byte) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Payload-Signature", computeShortcutSignature(body, testShortcutSecret))
+	return req
+}
+
+func TestHandleShortcutDispatchesEligibleFullStory(t *testing.T) {
+	stories := map[string]string{
+		"/stories/1": `{"id":1,"workflow_state_id":500,"labels":[{"name":"ready"},{"name":"osmia-failed"}]}`,
+		"/stories/2": `{"id":2,"workflow_state_id":500,"labels":[{"name":"ready"},{"name":"codex"}],"external_links":["https://github.com/org/repo"]}`,
+		"/stories/3": `{"id":3,"workflow_state_id":500,"labels":[{"name":"codex"}]}`,
+		"/stories/4": `{"id":4,"workflow_state_id":100,"labels":[{"name":"ready"}]}`,
+	}
+	var requests atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, http.MethodGet, r.Method)
+		story, ok := stories[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, story)
+	}))
+	defer api.Close()
+	backend := shortcut.NewShortcutBackend("test-token", 500, testLogger(),
+		shortcut.WithBaseURL(api.URL),
+		shortcut.WithHTTPClient(api.Client()),
+		shortcut.WithLabels([]string{"ready"}),
+	)
+
+	mock := &mockEventHandler{}
+	srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret), WithShortcutBackend(backend))
+	require.NoError(t, err)
+	body := []byte(`{"actions":[
+		{"id":1,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":2,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":3,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":4,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+		{"id":5,"entity_type":"story","action":"update","changes":{"description":{"old":"a","new":"b"}}},
+		{"id":6,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":999}}}
+	]}`)
+
+	response := httptest.NewRecorder()
+	srv.ServeHTTP(response, newShortcutRequest(body))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.EqualValues(t, len(stories), requests.Load())
+	require.Len(t, mock.calls, 1)
+	tickets := mock.calls[0].tickets
+	require.Len(t, tickets, 1)
+	assert.Equal(t, "2", tickets[0].ID)
+	assert.Equal(t, "https://github.com/org/repo", tickets[0].RepoURL)
+	assert.Contains(t, tickets[0].Labels, "codex")
+}
+
+func TestHandleShortcutStoryLookupErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		lookupCode int
+		wantCode   int
+		wantCalls  int
+	}{
+		{"missing story", http.StatusNotFound, http.StatusOK, 1},
+		{"transient error", http.StatusServiceUnavailable, http.StatusInternalServerError, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/stories/1" {
+					_, _ = fmt.Fprint(w, `{"id":1,"workflow_state_id":500}`)
+					return
+				}
+				assert.Equal(t, "/stories/2", r.URL.Path)
+				w.WriteHeader(tt.lookupCode)
+			}))
+			defer api.Close()
+			backend := shortcut.NewShortcutBackend("test-token", 500, testLogger(), shortcut.WithBaseURL(api.URL))
+			mock := &mockEventHandler{}
+			srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret), WithShortcutBackend(backend))
+			require.NoError(t, err)
+			body := []byte(`{"actions":[
+				{"id":1,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}},
+				{"id":2,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":500}}}
+			]}`)
+
+			response := httptest.NewRecorder()
+			srv.ServeHTTP(response, newShortcutRequest(body))
+
+			assert.Equal(t, tt.wantCode, response.Code)
+			require.Len(t, mock.calls, tt.wantCalls)
+			if tt.wantCalls > 0 {
+				require.Len(t, mock.calls[0].tickets, 1)
+				assert.Equal(t, "1", mock.calls[0].tickets[0].ID)
+			}
+		})
+	}
+}
+
 func TestHandleShortcut(t *testing.T) {
-	secret := "test-shortcut-secret"
+	secret := testShortcutSecret
+	sign := func(b []byte) string { return computeShortcutSignature(b, secret) }
 
 	storyUpdatePayload := scWebhookPayload{
 		Actions: []scAction{
@@ -52,12 +159,12 @@ func TestHandleShortcut(t *testing.T) {
 			wantCalls:  1,
 		},
 		{
-			name:       "valid story update without secret (no validation)",
+			name:       "no secret configured",
 			payload:    storyUpdatePayload,
-			secret:     "", // no secret configured, so signature is not validated
+			secret:     "",
 			sigFunc:    func(_ []byte) string { return "" },
-			wantStatus: http.StatusOK,
-			wantCalls:  1,
+			wantStatus: http.StatusInternalServerError,
+			wantCalls:  0,
 		},
 		{
 			name:       "invalid signature",
@@ -79,8 +186,8 @@ func TestHandleShortcut(t *testing.T) {
 					},
 				},
 			},
-			secret:     "",
-			sigFunc:    func(_ []byte) string { return "" },
+			secret:     secret,
+			sigFunc:    sign,
 			wantStatus: http.StatusOK,
 			wantCalls:  0,
 		},
@@ -96,8 +203,8 @@ func TestHandleShortcut(t *testing.T) {
 					},
 				},
 			},
-			secret:     "",
-			sigFunc:    func(_ []byte) string { return "" },
+			secret:     secret,
+			sigFunc:    sign,
 			wantStatus: http.StatusOK,
 			wantCalls:  0,
 		},
@@ -122,7 +229,7 @@ func TestHandleShortcut(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			if sig != "" {
-				req.Header.Set("X-Shortcut-Signature", sig)
+				req.Header.Set("Payload-Signature", sig)
 			}
 
 			rec := httptest.NewRecorder()
@@ -147,7 +254,7 @@ func TestHandleShortcut(t *testing.T) {
 
 func TestHandleShortcut_MultipleActions(t *testing.T) {
 	mock := &mockEventHandler{}
-	srv, err := NewServer(testLogger(), mock)
+	srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret))
 	require.NoError(t, err)
 
 	payload := scWebhookPayload{
@@ -176,8 +283,7 @@ func TestHandleShortcut_MultipleActions(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(payload)
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := newShortcutRequest(body)
 
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -191,11 +297,10 @@ func TestHandleShortcut_MultipleActions(t *testing.T) {
 
 func TestHandleShortcut_MalformedJSON(t *testing.T) {
 	mock := &mockEventHandler{}
-	srv, err := NewServer(testLogger(), mock)
+	srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret))
 	require.NoError(t, err)
 
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader([]byte(`not json`)))
-	req.Header.Set("Content-Type", "application/json")
+	req := newShortcutRequest([]byte(`not json`))
 
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -205,7 +310,7 @@ func TestHandleShortcut_MalformedJSON(t *testing.T) {
 
 func TestHandleShortcut_HandlerError(t *testing.T) {
 	mock := &mockEventHandler{err: fmt.Errorf("handler failed")}
-	srv, err := NewServer(testLogger(), mock)
+	srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret))
 	require.NoError(t, err)
 
 	payload := scWebhookPayload{
@@ -221,8 +326,7 @@ func TestHandleShortcut_HandlerError(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(payload)
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := newShortcutRequest(body)
 
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -230,85 +334,9 @@ func TestHandleShortcut_HandlerError(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 }
 
-// --- State transition filtering ---
-
-func TestHandleShortcut_TargetStateFilter(t *testing.T) {
-	const targetState = int64(200)
-
-	tests := []struct {
-		name      string
-		action    scAction
-		wantCalls int
-	}{
-		{
-			name: "workflow state transitions to target — forwarded",
-			action: scAction{
-				ID:         1,
-				EntityType: "story",
-				Action:     "update",
-				Name:       "Ready story",
-				AppURL:     "https://app.shortcut.com/workspace/story/1",
-				Changes: scChanges{
-					WorkflowState: &scWorkflowStateChange{Old: 100, New: 200},
-				},
-			},
-			wantCalls: 1,
-		},
-		{
-			name: "workflow state transitions to a different state — ignored",
-			action: scAction{
-				ID:         2,
-				EntityType: "story",
-				Action:     "update",
-				Name:       "Wrong state story",
-				AppURL:     "https://app.shortcut.com/workspace/story/2",
-				Changes: scChanges{
-					WorkflowState: &scWorkflowStateChange{Old: 100, New: 300},
-				},
-			},
-			wantCalls: 0,
-		},
-		{
-			name: "description change only (no state change) — ignored",
-			action: scAction{
-				ID:         3,
-				EntityType: "story",
-				Action:     "update",
-				Name:       "Description update",
-				AppURL:     "https://app.shortcut.com/workspace/story/3",
-				Changes: scChanges{
-					Description: &scChange{Old: "old", New: "new"},
-				},
-			},
-			wantCalls: 0,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			mock := &mockEventHandler{}
-			srv, err := NewServer(testLogger(), mock, WithShortcutTargetStateID(targetState))
-			require.NoError(t, err)
-
-			payload := scWebhookPayload{Actions: []scAction{tc.action}}
-			body, _ := json.Marshal(payload)
-
-			req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-
-			assert.Equal(t, http.StatusOK, rec.Code)
-			assert.Len(t, mock.calls, tc.wantCalls)
-		})
-	}
-}
-
-func TestHandleShortcut_NoTargetStateFilter_AllUpdatesForwarded(t *testing.T) {
-	// Without a target state ID, all story updates pass through (existing behaviour).
+func TestHandleShortcut_WithoutBackend_UsesPayload(t *testing.T) {
 	mock := &mockEventHandler{}
-	srv, err := NewServer(testLogger(), mock) // no WithShortcutTargetStateID
+	srv, err := NewServer(testLogger(), mock, WithSecret("shortcut", testShortcutSecret))
 	require.NoError(t, err)
 
 	payload := scWebhookPayload{
@@ -326,20 +354,18 @@ func TestHandleShortcut_NoTargetStateFilter_AllUpdatesForwarded(t *testing.T) {
 		},
 	}
 	body, _ := json.Marshal(payload)
-	req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := newShortcutRequest(body)
 
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Len(t, mock.calls, 1)
-}
-
-func TestWithShortcutTargetStateID(t *testing.T) {
-	srv, err := NewServer(testLogger(), &mockEventHandler{}, WithShortcutTargetStateID(500))
-	require.NoError(t, err)
-	assert.Equal(t, int64(500), srv.shortcutTargetStateID)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, mock.calls, 1)
+	require.Len(t, mock.calls[0].tickets, 1)
+	ticket := mock.calls[0].tickets[0]
+	assert.Equal(t, "42", ticket.ID)
+	assert.Equal(t, "Any story update", ticket.Title)
+	assert.Equal(t, "new", ticket.Description)
 }
 
 func TestValidateShortcutSignature(t *testing.T) {

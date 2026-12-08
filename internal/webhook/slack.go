@@ -173,8 +173,7 @@ func (s *Server) handleSlack(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		if err := s.handler.HandleWebhookEvent(r.Context(), "slack", tickets); err != nil {
-			s.logger.Error("failed to handle slack webhook event", slog.String("error", err.Error()))
-			http.Error(w, "internal error", http.StatusInternalServerError)
+			s.writeEventError(w, "slack", err)
 			return
 		}
 	}

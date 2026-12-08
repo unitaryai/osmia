@@ -1,5 +1,10 @@
 package agentstream
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 // Translator converts one raw stdout line from an agent pod into zero or
 // more stream events. Implementations exist per engine stream format; the
 // passthrough translator handles Osmia's native NDJSON envelope format.
@@ -15,24 +20,48 @@ type Translator interface {
 	Translate(line []byte) ([]*StreamEvent, error)
 }
 
-// passthroughTranslator is the Translator for Osmia's native NDJSON envelope
-// format. It delegates directly to ParseEvent, preserving today's behaviour
-// exactly: a single line always yields at most one event.
-type passthroughTranslator struct{}
+type eventTranslator func([]byte) (*StreamEvent, error)
+
+// Translate parses a log line carrying a single event.
+func (parse eventTranslator) Translate(line []byte) ([]*StreamEvent, error) {
+	ev, err := parse(line)
+	if err != nil {
+		return nil, err
+	}
+	return []*StreamEvent{ev}, nil
+}
 
 // NewPassthroughTranslator returns the Translator for Osmia's native NDJSON
 // envelope format (Claude Code stream-json and the e2e fake agent). It wraps
 // ParseEvent without changing its parsing or error semantics.
 func NewPassthroughTranslator() Translator {
-	return passthroughTranslator{}
+	return eventTranslator(ParseEvent)
 }
 
-// Translate implements Translator by parsing line as a single Osmia NDJSON
-// envelope via ParseEvent.
-func (passthroughTranslator) Translate(line []byte) ([]*StreamEvent, error) {
-	ev, err := ParseEvent(line)
-	if err != nil {
-		return nil, err
+// NewCommandTranslator returns a translator requiring explicit command result fields.
+func NewCommandTranslator() Translator {
+	return eventTranslator(func(line []byte) (*StreamEvent, error) {
+		return parseEvent(line, parseCommandResult)
+	})
+}
+
+func parseCommandResult(line []byte) (*ResultEvent, error) {
+	var result struct {
+		Success         *bool   `json:"success"`
+		Summary         *string `json:"summary"`
+		BranchName      string  `json:"branch_name"`
+		MergeRequestURL string  `json:"merge_request_url"`
 	}
-	return []*StreamEvent{ev}, nil
+	if err := json.Unmarshal(line, &result); err != nil {
+		return nil, fmt.Errorf("invalid command result: %w", err)
+	}
+	if result.Success == nil || result.Summary == nil {
+		return nil, fmt.Errorf("command result requires success and summary")
+	}
+	return &ResultEvent{
+		Success:         *result.Success,
+		Summary:         *result.Summary,
+		BranchName:      result.BranchName,
+		MergeRequestURL: result.MergeRequestURL,
+	}, nil
 }

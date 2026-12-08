@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -44,6 +45,7 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine/claudecode"
 	"github.com/unitaryai/osmia/pkg/engine/cline"
 	"github.com/unitaryai/osmia/pkg/engine/codex"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/engine/opencode"
 
 	// Ticketing backends.
@@ -80,7 +82,6 @@ import (
 	crreview "github.com/unitaryai/osmia/pkg/plugin/review/coderabbit"
 
 	// Webhook event bridge.
-	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 
 	// Register metrics with the default Prometheus registry.
 	_ "github.com/unitaryai/osmia/internal/metrics"
@@ -118,12 +119,17 @@ func main() {
 	logger.Info("configuration loaded",
 		"ticketing_backend", cfg.Ticketing.Backend,
 		"default_engine", cfg.Engines.Default,
+		"shadow", cfg.Shadow,
 	)
 
 	// --- Build Kubernetes client ---
 	k8sClient, restCfg, err := buildK8sClient()
 	if err != nil {
 		logger.Error("failed to create kubernetes client", "error", err)
+		os.Exit(1)
+	}
+	if err := checkSidecarAPIServerVersion(cfg.Engines, k8sClient.Discovery()); err != nil {
+		logger.Error("sidecar API server version check failed", "error", err)
 		os.Exit(1)
 	}
 	logger.Info("kubernetes client initialised")
@@ -366,6 +372,11 @@ func main() {
 		logger.Info("codex engine registered")
 	}
 
+	if cfg.Engines.Command != nil {
+		opts = append(opts, controller.WithEngine(command.New(*cfg.Engines.Command)))
+		logger.Info("command engine registered")
+	}
+
 	// --- Job builder ---
 	var jb controller.JobBuilder
 	switch cfg.Execution.Backend {
@@ -374,14 +385,27 @@ func main() {
 		logger.Info("using local docker job builder")
 	case "sandbox":
 		jb = sandboxbuilder.New(*namespace, cfg.Execution.Sandbox,
-			sandboxbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations))
+			sandboxbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations),
+			sandboxbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
 		logger.Info("using sandbox job builder",
 			"runtime_class", cfg.Execution.Sandbox.RuntimeClass,
 		)
 	default:
 		jb = jobbuilder.NewJobBuilder(*namespace,
-			jobbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations))
+			jobbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations),
+			jobbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
 		logger.Info("using standard kubernetes job builder")
+	}
+	if name := cfg.Execution.ServiceAccountName; name != "" && cfg.Execution.Backend != "local" {
+		if err := checkNotControllerServiceAccount(name, *namespace,
+			os.Getenv("OSMIA_CONTROLLER_SERVICE_ACCOUNT"), os.Getenv("OSMIA_CONTROLLER_NAMESPACE")); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
+		if err := checkAgentServiceAccountExists(context.Background(), k8sClient, *namespace, name); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
 	}
 	opts = append(opts, controller.WithJobBuilder(jb))
 
@@ -447,6 +471,14 @@ func main() {
 		opts = append(opts, controller.WithTaskRunStore(taskRunStore))
 	}
 
+	// --- Run result callbacks ---
+	callbackHandler, err := buildCallbackHandler(ctx, cfg.Callbacks, k8sClient, *namespace, logger)
+	if err != nil {
+		logger.Error("failed to set up run result callbacks", "error", err)
+		os.Exit(1)
+	}
+	opts = append(opts, controller.WithCallbackHandler(callbackHandler))
+
 	// --- Session cleaner (background) ---
 	if sessionCleaner != nil {
 		go sessionCleaner.Run(ctx)
@@ -469,6 +501,8 @@ func main() {
 
 	// --- SCM backend(s) ---
 	// Multi-backend router takes precedence over the legacy single-backend config.
+	var scmRouter *scmrouter.Router
+	var scmBackend scmPkg.Backend
 	if len(cfg.SCM.Backends) > 0 {
 		var entries []scmrouter.Entry
 		for _, be := range cfg.SCM.Backends {
@@ -489,11 +523,13 @@ func main() {
 			)
 		}
 		if len(entries) > 0 {
-			opts = append(opts, controller.WithSCMRouter(scmrouter.NewRouter(entries...)))
+			scmRouter = scmrouter.NewRouter(entries...)
+			opts = append(opts, controller.WithSCMRouter(scmRouter))
 			logger.Info("SCM router initialised", "backend_count", len(entries))
 		}
 	} else if cfg.SCM.Backend != "" {
-		scmBackend, scmErr := initSCMBackend(cfg, k8sClient, *namespace, logger)
+		var scmErr error
+		scmBackend, scmErr = initSCMBackend(cfg, k8sClient, *namespace, logger)
 		if scmErr != nil {
 			logger.Warn("failed to initialise SCM backend, continuing without",
 				"backend", cfg.SCM.Backend,
@@ -751,36 +787,15 @@ func main() {
 		)
 	}
 
-	// --- Review response (PR/MR comment monitoring) ---
-	if cfg.ReviewResponse.Enabled {
+	// --- Review response and merge releases ---
+	if !cfg.Shadow && (cfg.ReviewResponse.Enabled || cfg.MergeRelease.Enabled) {
 		classifier := reviewpoller.NewRuleBasedClassifier(cfg.ReviewResponse.IgnoreSummaryAuthors)
 		poller := reviewpoller.New(cfg.ReviewResponse, classifier, logger.With("component", "review-poller"))
-		if len(cfg.SCM.Backends) > 0 {
-			// Re-use the already-constructed router from the SCM section above.
-			// The router has been added to opts via WithSCMRouter; retrieve it
-			// by examining the opts slice is not idiomatic, so we build a second
-			// lightweight router for the poller here. The overhead is negligible
-			// since no HTTP connections are established at construction time.
-			var entries []scmrouter.Entry
-			for _, be := range cfg.SCM.Backends {
-				beCfg := &config.Config{SCM: config.SCMConfig{Backend: be.Backend, Config: be.Config}}
-				backend, beErr := initSCMBackend(beCfg, k8sClient, *namespace, logger)
-				if beErr == nil {
-					entries = append(entries, scmrouter.Entry{Match: be.Match, Backend: backend})
-				}
-			}
-			if len(entries) > 0 {
-				poller.WithSCMRouter(scmrouter.NewRouter(entries...))
-			}
-		} else if cfg.SCM.Backend != "" {
-			scmBackend, scmErr := initSCMBackend(cfg, k8sClient, *namespace, logger)
-			if scmErr == nil {
-				poller.WithSCMBackend(scmBackend)
-			}
-		}
+		poller.WithSCMRouter(scmRouter).WithSCMBackend(scmBackend)
 		opts = append(opts, controller.WithReviewPoller(poller))
-		go poller.Start(ctx)
-		logger.Info("review response poller enabled",
+		logger.Info("pull request poller enabled",
+			"review_response", cfg.ReviewResponse.Enabled,
+			"merge_release", cfg.MergeRelease.Enabled,
 			"poll_interval_minutes", cfg.ReviewResponse.PollIntervalMinutes,
 			"min_severity", cfg.ReviewResponse.MinSeverity,
 			"max_follow_up_jobs", cfg.ReviewResponse.MaxFollowUpJobs,
@@ -846,6 +861,12 @@ func main() {
 	}
 
 	// Create the reconciler with all backends wired up.
+	var startWebhook func()
+	opts = append(opts, controller.WithJobsRecovered(func() {
+		if startWebhook != nil {
+			startWebhook()
+		}
+	}))
 	reconciler := controller.NewReconciler(cfg, logger, opts...)
 
 	// --- Webhook server (optional) ---
@@ -876,9 +897,6 @@ func main() {
 		if cfg.Webhook.Slack != nil {
 			whOpts = append(whOpts, webhook.WithSecret("slack", cfg.Webhook.Slack.Secret))
 		}
-		if cfg.Webhook.Shortcut != nil {
-			whOpts = append(whOpts, webhook.WithSecret("shortcut", cfg.Webhook.Shortcut.Secret))
-		}
 		if cfg.Webhook.Generic != nil {
 			whOpts = append(whOpts, webhook.WithGenericConfig(&webhook.GenericConfig{
 				AuthMode:        webhook.GenericAuthMode(cfg.Webhook.Generic.AuthMode),
@@ -895,28 +913,35 @@ func main() {
 			incidentHandler := &incidentAdapter{reconciler: reconciler, logger: logger}
 			whOpts = append(whOpts, webhook.WithIncidentHandler(incidentHandler))
 		}
-		if scBackend != nil && scBackend.WorkflowStateID() != 0 {
-			whOpts = append(whOpts, webhook.WithShortcutTargetStateID(scBackend.WorkflowStateID()))
+		reviewOpt, err := reviewTasksOption(ctx, cfg.ReviewTasks, reconciler, k8sClient, *namespace)
+		if err != nil {
+			logger.Error("failed to set up review tasks", "error", err)
+			os.Exit(1)
+		}
+		if reviewOpt != nil {
+			whOpts = append(whOpts, reviewOpt)
+			logger.Info("review task endpoint enabled", "path", webhook.ReviewTasksPath)
 		}
 
 		approvalHandler := &approvalAdapter{reconciler: reconciler, logger: logger}
 		whOpts = append(whOpts, webhook.WithApprovalHandler(approvalHandler))
 
 		whHandler := &webhookAdapter{reconciler: reconciler, logger: logger}
-		var err error
-		webhookSrv, err = webhook.NewServer(logger, whHandler, whOpts...)
+		webhookSrv, err = initWebhookServer(cfg.Webhook, logger, whHandler, scBackend, whOpts...)
 		if err != nil {
 			logger.Error("failed to create webhook server", "error", err)
 			os.Exit(1)
 		}
 		webhookAddr := fmt.Sprintf(":%d", webhookPort)
-		go func() {
-			logger.Info("starting webhook server", "addr", webhookAddr)
-			if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
-				logger.Error("webhook server failed", "error", err)
-			}
-		}()
-		logger.Info("webhook receiver enabled", "port", webhookPort)
+		startWebhook = func() {
+			go func() {
+				logger.Info("starting webhook server", "addr", webhookAddr)
+				if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
+					logger.Error("webhook server failed", "error", err)
+				}
+			}()
+			logger.Info("webhook receiver enabled", "port", webhookPort)
+		}
 	}
 
 	// Mark as ready.
@@ -1137,10 +1162,20 @@ func initGitHubBackend(cfg *config.Config, k8sClient kubernetes.Interface, names
 	return ghticket.NewGitHubBackend(owner, repo, labels, token, logger, opts...), nil
 }
 
+func initWebhookServer(cfg config.WebhookConfig, logger *slog.Logger, handler webhook.EventHandler, shortcut *scticket.ShortcutBackend, opts ...webhook.Option) (*webhook.Server, error) {
+	if cfg.Shortcut != nil {
+		opts = append(opts, webhook.WithSecret("shortcut", cfg.Shortcut.Secret))
+	}
+	if shortcut != nil {
+		opts = append(opts, webhook.WithShortcutBackend(shortcut))
+	}
+	return webhook.NewServer(logger, handler, opts...)
+}
+
 // initShortcutBackend creates and returns a Shortcut ticketing backend from
 // the controller configuration. It calls Init to resolve human-readable
 // state names and owner mention names to their Shortcut API identifiers.
-func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, namespace string, logger *slog.Logger) (*scticket.ShortcutBackend, error) {
+func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, namespace string, logger *slog.Logger, opts ...scticket.Option) (*scticket.ShortcutBackend, error) {
 	m := cfg.Ticketing.Config
 
 	tokenSecret, err := configString(m, "token_secret")
@@ -1152,8 +1187,6 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 	if err != nil {
 		return nil, fmt.Errorf("reading shortcut token: %w", err)
 	}
-
-	var opts []scticket.Option
 
 	if stateName, ok, err := configStringOptional(m, "workflow_state_name"); err != nil {
 		return nil, err
@@ -1173,10 +1206,28 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 		opts = append(opts, scticket.WithCompletedStateName(completedName))
 	}
 
+	if failureOwner, ok, err := configStringOptional(m, "failure_owner"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureOwner(failureOwner))
+	}
+
+	if failureStateName, ok, err := configStringOptional(m, "failure_state_name"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureStateName(failureStateName))
+	}
+
 	if ownerName, ok, err := configStringOptional(m, "owner_mention_name"); err != nil {
 		return nil, err
 	} else if ok {
 		opts = append(opts, scticket.WithOwnerMentionName(ownerName))
+	}
+
+	if labels, err := configStringSlice(m, "labels"); err != nil {
+		return nil, err
+	} else if len(labels) > 0 {
+		opts = append(opts, scticket.WithLabels(labels))
 	}
 
 	if excludeLabels, err := configStringSlice(m, "exclude_labels"); err != nil {
@@ -1244,38 +1295,6 @@ func initLocalBackend(cfg *config.Config, logger *slog.Logger) (*localticket.Bac
 	}, logger)
 }
 
-// webhookAdapter wraps the controller's Reconciler to satisfy the
-// webhook.EventHandler interface, bridging webhook events into the
-// controller's ticket processing pipeline.
-type webhookAdapter struct {
-	reconciler *controller.Reconciler
-	logger     *slog.Logger
-}
-
-// HandleWebhookEvent feeds parsed webhook tickets into the controller.
-// An error is returned if any ticket fails to process so that the webhook
-// server responds with a non-2xx status and the sender can retry.
-func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, tickets []ticketing.Ticket) error {
-	a.logger.Info("processing webhook event",
-		"source", source,
-		"ticket_count", len(tickets),
-	)
-	var firstErr error
-	for i := range tickets {
-		if err := a.reconciler.ProcessTicket(ctx, tickets[i]); err != nil {
-			a.logger.Error("failed to process webhook ticket",
-				"source", source,
-				"ticket_id", tickets[i].ID,
-				"error", err,
-			)
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	return firstErr
-}
-
 // approvalAdapter wraps the controller's Reconciler to satisfy the
 // webhook.ApprovalHandler interface, bridging approval callbacks from
 // webhooks into the controller's approval resolution logic.
@@ -1300,15 +1319,22 @@ type incidentAdapter struct {
 }
 
 // HandleIncidentEvent feeds a parsed incident.io webhook event into the
-// controller. An error is returned so that the webhook server responds
-// with a non-2xx status, prompting the sender to retry.
+// controller, through the same admission check as tickets and review
+// tasks. An error is returned so that the webhook server responds with a
+// non-2xx status, prompting the sender to retry. A refusal at the
+// concurrent job limit or before job recovery is returned as is, for the
+// webhook server to answer with 429 or 503 and log.
 func (a *incidentAdapter) HandleIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
 	a.logger.Info("processing incident.io webhook event",
 		"event_type", evt.EventType,
 		"incident_id", evt.Incident.ID,
 		"incident_reference", evt.Incident.Reference,
 	)
-	if err := a.reconciler.ProcessIncidentEvent(ctx, evt); err != nil {
+	err := a.reconciler.AdmitIncidentEvent(ctx, evt)
+	if errors.Is(err, webhook.ErrTicketsAtCapacity) || errors.Is(err, webhook.ErrTicketsNotReady) {
+		return err
+	}
+	if err != nil {
 		a.logger.Error("failed to process incident.io webhook event",
 			"event_type", evt.EventType,
 			"incident_id", evt.Incident.ID,
@@ -1616,15 +1642,16 @@ func taskRunStorePath(cfg *config.Config) string {
 }
 
 // buildTaskRunStore constructs the TaskRun store selected by
-// cfg.TaskRunStore.Backend. For the default "" or "memory" backend it
-// returns a nil store so the caller leaves controller.WithTaskRunStore
-// unset, matching the pre-existing behaviour where the reconciler
-// constructs its own taskrun.NewMemoryStore(). The returned close function
-// is always safe to call and never nil.
+// cfg.TaskRunStore.Backend. Merge releases default to SQLite. For a memory
+// backend, the reconciler creates its own store. The close function is always callable.
 func buildTaskRunStore(ctx context.Context, cfg *config.Config, logger *slog.Logger) (taskrun.TaskRunStore, func() error, error) {
 	noopClose := func() error { return nil }
 
-	switch cfg.TaskRunStore.Backend {
+	backend := cfg.TaskRunStore.Backend
+	if backend == "" && cfg.MergeRelease.Enabled {
+		backend = "sqlite"
+	}
+	switch backend {
 	case "", "memory":
 		return nil, noopClose, nil
 	case "sqlite":

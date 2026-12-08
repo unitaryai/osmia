@@ -15,11 +15,43 @@ the plugin gRPC API; see [Plugin gRPC API](plugins.md) for the plugin system.
 | Configuration key | Default | Description |
 |---|---|---|
 | `webhook.port` | `8080` | TCP port the webhook server listens on. |
-| `webhook.<source>.secret` | None | Per-source signing secret, where `<source>` is `github`, `gitlab`, `slack`, `shortcut`, `generic` or `incident_io`. Required for all sources except Shortcut (optional) and Generic (depends on `auth_mode`). |
+| `webhook.<source>.secret` | None | Per-source signing secret, where `<source>` is `github`, `gitlab`, `slack`, `shortcut`, `generic` or `incident_io`. Required for all sources except Generic (depends on `auth_mode`). |
 | `webhook.path_prefix` | `/webhooks` | Base path prepended to all route registrations. Not configurable at present; all routes are hard-coded under `/webhooks/`. |
 
 A health-check endpoint is available at `GET /healthz` and returns `200 OK`
 with body `ok`. This is suitable for Kubernetes liveness and readiness probes.
+
+When `review_tasks.enabled` is set, the same server also serves
+`POST /api/v1/review-tasks`, through which an external system submits a
+read-only review task directly, without a ticket. See the
+[Review task API reference](review-tasks.md).
+
+---
+
+## Concurrent job limit
+
+Tickets delivered by GitHub, GitLab, Shortcut, Slack or Generic webhooks are
+admitted the same way as polled tickets and review tasks, against
+`guardrails.max_concurrent_jobs`:
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | The tickets were accepted. A ticket whose run is still in progress is accepted without starting another run, even at the limit. |
+| `429 Too Many Requests` | The controller is already running `guardrails.max_concurrent_jobs` jobs. Deliver the event again after the number of seconds in the `Retry-After` header (60). Nothing is queued. |
+| `503 Service Unavailable` | The controller has just started and is still adopting the Jobs a previous process left running. Deliver the event again after the number of seconds in the `Retry-After` header (30). |
+| `500 Internal Server Error` | A ticket could not be processed for another reason. |
+
+The bodies of these answers are plain text. In an event with several
+tickets, the tickets are admitted in order, and the first one refused with
+`429` or `503` stops the rest. When the event is delivered again, tickets
+that were launched the first time are skipped as in progress.
+
+A sender that does not redeliver events after a `429` or `503` loses those
+tickets, unless the configured ticketing backend also returns them when it
+is next polled.
+
+incident.io events are admitted against the same limit. See
+[incident.io: concurrent job limit](#incidentio-concurrent-job-limit).
 
 ---
 
@@ -134,13 +166,9 @@ POST /webhooks/shortcut
 
 ### Authentication
 
-Shortcut signature validation is optional. If a secret is configured under
-`webhook.shortcut.secret`, the `X-Shortcut-Signature` header is validated
-using HMAC-SHA256. The header value may be sent with or without a `sha256=`
-prefix. Both formats are accepted.
-
-If no secret is configured, all well-formed requests are accepted. Configure a
-secret in production.
+A secret is required under `webhook.shortcut.secret`. Osmia checks the
+`Payload-Signature` header, the HMAC-SHA256 of the body in hex, against it.
+Without a secret, the endpoint returns 500 and accepts no requests.
 
 ### Supported events
 
@@ -150,10 +178,15 @@ processes actions where:
 - `entity_type` is `"story"`, and
 - `action` is `"update"`.
 
-If `webhook.shortcut_target_state_id` is configured, only story updates where
-the `workflow_state_id` changed to that specific state ID are forwarded. This
-prevents unrelated story edits (description changes, comments, etc.) from
-reaching the controller unnecessarily.
+With the Shortcut ticketing backend configured, only updates that transition
+into a configured trigger state are considered. Osmia fetches each matching
+story and applies the polling filters for trigger state, owner and labels.
+A story lookup has a 10-second deadline. Osmia skips missing stories (404) and
+returns 500 without dispatching any stories if another lookup fails. Polling
+still picks up the story on its next pass.
+
+Without the Shortcut ticketing backend, Osmia forwards signed story updates
+using the fields in the webhook payload.
 
 ### Example payload
 
@@ -324,7 +357,8 @@ field_mapping:
 ## incident.io
 
 The incident.io endpoint routes webhook events through a parallel
-reconciler entry point (`Reconciler.ProcessIncidentEvent`) rather than
+reconciler entry point (`Reconciler.AdmitIncidentEvent`, which checks the
+concurrent job limit and calls `Reconciler.ProcessIncidentEvent`) rather than
 the SCM ticketing pipeline that backs the other endpoints, so the
 controller does not require a repository or merge-request lifecycle for
 these events. The endpoint is intended for triage and similar use cases
@@ -355,6 +389,29 @@ incident.io emits). Configure via `webhook.incident_io`:
 
 Other event types are rejected with 400. To extend this, add a constant and a case in
 `internal/webhook/incident.go`.
+
+### incident.io: concurrent job limit
+
+Incident events are admitted against `guardrails.max_concurrent_jobs`,
+sharing the limit with tickets and review tasks:
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | The event was accepted. An event whose run is still in progress (same incident and event type) is accepted without starting another run, even at the limit. |
+| `429 Too Many Requests` | The controller is already running `guardrails.max_concurrent_jobs` jobs. The answer carries `Retry-After: 60`. Nothing is queued. |
+| `503 Service Unavailable` | The controller has just started and is still adopting the Jobs a previous process left running. The answer carries `Retry-After: 30`. |
+| `500 Internal Server Error` | The event could not be processed for another reason. |
+
+A refused incident is not lost: incident.io retries any non-2xx answer
+with backoff over the following 24 hours (see incident.io's
+[webhook documentation](https://docs.incident.io/api-reference/webhooks)).
+Its documentation describes its own backoff and does not mention
+`Retry-After`, so treat the header as advisory: a refused incident's triage
+run can start some time after the incident was opened. An
+event still refused after 24 hours is dropped, and can be replayed from
+incident.io's webhook settings. incident.io disables an endpoint whose
+deliveries keep failing for five days, so a limit that is reached for long
+periods needs raising rather than leaving incidents to retry.
 
 ### Fields surfaced to the agent
 
@@ -563,9 +620,8 @@ Without the YAML blocks, `POST /webhooks/incident-io` responds with 500
 ## Security
 
 !!! warning "Always configure signing secrets"
-    Running the webhook server without secrets means any actor who can reach the
-    endpoint can inject arbitrary tickets. Configure a secret for every source
-    you enable and rotate secrets regularly.
+    A source without a secret returns 500 and accepts no requests. Configure a
+    secret for every source you enable and rotate secrets regularly.
 
 - Signatures are validated using `crypto/hmac` constant-time comparison to
   prevent timing attacks.

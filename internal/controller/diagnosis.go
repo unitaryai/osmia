@@ -59,7 +59,7 @@ func eventSize(ev *agentstream.StreamEvent) int {
 		size += len(p.Content) + len(p.Role)
 	case *agentstream.ResultEvent:
 		size += len(p.Summary) + len(p.MergeRequestURL) + len(p.BranchName) +
-			len(p.RawResult) + len(p.RawStructured)
+			len(p.RawResult) + len(p.RawStructured) + len(p.RawLine)
 	case *agentstream.SystemEvent:
 		size += len(p.SessionID) + len(p.Subtype)
 	}
@@ -102,7 +102,14 @@ func (r *Reconciler) diagnoseFailure(ctx context.Context, tr *taskrun.TaskRun, r
 		return nil
 	}
 
-	if diag.SuggestedEngine == "" && r.config.Diagnosis.EnableEngineSwitch {
+	r.mu.RLock()
+	role := r.taskRunRole[tr.ID]
+	r.mu.RUnlock()
+	if tr.ParentTicketID != "" || role == "judge" {
+		if !slices.Contains(tr.EngineChain, diag.SuggestedEngine) {
+			diag.SuggestedEngine = ""
+		}
+	} else if diag.SuggestedEngine == "" && r.config.Diagnosis.EnableEngineSwitch {
 		diag.SuggestedEngine = r.suggestEngine(tr, diag.Mode)
 	}
 	return diag

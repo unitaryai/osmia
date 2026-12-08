@@ -5,7 +5,7 @@
 
 ## Overview
 
-Execution engines wrap AI coding tools (Claude Code, OpenAI Codex, Aider and others) and produce engine-agnostic `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs. Because the spec is separate from the Job, you can test engines without a cluster, run several AI tools from one controller, and add non-Kubernetes runtimes later.
+Execution engines wrap tools such as Claude Code, OpenAI Codex or an installation-configured command. They produce `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs.
 
 ## Interface summary
 
@@ -51,6 +51,8 @@ type Task struct {
     MemoryContext   string            // Prior-knowledge injected from episodic memory.
     PriorBranchName string            // Git branch from a previous attempt (git-based continuation).
     SessionID       string            // Claude Code session ID for --resume (session-persistence continuation).
+    ExecutionMode   ExecutionMode     // clone_push_mr, read_only or api_read; inferred from RepoURL when empty.
+    CheckoutRef     string            // Git ref a read_only task inspects (e.g. refs/merge-requests/12/head).
 }
 ```
 
@@ -62,6 +64,26 @@ type Task struct {
 | `SessionID` | Session persistence (opt-in) | Controller, on retry jobs only | `--resume <id>` restores the full conversation; the `## Continuation` prompt section is suppressed |
 
 On first attempts, the controller does not set either field. When session persistence is enabled, the engine itself derives a deterministic session ID from `TaskRunID` and launches Claude Code with `--session-id <id>`. On subsequent retries the controller passes the known session ID via `SessionID`, and the engine switches to `--resume <id>` to continue the prior conversation.
+
+#### Execution modes
+
+`Task.ExecutionMode` says how the agent treats the repository. The prompt-driven engines read it through `Task.ResolveExecutionMode()`, which also rejects a task that does not fit its mode (an unknown mode, a missing `RepoURL`, or a `CheckoutRef` that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as `deadbeef`, must be given as a full ref: `refs/heads/deadbeef`. The same applies to a branch starting with `+`, which git would otherwise read as a refspec force marker: `refs/heads/+feature`.
+
+| Mode | What the agent does | Selected when |
+|---|---|---|
+| `clone_push_mr` | Clones the repository, branches, commits, pushes and opens a merge request | `ExecutionMode` is empty and `RepoURL` is set (the ticketing default), or set explicitly |
+| `read_only` | Clones the repository and checks out `CheckoutRef` detached (the default branch when it is empty, even in a reused workspace), then reports in `result.json`. The agent is told never to branch, commit, push or open a merge request; the agent still has whatever SCM credentials the run is given | Set explicitly; requires `RepoURL` |
+| `api_read` | Works in `/workspace` with no checkout and only calls SCM or ticketing APIs (incident triage) | `ExecutionMode` is empty and `RepoURL` is empty, or set explicitly |
+
+Leaving `ExecutionMode` empty keeps the prompts and specs the prompt-driven engines produced before modes existed. These engines pass an explicitly set mode to the agent container as `OSMIA_EXECUTION_MODE`, after the engine configuration's own environment so it cannot be overridden.
+
+How each engine enforces `read_only`:
+
+- **Prompt-driven engines** use the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.
+- **Claude Code**: the job spec also denies `git push`, `git commit`, `git checkout -b`/`-B`, `git switch -c`/`-C`/`--create`/`--force-create`, `glab mr create` and `gh pr create` through `--disallowedTools`, after any configured `tool_blacklist`. These rules match by command prefix, so they stop the usual spellings rather than every one.
+- **Command** rejects `read_only` tasks before creating a job.
+
+The agent still clones with whatever SCM token the deployment injects. For a guarantee that does not depend on the agent, give `read_only` work a token with read-only scope.
 
 ### EngineConfig
 
@@ -258,6 +280,7 @@ The `PostToolUse` hook writes heartbeat telemetry to `/workspace/heartbeat.json`
 |---|---|---|
 | `ANTHROPIC_API_KEY` | K8s Secret `osmia-anthropic-key` | API authentication |
 | `OSMIA_TASK_ID` | Controller | Unique task identifier |
+| `OSMIA_TASK_RUN_ID` | Controller | Task run identifier, shared across its retries |
 | `OSMIA_TICKET_ID` | Controller | Source ticket identifier |
 | `OSMIA_REPO_URL` | Ticket | Repository to work on |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Engine | Always set to `1` |
@@ -456,6 +479,7 @@ engines:
 - Chromium runs under the agent pod's normal security settings: non-root, read-only root filesystem and all capabilities dropped. The browser is installed at build time under `/opt/ms-playwright`. Playwright needs a writable home and `/tmp`, which the pod already has.
 - Playwright browsers are tied to the Playwright version. An image built on this one that uses another Playwright version must run `playwright install chromium` with `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright` at build time.
 - Docker inside the agent pod is not supported. Build work tests against a development cluster instead.
+- Agent pods mount no Kubernetes service account token, so `kubectl` has no credentials of its own. Give it them explicitly: a kubeconfig, or cloud credentials from the pod's cloud identity, such as an EKS token (see [Giving agents a cloud identity](../getting-started/configuration.md#giving-agents-a-cloud-identity)).
 
 To add private tools, build your own image `FROM` this one.
 
@@ -762,6 +786,7 @@ Codex reads repository conventions from `AGENTS.md` (rather than `CLAUDE.md`). I
 |---|---|---|
 | `OPENAI_API_KEY` | K8s Secret `openai-api-key` | API authentication |
 | `OSMIA_TASK_ID` | Controller | Unique task identifier |
+| `OSMIA_TASK_RUN_ID` | Controller | Task run identifier, shared across its retries |
 | `OSMIA_TICKET_ID` | Controller | Source ticket identifier |
 | `OSMIA_REPO_URL` | Ticket | Repository to work on |
 
@@ -912,6 +937,40 @@ When `mcp_enabled: true` is set in the engine configuration, the `--mcp` flag is
 
 Cline does not support a hooks system. Guard rails are appended directly to the task prompt.
 
+### Command
+
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Tournament judging requires a prompt-driven engine.
+
+Command-engine review follow-ups run the same command with `OSMIA_FOLLOW_UP=true`, the MR URL in `OSMIA_PRIOR_MR_URL`, its source branch in `OSMIA_BRANCH`, and the source commit verified at dispatch in `OSMIA_HEAD_SHA`. Read the feedback from the read-only file at `OSMIA_REVIEW_COMMENTS_PATH`. The tool should check that the MR is still open and its source head still matches the supplied SHA before publishing.
+
+In shadow mode the controller requires `engines.command.shadow_command` and uses that argument list with `OSMIA_SHADOW=true`. Configure a command that performs no external writes and emits the same final NDJSON result as a live job. Live jobs use `command` and leave `OSMIA_SHADOW` unset.
+
+The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. Use stdout for diagnostics too, so the tool writes them in order. Print the result line, then exit without writing anything else to stdout or stderr. Kubernetes combines both streams in the pod logs Osmia reads. A line after the result makes the run fail without an automatic relaunch. [Kubernetes logging](https://kubernetes.io/docs/concepts/cluster-administration/logging/).
+
+A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason. If the running log stream misses the result, Osmia reads the completed pod's logs again. If those logs remain unreadable, the TaskRun fails without relaunching the tool.
+
+#### Merge release
+
+```yaml
+merge_release:
+  enabled: true
+  command: [tool, release]
+  allowed_authors: [publisher-bot]
+  target_branch: main
+```
+
+Set a positive Job deadline with `engines.command.active_deadline_seconds` or `guardrails.max_job_duration_minutes`. The command engine's explicit deadline takes precedence.
+
+The successful command attempt must report an open or merged request in the ticket's repository, from the branch named by `scm.branch_prefix` followed by the ticket ID. Set `allowed_authors` to the tool's SCM publishing usernames and `target_branch` to the release branch. SCM must confirm the author, target and creation time, from container start through two minutes after termination. Osmia retries temporary SCM lookup failures and waits for the container termination time. If it cannot arm a release because verification rejects the request, the SCM backend is missing, or SCM denies access, it completes the task and comments on the ticket with `release not armed: <reason>`. Osmia processes an already merged request as soon as it verifies it.
+
+A merge to the verified target can start one release Job per SCM instance, project, request number and merge SHA. The instance identity includes the API base URL path with trailing slashes removed. A merge to a different target closes the watch and prompts a comment on the original ticket. For a GitLab fast-forward merge, Osmia uses the MR head SHA when GitLab supplies neither a merge commit SHA nor a squash commit SHA. If SCM supplies no usable SHA, Osmia logs the omission and keeps watching. The Job uses the command engine's image and secret references, the release command and the task environment plus `OSMIA_MERGE_REQUEST_URL` and `OSMIA_MERGE_SHA`. It has zero retries and disables service-account token automount.
+
+Job creation times out after four seconds or when the nine-minute submission window ends. After an interrupted launch, Osmia adopts an existing Job. Once an unconfirmed claim is ten minutes old, Osmia can submit under the same name if the Job is absent, no release Pods are active, and the merge is still newest. A rejected Job fails immediately. If a running Job disappears, Osmia holds the destination until its Pods are terminal, then reports that manual investigation is needed. Ticket comments identify the release outcome and use up to five delivery attempts with exponential backoff.
+
+Osmia runs one release at a time per SCM backend, instance, project and target branch. It keeps the newest waiting merge across restarts, ordered by SCM merge time and then request number. Requests with a missing merge time stay under watch. The next Job starts after the active release succeeds or fails. Osmia comments on superseded and late requests with the newer request and SHA, retrying after SCM outages and checking for an existing note before posting. The release command owns versioning and tagging.
+
+Merge release works with `review_response` disabled. It uses the SQLite TaskRun store. Mount persistent storage at `/data` for the default database path, or configure a SQLite path on persistent storage. In Helm, set `persistence.enabled: true`.
+
 ## Engine selection
 
 The controller selects engines in this order:
@@ -981,11 +1040,7 @@ func (e *MyEngine) BuildExecutionSpec(task engine.Task, config engine.EngineConf
     return &engine.ExecutionSpec{
         Image:   image,
         Command: []string{"my-cli", "--prompt", prompt},
-        Env: map[string]string{
-            "OSMIA_TASK_ID":   task.ID,
-            "OSMIA_TICKET_ID": task.TicketID,
-            "OSMIA_REPO_URL":  task.RepoURL,
-        },
+        Env:     task.Environment(),
         SecretEnv: map[string]string{
             "MY_API_KEY": "my-api-key-secret",
         },

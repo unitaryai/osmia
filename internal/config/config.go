@@ -5,13 +5,23 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/aider"
+	"github.com/unitaryai/osmia/pkg/engine/claudecode"
+	"github.com/unitaryai/osmia/pkg/engine/cline"
+	"github.com/unitaryai/osmia/pkg/engine/codex"
+	"github.com/unitaryai/osmia/pkg/engine/command"
+	"github.com/unitaryai/osmia/pkg/engine/opencode"
 )
 
 // Config is the top-level configuration for the Osmia controller,
 // loaded from osmia-config.yaml.
 type Config struct {
+	Shadow               bool                       `yaml:"shadow"`
 	Ticketing            TicketingConfig            `yaml:"ticketing"`
 	Notifications        NotificationsConfig        `yaml:"notifications"`
 	Secrets              SecretsConfig              `yaml:"secrets"`
@@ -38,7 +48,53 @@ type Config struct {
 	CompetitiveExecution CompetitiveExecutionConfig `yaml:"competitive_execution"`
 	Audit                AuditConfig                `yaml:"audit"`
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
+	MergeRelease         MergeReleaseConfig         `yaml:"merge_release"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
+	Callbacks            CallbacksConfig            `yaml:"callbacks"`
+	ReviewTasks          ReviewTasksConfig          `yaml:"review_tasks"`
+}
+
+// CallbacksConfig configures the callbacks that send a run's result to the
+// callback URL its task carried, once the run has ended. Callbacks are signed
+// with a shared secret read from a Kubernetes Secret. SigningSecret and
+// AllowedHosts are set together or not at all: with neither, callbacks are
+// off and every callback is refused and logged; with only one, validation
+// fails, and a signing secret that cannot be read or is empty stops the
+// controller at start-up. See docs/api/callbacks.md for the payload and how
+// to verify it.
+type CallbacksConfig struct {
+	// SigningSecret names the Kubernetes Secret holding the HMAC key
+	// callbacks are signed with.
+	SigningSecret string `yaml:"signing_secret,omitempty"`
+	// SigningSecretKey is the key within SigningSecret. Default:
+	// "signing_secret".
+	SigningSecretKey string `yaml:"signing_secret_key,omitempty"`
+	// AllowedHosts are the only hosts callbacks may be sent to, matched
+	// exactly and without regard to case. A callback to any other host is
+	// refused and recorded on the run.
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty"`
+	// AllowInsecureHTTP also allows http callback URLs. Only for local
+	// testing: the result and its signature would cross the network in
+	// clear text.
+	AllowInsecureHTTP bool `yaml:"allow_insecure_http,omitempty"`
+	// RequestTimeoutSeconds bounds each callback request. Default: 10.
+	RequestTimeoutSeconds int `yaml:"request_timeout_seconds,omitempty"`
+	// MaxAttempts is the most requests made for one callback. Network
+	// errors and 5xx answers are retried with exponential backoff; any other
+	// answer is final. Default: 5.
+	MaxAttempts int `yaml:"max_attempts,omitempty"`
+	// MaxFindingsBytes is the largest structured output sent as the
+	// callback's findings; larger output is replaced by null and a reason.
+	// Default: 1048576 (1 MiB).
+	MaxFindingsBytes int `yaml:"max_findings_bytes,omitempty"`
+}
+
+// MergeReleaseConfig runs an installation-configured command after a merge.
+type MergeReleaseConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	Command        []string `yaml:"command"`
+	AllowedAuthors []string `yaml:"allowed_authors"`
+	TargetBranch   string   `yaml:"target_branch"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.
@@ -52,7 +108,9 @@ type ReviewResponseConfig struct {
 	// MinSeverity sets the minimum comment severity that triggers a follow-up.
 	// Must be one of "info", "warning", or "error". Default: "warning".
 	MinSeverity string `yaml:"min_severity"`
-	// MaxFollowUpJobs is the maximum number of follow-up jobs per PR. Default: 3.
+	// BotAuthors restricts actionable review comments to these usernames when set.
+	BotAuthors []string `yaml:"bot_authors"`
+	// MaxFollowUpJobs is the default per-PR revision budget. Default: 3.
 	MaxFollowUpJobs int `yaml:"max_follow_up_jobs"`
 	// ReplyToComments causes Osmia to reply to actionable comments
 	// acknowledging that it is addressing them. Default: true.
@@ -74,13 +132,35 @@ type ReviewResponseConfig struct {
 	// so that actionable review feedback is not lost. Merged with built-in
 	// defaults (e.g. "osmia", "dependabot"). Case-insensitive.
 	IgnoreSummaryAuthors []string `yaml:"ignore_summary_authors,omitempty"`
-	// FixFailedPipelines makes Osmia start a follow-up job when the CI
-	// pipeline on a pull request it opened fails, passing the failed jobs and
-	// the end of their logs. These follow-ups count against MaxFollowUpJobs,
-	// so a pipeline that fails for reasons the agent cannot fix stops being
-	// retried. Needs an SCM backend that reports pipeline status (GitHub and
-	// GitLab do). Default: false.
+	// FixFailedPipelines passes failed jobs and log tails to a follow-up.
+	// It requires SCM pipeline support. Pipeline-only jobs share the revision budget.
 	FixFailedPipelines bool `yaml:"fix_failed_pipelines"`
+}
+
+// UnmarshalYAML distinguishes an omitted bot author list from a null value.
+func (c *ReviewResponseConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain ReviewResponseConfig
+	if err := value.Decode((*plain)(c)); err != nil {
+		return err
+	}
+
+	var fields struct {
+		BotAuthors yaml.Node `yaml:"bot_authors"`
+	}
+	if err := value.Decode(&fields); err != nil {
+		return err
+	}
+	node := &fields.BotAuthors
+	for node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node.Kind == 0 {
+		return nil
+	}
+	if node.Kind != yaml.SequenceNode || len(node.Content) != len(c.BotAuthors) {
+		return fmt.Errorf("review_response.bot_authors must be a list of non-blank usernames")
+	}
+	return nil
 }
 
 // CompetitiveExecutionConfig configures competitive execution with tournament selection.
@@ -115,6 +195,11 @@ type ExecutionConfig struct {
 	// `karpenter.sh/do-not-disrupt: "true"`; an evicted agent loses its work
 	// and its cost. Annotations Osmia sets itself take precedence over these.
 	PodAnnotations map[string]string `yaml:"pod_annotations,omitempty"`
+	// ServiceAccountName is the service account every agent job's pod runs
+	// as, so that a cloud role can be bound to agents alone. The account must
+	// already exist in the namespace the jobs run in. Empty leaves the pod on
+	// the namespace's default account.
+	ServiceAccountName string `yaml:"service_account_name,omitempty"`
 }
 
 // SandboxConfig holds settings for gVisor-based sandboxed execution.
@@ -307,9 +392,78 @@ type EnginesConfig struct {
 	FallbackEngines []string                `yaml:"fallback_engines"`
 	ClaudeCode      *ClaudeCodeEngineConfig `yaml:"claude-code,omitempty"`
 	Codex           *CodexEngineConfig      `yaml:"codex,omitempty"`
+	Command         *command.Config         `yaml:"command,omitempty"`
 	Aider           *AiderEngineConfig      `yaml:"aider,omitempty"`
 	OpenCode        *OpenCodeEngineConfig   `yaml:"opencode,omitempty"`
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
+}
+
+// UnmarshalYAML restricts shadow commands and repository-scoped refs to the command engine.
+func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
+	type fields EnginesConfig
+	if err := value.Decode((*fields)(e)); err != nil {
+		return err
+	}
+
+	var blocks map[string]yaml.Node
+	if err := value.Decode(&blocks); err != nil {
+		return err
+	}
+	if _, exists := blocks["shadow_command"]; exists {
+		return fmt.Errorf("shadow_command is only supported under engines.command")
+	}
+	type secretRefs struct {
+		SecretKeyRefs map[string]engine.SecretKeyRef `yaml:"secret_key_refs"`
+	}
+	for name, block := range blocks {
+		if name == command.Name || (block.Kind != yaml.MappingNode && block.Kind != yaml.AliasNode) {
+			continue
+		}
+		var settings struct {
+			secretRefs `yaml:",inline"`
+			Sidecars   []secretRefs         `yaml:"sidecars"`
+			Other      map[string]yaml.Node `yaml:",inline"`
+		}
+		if err := block.Decode(&settings); err != nil {
+			return fmt.Errorf("engines.%s: %w", name, err)
+		}
+		if _, exists := settings.Other["shadow_command"]; exists {
+			return fmt.Errorf("shadow_command is only supported under engines.command")
+		}
+		for _, container := range append(settings.Sidecars, settings.secretRefs) {
+			for _, ref := range container.SecretKeyRefs {
+				if ref.PerRepository {
+					return fmt.Errorf("engines.%s: per_repository is only supported by the command engine", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// DefaultChain returns the configured engines in their attempt order.
+func (e EnginesConfig) DefaultChain() []string {
+	first := e.Default
+	if first == "" {
+		first = claudeCodeEngine
+	}
+	return append([]string{first}, e.FallbackEngines...)
+}
+
+func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {
+	switch {
+	case name == claudeCodeEngine:
+		return claudecode.New()
+	case name == "aider" && e.Aider != nil:
+		return aider.New()
+	case name == "cline" && e.Cline != nil:
+		return cline.New()
+	case name == "codex" && e.Codex != nil:
+		return codex.New()
+	case name == "opencode" && e.OpenCode != nil:
+		return opencode.New()
+	}
+	return nil
 }
 
 // ImageFor returns the configured container image for the named engine, or an
@@ -876,8 +1030,7 @@ type TranscriptConfig struct {
 // This allows operators to inject secrets from Kubernetes Secrets (via the
 // chart's env/envFrom values) without baking them into the ArgoCD-tracked
 // configuration. Unset variables expand to empty strings per os.ExpandEnv
-// semantics. The expansion is not escapable — a literal "$" followed by
-// an identifier must be supplied via an env var.
+// semantics. The Kubernetes escape $$(NAME) is preserved.
 //
 // Important: wrap every reference in YAML double quotes. Substitution
 // happens on the raw bytes before YAML parsing, so a substituted value
@@ -897,7 +1050,11 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 
-	data = []byte(os.ExpandEnv(string(data)))
+	parts := strings.Split(string(data), "$$(")
+	for i, part := range parts {
+		parts[i] = os.ExpandEnv(part)
+	}
+	data = []byte(strings.Join(parts, "$$("))
 
 	cfg := &Config{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {

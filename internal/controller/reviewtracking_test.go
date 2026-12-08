@@ -11,6 +11,7 @@ import (
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
@@ -24,6 +25,7 @@ var restoreNow = time.Date(2026, 10, 27, 11, 16, 0, 0, time.UTC)
 // succeeded builds a persisted, succeeded originating TaskRun that opened prURL.
 func succeeded(id, prURL string, finished time.Time) *taskrun.TaskRun {
 	tr := taskrun.New(id, id, "T-1", "claude-code")
+	tr.CurrentEngine = tr.Engine
 	tr.State = taskrun.StateSucceeded
 	tr.CreatedAt = finished.Add(-10 * time.Minute)
 	tr.UpdatedAt = finished
@@ -59,12 +61,11 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 			OriginalTitle:       "UC2: fail a policy",
 			OriginalDescription: "## Problem",
 			RepoURL:             repo,
-			FollowUpCount:       0,
 			HandledUntil:        finished,
 		}, got[0])
 	})
 
-	t.Run("follow-ups carry over the budget and move the handled point forward", func(t *testing.T) {
+	t.Run("legacy follow-ups move the handled point forward", func(t *testing.T) {
 		second := finished.Add(40 * time.Minute)
 		runs := []*taskrun.TaskRun{
 			succeeded("tr-1", mr256, finished),
@@ -75,7 +76,6 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		got := reviewTrackingFromTaskRuns(runs, restoreNow)
 
 		require.Len(t, got, 1)
-		assert.Equal(t, 2, got[0].FollowUpCount)
 		assert.Equal(t, second, got[0].HandledUntil)
 		assert.Equal(t, second, got[0].LastFollowUpAt, "failed pipelines are judged against the last real follow-up")
 	})
@@ -95,6 +95,13 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		noResult.Result = nil
 
 		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{failed, noPR, noResult}, restoreNow))
+	})
+
+	t.Run("shadow runs are excluded from review monitoring", func(t *testing.T) {
+		run := succeeded("shadow-1", mr256, finished)
+		run.Shadow = true
+
+		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{run}, restoreNow))
 	})
 
 	t.Run("PRs older than the restore window are not resurrected", func(t *testing.T) {
@@ -145,7 +152,7 @@ func TestRestoreReviewTracking_SurvivesRestart(t *testing.T) {
 	require.NoError(t, store.Save(ctx, succeeded("tr-t1", mr256, time.Now().Add(-20*time.Minute))))
 
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(),
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(),
 		WithTaskRunStore(store),
 		WithReviewPoller(poller),
 	)
@@ -157,12 +164,36 @@ func TestRestoreReviewTracking_SurvivesRestart(t *testing.T) {
 	assert.True(t, poller.IsTracked(mr256))
 }
 
+// TestRestoreReviewTracking_SkipsRunsWithoutTicket checks that a restart
+// does not start watching a PR named by a run without a ticket lifecycle,
+// such as a review task, whose agent may report any PR URL.
+func TestRestoreReviewTracking_SkipsRunsWithoutTicket(t *testing.T) {
+	const reviewMR = "https://gitlab.com/acme/widgets/-/merge_requests/9"
+	store := taskrun.NewMemoryStore()
+	ctx := context.Background()
+	require.NoError(t, store.Save(ctx, succeeded("tr-t1", mr256, time.Now().Add(-20*time.Minute))))
+	reviewRun := succeeded("tr-review", reviewMR, time.Now().Add(-20*time.Minute))
+	reviewRun.UseCase = usecase.NameReview
+	require.NoError(t, store.Save(ctx, reviewRun))
+
+	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(),
+		WithTaskRunStore(store),
+		WithReviewPoller(poller),
+	)
+
+	r.restoreReviewTracking(ctx)
+
+	assert.True(t, poller.IsTracked(mr256))
+	assert.False(t, poller.IsTracked(reviewMR))
+}
+
 // TestRegisterForReview_FallsBackToTaskRun covers a restart while the job was
 // still running: the ticket cache is empty when it finishes, and previously
 // its MR was then never registered at all.
 func TestRegisterForReview_FallsBackToTaskRun(t *testing.T) {
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(), WithReviewPoller(poller))
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(), WithReviewPoller(poller))
 
 	tr := succeeded("tr-t1", mr256, time.Now())
 	tr.TicketTitle = "UC2: fail a policy"

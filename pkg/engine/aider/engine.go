@@ -121,15 +121,16 @@ func (e *AiderEngine) BuildExecutionSpec(task engine.Task, config engine.EngineC
 		"--message", prompt,
 	}
 
-	env := map[string]string{
-		"OSMIA_TASK_ID":   task.ID,
-		"OSMIA_TICKET_ID": task.TicketID,
-		"OSMIA_REPO_URL":  task.RepoURL,
-	}
+	env := task.Environment()
 
 	// Merge any extra environment variables from the engine config.
 	for k, v := range config.Env {
 		env[k] = v
+	}
+	// An explicit execution mode wins over the engine config so the two
+	// cannot contradict each other.
+	if task.ExecutionMode != "" {
+		env[engine.ExecutionModeEnvVar] = string(task.ExecutionMode)
 	}
 
 	secretEnv := e.buildSecretEnv()
@@ -149,6 +150,7 @@ func (e *AiderEngine) BuildExecutionSpec(task engine.Task, config engine.EngineC
 	spec := &engine.ExecutionSpec{
 		Image:                 image,
 		Command:               command,
+		LiteralCommand:        true,
 		Env:                   env,
 		SecretEnv:             secretEnv,
 		ResourceRequests:      config.ResourceRequests,
@@ -182,6 +184,10 @@ func (e *AiderEngine) buildSecretEnv() map[string]string {
 func (e *AiderEngine) BuildPrompt(task engine.Task) (string, error) {
 	if task.Title == "" {
 		return "", fmt.Errorf("task title must not be empty")
+	}
+	mode, err := task.ResolveExecutionMode()
+	if err != nil {
+		return "", err
 	}
 
 	var b strings.Builder
@@ -227,8 +233,17 @@ func (e *AiderEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("If an .aider.conf.yml file is present, it will be used for Aider configuration.\n\n")
 
 	b.WriteString("## Instructions\n\n")
-	b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
-	b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
+	if task.Shadow {
+		b.WriteString(engine.ShadowInstructions)
+		b.WriteString("\n")
+	}
+	if mode == engine.ModeReadOnly {
+		b.WriteString(engine.ReadOnlyInstructions(task))
+		b.WriteString("\n")
+	} else if !task.Shadow {
+		b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
+		b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
+	}
 
 	// Guard rails embedded in prompt text (no hooks available).
 	b.WriteString("## Guard Rails\n\n")
@@ -237,7 +252,7 @@ func (e *AiderEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("- Do NOT modify or read files matching sensitive patterns (*.env, **/secrets/**, *.key, *.pem)\n")
 	b.WriteString("- Do NOT make network requests to external services other than the repository remote\n")
 	b.WriteString("- Do NOT install packages or dependencies without explicit instructions to do so\n")
-	b.WriteString("- Do NOT push commits directly; stage and commit changes locally only\n")
+	b.WriteString(engine.GitGuardRail(mode))
 
 	return b.String(), nil
 }

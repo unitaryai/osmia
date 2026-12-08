@@ -8,6 +8,9 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
 )
 
 // TokenUsage tracks token consumption for cost accounting.
@@ -32,7 +35,12 @@ type TaskResult struct {
 	// own result shape without widening this struct. Nil when the run had no
 	// schema.
 	RawStructured json.RawMessage `json:"raw_structured,omitempty"`
+	// RawResult preserves a shadow agent's result when it has no structured output envelope.
+	RawResult json.RawMessage `json:"raw_result,omitempty"`
 }
+
+// ShadowInstructions keeps changes local and provides a result through the pod status.
+const ShadowInstructions = "This is a shadow run. Work locally and run relevant checks. Do not modify the ticket, push branches, or open or update a pull or merge request. At the end, write one JSON object with success (boolean), summary (string), and any extra result fields to /dev/termination-log. Keep it under 4 KiB.\n"
 
 // Resources describes CPU and memory requirements.
 type Resources struct {
@@ -40,32 +48,68 @@ type Resources struct {
 	Memory string `json:"memory"`
 }
 
-// VolumeMount describes a volume to mount into the execution container.
-// When ConfigMapName is set, the volume uses a ConfigMap source instead of
-// the default emptyDir. SubPath allows mounting a single key as a specific
-// filename without shadowing the mount directory.
+// VolumeMount declares a pod volume and optionally mounts it into the agent.
+// The source is a PVC, ConfigMap or emptyDir in that order.
 type VolumeMount struct {
 	Name      string `json:"name"`
-	MountPath string `json:"mount_path"`
-	ReadOnly  bool   `json:"read_only,omitempty"`
+	MountPath string `json:"mount_path" yaml:"mount_path,omitempty"`
+	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
 	// SubPath mounts a single entry from the volume instead of the whole volume.
-	SubPath string `json:"sub_path,omitempty"`
+	SubPath string `json:"sub_path,omitempty" yaml:"sub_path,omitempty"`
 	// ConfigMapName, when set, uses a ConfigMap as the volume source.
-	ConfigMapName string `json:"configmap_name,omitempty"`
+	ConfigMapName string `json:"configmap_name,omitempty" yaml:"configmap_name,omitempty"`
 	// ConfigMapKey, when set alongside ConfigMapName, projects only this key.
-	ConfigMapKey string `json:"configmap_key,omitempty"`
+	ConfigMapKey string `json:"configmap_key,omitempty" yaml:"configmap_key,omitempty"`
 	// PVCName, when set, uses a PersistentVolumeClaim as the volume source.
 	// Takes precedence over ConfigMapName when both are set.
-	PVCName string `json:"pvc_name,omitempty"`
+	PVCName string `json:"pvc_name,omitempty" yaml:"pvc_name,omitempty"`
+}
+
+// SidecarMount mounts a named pod volume into a sidecar.
+type SidecarMount struct {
+	Name      string `json:"name" yaml:"name"`
+	MountPath string `json:"mount_path" yaml:"mount_path"`
+	ReadOnly  bool   `json:"read_only,omitempty" yaml:"read_only,omitempty"`
+}
+
+// Sidecar describes an auxiliary container with its own environment and mounts.
+// An empty Image uses the primary container's image.
+type Sidecar struct {
+	Name             string                  `json:"name" yaml:"name"`
+	Image            string                  `json:"image,omitempty" yaml:"image,omitempty"`
+	Command          []string                `json:"command,omitempty" yaml:"command,omitempty"`
+	Env              map[string]string       `json:"env,omitempty" yaml:"env,omitempty"`
+	SecretKeyRefs    map[string]SecretKeyRef `json:"secret_key_refs,omitempty" yaml:"secret_key_refs,omitempty"`
+	VolumeMounts     []SidecarMount          `json:"volume_mounts,omitempty" yaml:"volume_mounts,omitempty"`
+	RunAsUser        int64                   `json:"run_as_user" yaml:"run_as_user"`
+	RunAsGroup       *int64                  `json:"run_as_group,omitempty" yaml:"run_as_group,omitempty"`
+	ResourceRequests Resources               `json:"resource_requests,omitempty" yaml:"resource_requests,omitempty"`
+	ResourceLimits   Resources               `json:"resource_limits,omitempty" yaml:"resource_limits,omitempty"`
+}
+
+// UnmarshalYAML decodes a sidecar and rejects whole-Secret imports.
+func (s *Sidecar) UnmarshalYAML(unmarshal func(any) error) error {
+	type fields Sidecar
+	var config struct {
+		fields    `yaml:",inline"`
+		SecretEnv any `yaml:"secret_env"`
+	}
+	if err := unmarshal(&config); err != nil {
+		return err
+	}
+	if config.SecretEnv != nil {
+		return fmt.Errorf("sidecars require secret_key_refs instead of secret_env")
+	}
+	*s = Sidecar(config.fields)
+	return nil
 }
 
 // Task represents a unit of work to be performed by an engine.
 type Task struct {
 	ID       string `json:"id"`
 	TicketID string `json:"ticket_id"`
-	// TaskRunID uniquely identifies this execution attempt. Multiple retries
-	// of the same ticket produce different TaskRunIDs. Used by the session
-	// store to isolate per-run storage paths.
+	// TaskRunID uniquely identifies a task run and stays the same across its retries.
+	// The session store uses it to isolate per-run storage paths.
 	TaskRunID   string `json:"task_run_id,omitempty"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
@@ -74,6 +118,8 @@ type Task struct {
 	// URL). Used in the prompt to instruct the agent to reference the ticket
 	// in merge request titles and descriptions.
 	TicketURL string `json:"ticket_url,omitempty"`
+	// Shadow keeps the agent's work in its workspace.
+	Shadow bool `json:"shadow,omitempty"`
 	// BranchPrefix is prepended to the ticket ID to form the branch name
 	// and the ticket reference in MR titles (e.g. "sc-" for Shortcut).
 	// Default: "osmia/".
@@ -94,10 +140,50 @@ type Task struct {
 	// instruct the agent to push additional commits to the existing branch
 	// rather than creating a new MR.
 	PriorMergeRequestURL string `json:"prior_merge_request_url,omitempty"`
+	// ReviewHeadSHA pins a review follow-up to the SCM-reported source commit.
+	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
+	// ReviewCommentsPath identifies a review follow-up and its mounted feedback file.
+	ReviewCommentsPath string `json:"review_comments_path,omitempty"`
 	// SessionID, when non-empty, tells the engine to resume the named Claude
 	// Code session via --resume. Set by the controller on retry jobs when
 	// session persistence is enabled.
 	SessionID string `json:"session_id,omitempty"`
+	// ExecutionMode, when non-empty, chooses how the agent treats the
+	// repository (see ExecutionMode). When empty, engines infer it from
+	// RepoURL; use ResolveExecutionMode rather than reading it directly.
+	ExecutionMode ExecutionMode `json:"execution_mode,omitempty"`
+	// CheckoutRef is the git ref a read_only task inspects, for example a
+	// merge request's source branch or refs/merge-requests/12/head. Empty
+	// means the repository's default branch. Ignored in other modes.
+	CheckoutRef string `json:"checkout_ref,omitempty"`
+	// CallbackURL, when non-empty, is where the controller posts the run's
+	// result once the run has ended. Engines do not use it.
+	CallbackURL string `json:"callback_url,omitempty"`
+}
+
+// Environment returns the task identifiers and repository passed to the pod.
+func (t Task) Environment() map[string]string {
+	env := t.environment()
+	if t.TaskRunID == "" {
+		delete(env, "OSMIA_TASK_RUN_ID")
+	}
+	return env
+}
+
+// TaskEnvironmentKeys returns the environment names reserved for task metadata.
+func TaskEnvironmentKeys() []string {
+	names := append(slices.Collect(maps.Keys(Task{}.environment())), ExecutionModeEnvVar)
+	slices.Sort(names)
+	return names
+}
+
+func (t Task) environment() map[string]string {
+	return map[string]string{
+		"OSMIA_TASK_ID":     t.ID,
+		"OSMIA_TASK_RUN_ID": t.TaskRunID,
+		"OSMIA_TICKET_ID":   t.TicketID,
+		"OSMIA_REPO_URL":    t.RepoURL,
+	}
 }
 
 // EngineConfig holds engine-specific configuration.
@@ -112,6 +198,10 @@ type EngineConfig struct {
 	ToolBlacklist      []string          `json:"tool_blacklist,omitempty"`
 	JSONSchema         string            `json:"json_schema,omitempty"`
 	AppendSystemPrompt string            `json:"append_system_prompt,omitempty"`
+	// Model, when non-empty, is the model the agent uses for this run in
+	// place of the engine's own default. Only engines that implement
+	// ModelSelector honour it; callers must check that before setting it.
+	Model string `json:"model,omitempty"`
 	// StreamingEnabled enables streaming output mode (stream-json) even
 	// without a JSON schema. When true, the engine uses --output-format
 	// stream-json and --verbose for richer event data.
@@ -134,17 +224,36 @@ type EngineConfig struct {
 // whose key names differ from the desired environment variable names.
 type SecretKeyRef struct {
 	// SecretName is the name of the Kubernetes Secret.
-	SecretName string `json:"secret_name"`
+	SecretName string `json:"secret_name" yaml:"secret_name"`
 	// Key is the key within the Secret whose value will be injected.
-	Key string `json:"key"`
+	Key string `json:"key" yaml:"key"`
+	// PerRepository selects the Secret from the command engine's repository map.
+	PerRepository bool `json:"per_repository,omitempty" yaml:"per_repository,omitempty"`
+}
+
+// CommandName is the identifier of the command engine.
+const CommandName = "command"
+
+// IsModelCredentialEnv reports whether the name is reserved for a model credential.
+func IsModelCredentialEnv(name string) bool {
+	switch name {
+	case "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GOOGLE_API_KEY", "OPENAI_API_KEY":
+		return true
+	default:
+		return false
+	}
 }
 
 // ExecutionSpec is an engine-agnostic description of what to run.
 // The core JobBuilder translates this into a K8s Job (or Docker run, etc).
 type ExecutionSpec struct {
-	Image   string            `json:"image"`
-	Command []string          `json:"command"`
-	Env     map[string]string `json:"env"`
+	Image   string   `json:"image"`
+	Command []string `json:"command"`
+	// LiteralCommand preserves dollar expressions in Kubernetes command arguments.
+	LiteralCommand bool              `json:"literal_command,omitempty"`
+	Env            map[string]string `json:"env"`
+	// Shadow is set by the controller after validating the shadow credentials.
+	Shadow bool `json:"-"`
 	// SecretEnv maps env var names to Kubernetes Secret names. The entire
 	// named secret is mounted via envFrom (all keys become env vars). Use
 	// SecretKeyRefs when the secret key name differs from the env var name.
@@ -155,6 +264,7 @@ type ExecutionSpec struct {
 	ResourceRequests      Resources               `json:"resource_requests"`
 	ResourceLimits        Resources               `json:"resource_limits"`
 	Volumes               []VolumeMount           `json:"volumes"`
+	Sidecars              []Sidecar               `json:"sidecars,omitempty"`
 	ActiveDeadlineSeconds int                     `json:"active_deadline_seconds"`
 }
 
@@ -179,7 +289,7 @@ type SessionStore interface {
 	Cleanup(ctx context.Context, taskRunID string) error
 }
 
-// ExecutionEngine wraps an AI coding tool (Claude Code, Codex, etc).
+// ExecutionEngine wraps a tool that runs tasks.
 type ExecutionEngine interface {
 	// BuildExecutionSpec returns a runtime-agnostic spec; the core JobBuilder
 	// handles translation to K8s Jobs, Docker containers, etc.

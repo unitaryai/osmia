@@ -3,19 +3,98 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/unitaryai/osmia/internal/callback"
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		fallback []string
+	}{
+		{name: "retry"},
+		{name: "fallback", fallback: []string{"aider"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			cfg := testConfig()
+			cfg.Engines.Default = "codex"
+			cfg.Engines.FallbackEngines = tt.fallback
+			client := fake.NewSimpleClientset()
+			jobs := client.BatchV1().Jobs(recoveryNamespace)
+			store := &relaunchInterruptStore{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+			backend := newMockTicketing(nil)
+			newReconciler := func() *Reconciler {
+				return NewReconciler(cfg, testLogger(),
+					WithEngine(&mockEngine{name: "codex"}),
+					WithEngine(&mockEngine{name: "aider"}),
+					WithTaskRunStore(store),
+					WithTicketing(backend),
+					WithK8sClient(client),
+					WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)),
+					WithNamespace(recoveryNamespace),
+				)
+			}
+
+			first := newReconciler()
+			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Fix a bug", RepoURL: "https://github.com/org/repo"}
+			require.NoError(t, first.ProcessTicket(ctx, ticket))
+			tr, ok := first.GetTaskRun("TICKET-1-1")
+			require.True(t, ok)
+			original, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+			require.NoError(t, err)
+			original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+				return false, nil, nil
+			})
+			store.interruptRunningSave = true
+			require.NoError(t, first.reconcileOnce(ctx))
+
+			runThroughRecovery(t, newReconciler())
+
+			assert.Equal(t, []string{ticket.ID}, backend.markedComplete)
+			assert.Empty(t, backend.markedFailed)
+			allJobs, err := jobs.List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Len(t, allJobs.Items, 2)
+		})
+	}
+}
+
+type relaunchInterruptStore struct {
+	*snapshotStore
+	interruptRunningSave bool
+}
+
+func (s *relaunchInterruptStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if s.interruptRunningSave && tr.State == taskrun.StateRunning {
+		s.interruptRunningSave = false
+		return context.Canceled
+	}
+	return s.snapshotStore.Save(ctx, tr)
+}
 
 // TestRelaunchClearsPreviousResult checks that each way of starting a new
 // Job for a task run drops the result of the attempt it replaces. A kept
@@ -60,6 +139,41 @@ func TestRelaunchClearsPreviousResult(t *testing.T) {
 			assert.Equal(t, priorMR, tr.PriorMergeRequestURL)
 		})
 	}
+}
+
+func TestLaunchFallbackJobPersistsWithoutHoldingReconcilerLock(t *testing.T) {
+	tr := retryingTaskRunWithFailedResult()
+	r := relaunchReconciler(tr, fake.NewSimpleClientset())
+	store := &saveObserverStore{
+		snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()},
+		observe: func() {
+			require.True(t, r.mu.TryLock(), "store write must leave the reconciler lock available")
+			r.mu.Unlock()
+		},
+	}
+	r.taskRunStore = store
+
+	r.launchFallbackJob(context.Background(), tr, "codex")
+
+	launchedJob := tr.JobName
+	require.NotEmpty(t, launchedJob)
+	tr.JobName = "unsaved-change"
+
+	saved, err := store.Get(context.Background(), tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateRunning, saved.State)
+	assert.Equal(t, launchedJob, saved.JobName)
+	assert.Nil(t, saved.Result)
+}
+
+type saveObserverStore struct {
+	*snapshotStore
+	observe func()
+}
+
+func (s *saveObserverStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	s.observe()
+	return s.snapshotStore.Save(ctx, tr)
 }
 
 // TestLaunchRetryJobKeepsResultWhenJobCreateFails checks that the previous
@@ -133,6 +247,91 @@ func TestHandleJobFailedFailsRunWhenRetryCannotStart(t *testing.T) {
 	assert.True(t, tr.IsTerminal(), "a run whose retry never started must not block new triggers")
 }
 
+func TestFailedRunReportsFailureOnlyAfterSave(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		retries  int
+		fallback []string
+	}{
+		{name: "terminal failure"},
+		{name: "retry cannot start", retries: 1},
+		{name: "fallback cannot start", fallback: []string{"claude-code", "codex"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			receiver := newCallbackReceiver(t, http.StatusNoContent)
+			tr := runningRun("tr-1", "key-1", "job-1", time.Now())
+			tr.CallbackURL = receiver.url()
+			tr.CurrentEngine = "claude-code"
+			tr.EngineAttempts = []string{tr.CurrentEngine}
+			tr.MaxRetries = tt.retries
+			job := agentJob(tr.JobName)
+			job.Status.Conditions = []batchv1.JobCondition{{
+				Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+				Reason: batchv1.JobReasonDeadlineExceeded, Message: "job hit its deadline",
+			}}
+			client := fake.NewSimpleClientset(job)
+			client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("api server unavailable")
+			})
+			store := &failedRunSaveInterrupt{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+			require.NoError(t, store.Save(ctx, tr))
+			backend := newMockTicketing(nil)
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store), WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(backend),
+				WithEngine(&mockEngine{name: "claude-code"}), WithEngine(&mockEngine{name: "codex"}),
+				WithJobBuilder(&mockJobBuilder{}), WithCallbackHandler(testCallbackHandler(callbackSecret)),
+			)
+			r.trackRun(tr.IdempotencyKey, tr)
+			r.engineChains[tr.IdempotencyKey] = tt.fallback
+
+			tickAndWait(r)
+
+			assert.Empty(t, backend.markedFailed, "the failed save must suppress the ticket update")
+			require.Empty(t, receiver.received(), "the failed save must suppress the callback")
+			lookupFailed := false
+			client.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if lookupFailed {
+					return false, nil, nil
+				}
+				lookupFailed = true
+				return true, nil, errors.New("api server unavailable")
+			})
+			restarted := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store), WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(backend),
+				WithCallbackHandler(testCallbackHandler(callbackSecret)),
+			)
+			require.False(t, restarted.tick(ctx, false))
+			require.True(t, restarted.tick(ctx, false))
+			restarted.waitForCallbacks()
+			tickAndWait(restarted)
+			require.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+			require.Len(t, backend.failReasons, 1)
+			result := receiver.onlyCallback().payload
+			assert.Equal(t, tr.ID, result.TaskRunID)
+			assert.Equal(t, backend.failReasons[0], result.Reason)
+			if tt.retries == 0 && len(tt.fallback) == 0 {
+				assert.Equal(t, callback.StatusTimedOut, result.Status)
+			} else {
+				assert.Equal(t, callback.StatusFailed, result.Status)
+			}
+		})
+	}
+}
+
+type failedRunSaveInterrupt struct {
+	*snapshotStore
+	interrupted bool
+}
+
+func (s *failedRunSaveInterrupt) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.State == taskrun.StateFailed && !s.interrupted {
+		s.interrupted = true
+		return errors.New("store unavailable")
+	}
+	return s.snapshotStore.Save(ctx, tr)
+}
+
 // TestHandleJobCompleteSavesPriorMergeRequest checks that a run which
 // succeeds without reporting a merge request is saved with the one an
 // earlier attempt opened. The review poller reads it from the store after a
@@ -174,12 +373,13 @@ func (s *mergeRequestSaveRecorder) Save(ctx context.Context, tr *taskrun.TaskRun
 // attempt opened, so the review poller still watches it.
 func TestCompletedResultCarriesPriorWork(t *testing.T) {
 	tests := []struct {
-		name   string
-		result *engine.TaskResult
-		wantMR string
+		name       string
+		result     *engine.TaskResult
+		wantMR     string
+		wantBranch string
 	}{
-		{name: "no result", result: nil, wantMR: priorMR},
-		{name: "result without a merge request", result: &engine.TaskResult{Success: true}, wantMR: priorMR},
+		{name: "no result", result: nil, wantMR: priorMR, wantBranch: priorBranch},
+		{name: "result without a merge request", result: &engine.TaskResult{Success: true}, wantMR: priorMR, wantBranch: priorBranch},
 		{
 			name:   "result with its own merge request",
 			result: &engine.TaskResult{Success: true, MergeRequestURL: "https://gitlab.com/org/repo/-/merge_requests/8"},
@@ -198,7 +398,7 @@ func TestCompletedResultCarriesPriorWork(t *testing.T) {
 
 			assert.True(t, result.Success)
 			assert.Equal(t, tt.wantMR, result.MergeRequestURL)
-			assert.Equal(t, priorBranch, result.BranchName)
+			assert.Equal(t, tt.wantBranch, result.BranchName)
 		})
 	}
 }
@@ -268,4 +468,181 @@ func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
 			assert.Empty(t, tr.JobName)
 		})
 	}
+}
+
+func TestRelaunchUsesTaskRunRepository(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name   string
+		launch func(*Reconciler, *taskrun.TaskRun)
+	}{
+		{"retry", func(r *Reconciler, tr *taskrun.TaskRun) { r.launchRetryJob(ctx, tr, "") }},
+		{"continuation", func(r *Reconciler, tr *taskrun.TaskRun) { r.launchContinuationJob(ctx, tr) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := retryingTaskRunWithFailedResult()
+			tr.RepoURL = "https://gitlab.com/group/original"
+			r := relaunchReconciler(tr, fake.NewSimpleClientset())
+			r.ticketCache[tr.TicketID] = ticketing.Ticket{ID: tr.TicketID, RepoURL: "https://gitlab.com/group/other"}
+			eng := &capturingEngine{mockEngine: mockEngine{name: tr.CurrentEngine}}
+			r.engines[tr.CurrentEngine] = eng
+
+			tt.launch(r, tr)
+
+			require.NotEmpty(t, tr.JobName)
+			assert.Equal(t, tr.RepoURL, eng.lastTask.RepoURL)
+		})
+	}
+}
+
+const (
+	readOnlyRef     = "refs/merge-requests/12/head"
+	testCallbackURL = "https://hooks.example.com/results"
+)
+
+// TestRelaunchKeepsExecutionMode checks that every path which builds a task
+// for an existing run gives the engine the execution mode, checkout ref and
+// callback URL the run was launched with. The ticket does not carry them, so a path that
+// rebuilt the task from the ticket alone would send a read_only run through
+// the clone, branch, push and merge request flow. A run launched without an
+// explicit mode must stay without one, so its mode is still inferred.
+func TestRelaunchKeepsExecutionMode(t *testing.T) {
+	paths := []struct {
+		name   string
+		run    func() *taskrun.TaskRun
+		launch func(r *Reconciler, tr *taskrun.TaskRun)
+	}{
+		{
+			name: "retry",
+			run:  retryingTaskRunWithFailedResult,
+			launch: func(r *Reconciler, tr *taskrun.TaskRun) {
+				r.launchRetryJob(context.Background(), tr, "")
+			},
+		},
+		{
+			name: "engine fallback",
+			run:  retryingTaskRunWithFailedResult,
+			launch: func(r *Reconciler, tr *taskrun.TaskRun) {
+				r.launchFallbackJob(context.Background(), tr, "claude-code")
+			},
+		},
+		{
+			name: "continuation",
+			run:  retryingTaskRunWithFailedResult,
+			launch: func(r *Reconciler, tr *taskrun.TaskRun) {
+				r.launchContinuationJob(context.Background(), tr)
+			},
+		},
+		{
+			name: "pre-start approval",
+			run:  heldTaskRun,
+			launch: func(r *Reconciler, tr *taskrun.TaskRun) {
+				require.NoError(t, r.resolvePreStartApproval(context.Background(), tr))
+			},
+		},
+	}
+	executions := []struct {
+		name        string
+		mode        engine.ExecutionMode
+		ref         string
+		wantRef     string
+		callbackURL string
+	}{
+		{name: "read_only", mode: engine.ModeReadOnly, ref: readOnlyRef, wantRef: readOnlyRef, callbackURL: testCallbackURL},
+		{name: "unset", mode: "", ref: "", wantRef: ""},
+	}
+
+	for _, path := range paths {
+		for _, execution := range executions {
+			t.Run(path.name+"/"+execution.name, func(t *testing.T) {
+				tr := path.run()
+				tr.ExecutionMode = execution.mode
+				tr.CheckoutRef = execution.ref
+				tr.CallbackURL = execution.callbackURL
+				r := relaunchReconciler(tr, fake.NewSimpleClientset())
+				r.ticketing = newMockTicketing(nil)
+				eng := &capturingEngine{mockEngine: mockEngine{name: "claude-code"}}
+				r.engines["claude-code"] = eng
+
+				path.launch(r, tr)
+
+				require.NotEmpty(t, tr.JobName, "the new Job was not launched")
+				assert.Equal(t, execution.mode, eng.lastTask.ExecutionMode)
+				assert.Equal(t, execution.wantRef, eng.lastTask.CheckoutRef)
+				assert.Equal(t, execution.callbackURL, eng.lastTask.CallbackURL)
+				assert.Equal(t, execution.callbackURL, tr.CallbackURL)
+				assert.Equal(t, tr.ID, eng.lastTask.TaskRunID)
+				assert.Equal(t, tr.TicketID, eng.lastTask.TicketID)
+			})
+		}
+	}
+}
+
+// TestRetryAfterRestartKeepsExecutionMode follows a read_only run from its
+// first launch, through the task run store, to a retry by a controller that
+// has only the stored copy: the mode and ref, and the ticket's title,
+// description, repository and labels, must survive both the store and the
+// empty ticket cache that a restart leaves behind.
+func TestRetryAfterRestartKeepsExecutionMode(t *testing.T) {
+	ctx := context.Background()
+	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+	first := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
+	first.CurrentEngine = "claude-code"
+	launcher := relaunchReconciler(first, fake.NewSimpleClientset())
+	launcher.taskRunStore = store
+	launcher.engineChains = map[string][]string{}
+
+	_, err := launcher.launchTaskRun(ctx, launchSpec{
+		TaskRun:        first,
+		IdempotencyKey: first.IdempotencyKey,
+		EngineName:     "claude-code",
+		Engine:         launcher.engines["claude-code"],
+		EngineChain:    []string{"claude-code"},
+		Task: engine.Task{
+			ID:            "TICKET-1",
+			TicketID:      "TICKET-1",
+			TaskRunID:     first.ID,
+			Title:         "Review the change",
+			Description:   "Read the merge request and report what it breaks.",
+			RepoURL:       "https://github.com/org/repo",
+			Labels:        []string{"osmia", "review"},
+			ExecutionMode: engine.ModeReadOnly,
+			CheckoutRef:   readOnlyRef,
+			CallbackURL:   testCallbackURL,
+		},
+		LogMessage: "job created",
+	})
+	require.NoError(t, err)
+
+	stored, err := store.Get(ctx, first.ID)
+	require.NoError(t, err)
+	require.NoError(t, stored.Transition(taskrun.StateFailed))
+	require.NoError(t, stored.Transition(taskrun.StateRetrying))
+	restarted := relaunchReconciler(stored, fake.NewSimpleClientset())
+	restarted.ticketCache = map[string]ticketing.Ticket{}
+	eng := &capturingEngine{mockEngine: mockEngine{name: "claude-code"}}
+	restarted.engines["claude-code"] = eng
+
+	restarted.launchRetryJob(ctx, stored, "")
+
+	require.NotEmpty(t, stored.JobName, "the retry Job was not launched")
+	assert.Equal(t, engine.ModeReadOnly, eng.lastTask.ExecutionMode)
+	assert.Equal(t, readOnlyRef, eng.lastTask.CheckoutRef)
+	assert.Equal(t, testCallbackURL, eng.lastTask.CallbackURL)
+	assert.Equal(t, testCallbackURL, stored.CallbackURL)
+	assert.Equal(t, "Review the change", eng.lastTask.Title)
+	assert.Equal(t, "Read the merge request and report what it breaks.", eng.lastTask.Description)
+	assert.Equal(t, "https://github.com/org/repo", eng.lastTask.RepoURL)
+	assert.Equal(t, []string{"osmia", "review"}, eng.lastTask.Labels)
+}
+
+// heldTaskRun returns a run held at the pre-start approval gate, before its
+// first Job.
+func heldTaskRun() *taskrun.TaskRun {
+	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
+	tr.CurrentEngine = "claude-code"
+	tr.EngineAttempts = []string{"claude-code"}
+	tr.ApprovalGateType = "pre_start"
+	_ = tr.Transition(taskrun.StateNeedsHuman)
+	return tr
 }

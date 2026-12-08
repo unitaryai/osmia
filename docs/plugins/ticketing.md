@@ -227,9 +227,15 @@ config:
       in_progress_state_name: "In Development"
       completed_state_name: "Ready for Review"     # optional
       owner_mention_name: "osmia"
+      failure_owner: "@pat"                      # optional, accepts a member UUID too
+      failure_state_name: "Needs a person"       # optional
+      labels:                                      # optional
+        - "team-a"
       exclude_labels:
         - "osmia-failed"
 ```
+
+When `labels` is set, a story is taken only if it carries every listed label, named exactly as written in Shortcut; `exclude_labels` still applies after it. A blank entry would match no story, so it is refused at start-up. To run several instances against one workspace, give each its own label; a story carrying two instances' labels is taken by both. An instance without `labels` still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook (`webhook.shortcut`) applies the same label filters as polling.
 
 For workspaces with multiple workflows, use the `workflows` array instead of the flat state name keys (see the [Configuration reference](../getting-started/configuration.md#shortcut)).
 
@@ -237,11 +243,15 @@ For workspaces with multiple workflows, use the `workflows` array instead of the
 
 | Method | Shortcut action |
 |---|---|
-| `PollReadyTickets` | Lists stories in the configured trigger state, optionally filtered by assignee |
+| `PollReadyTickets` | Lists stories in the configured trigger state, optionally filtered by assignee and by required labels |
 | `MarkInProgress` | Moves the story to `in_progress_state_name` |
 | `MarkComplete` | Posts a comment with the PR link, summary, cost, and token usage; moves the story to `completed_state_name` (or the first done-type state if not configured) |
-| `MarkFailed` | Posts a comment with the failure reason; adds the `osmia-failed` label |
+| `MarkFailed` | Adds `osmia-failed` and comments with the failure reason. With either failure option set, removes the Osmia bot, adds `failure_owner` if set, and moves the story to `failure_state_name` if set |
 | `AddComment` | `POST /api/v3/stories/{id}/comments` |
+
+At start-up, Osmia checks that `failure_state_name` exists in every workflow containing a configured trigger state. At handback, it resolves the state in the story’s current workflow before changing the story. Either failure option requires `owner_mention_name` to name the Osmia bot. Osmia removes that member and preserves other owners.
+
+Osmia adds the failure label and applies the configured handback before posting the story comment. That comment includes any available agent, continuation or code review summary. After recording the failure on the ticket, Osmia sends the short failure reason to configured notification channels. Slack uses the run’s thread when available and posts a channel message when there is no thread.
 
 ### Required permissions
 

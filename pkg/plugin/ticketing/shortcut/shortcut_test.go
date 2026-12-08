@@ -3,12 +3,15 @@ package shortcut
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +35,91 @@ func TestShortcutBackend_Name(t *testing.T) {
 func TestShortcutBackend_InterfaceVersion(t *testing.T) {
 	b := NewShortcutBackend("tok", 500, testLogger())
 	assert.Equal(t, ticketing.InterfaceVersion, b.InterfaceVersion())
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestShortcutBackend_ReadyTicketDeadline(t *testing.T) {
+	var deadline time.Time
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, _ = r.Context().Deadline()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"id":42,"workflow_state_id":500}`)),
+		}, nil
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithHTTPClient(client))
+
+	started := time.Now()
+	ticket, err := backend.ReadyTicket(context.Background(), 42)
+	finished := time.Now()
+
+	require.NoError(t, err)
+	require.NotNil(t, ticket)
+	assert.False(t, deadline.Before(started.Add(10*time.Second)))
+	assert.False(t, deadline.After(finished.Add(10*time.Second)))
+}
+
+func TestShortcutBackend_ReadyTicketRejectsDifferentStory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"id":43,"workflow_state_id":500}`)
+	}))
+	defer server.Close()
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(server.URL))
+
+	ticket, err := backend.ReadyTicket(t.Context(), 42)
+
+	require.Error(t, err)
+	assert.Nil(t, ticket)
+}
+
+func TestVisitReadyTicketsKeepsFirstPageAfterContinuationTimeout(t *testing.T) {
+	var requests int
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		_, bounded := r.Context().Deadline()
+		assert.True(t, bounded, "each search page needs a request deadline")
+		if r.URL.Query().Get("cursor") == "second" {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"data":[{"id":42,"workflow_state_id":500}],"next":"?cursor=second"}`,
+		))}, nil
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithHTTPClient(client))
+	var visited []string
+	require.NoError(t, backend.VisitReadyTickets(t.Context(), func(ticket ticketing.Ticket) bool {
+		visited = append(visited, ticket.ID)
+		return true
+	}))
+	assert.Equal(t, []string{"42"}, visited)
+	assert.Equal(t, 2, requests)
+}
+
+func TestWorkspaceIDRetriesAfterTimeoutAndCachesSuccess(t *testing.T) {
+	var requests int
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		_, bounded := r.Context().Deadline()
+		assert.True(t, bounded, "workspace lookup needs a request deadline")
+		if requests == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"workspace2":{"id":"workspace-42"}}`,
+		))}, nil
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithHTTPClient(client))
+	_, err := backend.WorkspaceID(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	for range 2 {
+		id, err := backend.WorkspaceID(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "workspace-42", id)
+	}
+	assert.Equal(t, 2, requests)
 }
 
 // --- Init: workflow state resolution ---
@@ -273,17 +361,19 @@ func TestShortcutBackend_ListWorkflowStates(t *testing.T) {
 func TestShortcutBackend_PollReadyTickets_NoOwnerFilter(t *testing.T) {
 	stories := []scStory{
 		{
-			ID:          42,
-			Name:        "Fix login bug",
-			Description: "The login page crashes",
-			AppURL:      "https://app.shortcut.com/org/story/42",
-			Labels:      []scLabel{{Name: "bug"}},
+			ID:              42,
+			Name:            "Fix login bug",
+			Description:     "The login page crashes",
+			AppURL:          "https://app.shortcut.com/org/story/42",
+			Labels:          []scLabel{{Name: "bug"}},
+			WorkflowStateID: 500,
 		},
 		{
-			ID:          99,
-			Name:        "Refactor auth",
-			Description: "Clean up the auth module",
-			AppURL:      "https://app.shortcut.com/org/story/99",
+			ID:              99,
+			Name:            "Refactor auth",
+			Description:     "Clean up the auth module",
+			AppURL:          "https://app.shortcut.com/org/story/99",
+			WorkflowStateID: 500,
 		},
 	}
 
@@ -314,22 +404,36 @@ func TestShortcutBackend_PollReadyTickets_NoOwnerFilter(t *testing.T) {
 }
 
 func TestShortcutBackend_PollReadyTickets_WithOwnerFilter(t *testing.T) {
+	stories := []scStory{
+		{ID: 1, WorkflowStateID: 500, OwnerIDs: []string{"osmia-member"}},
+		{ID: 2, WorkflowStateID: 500, OwnerIDs: []string{"other-member"}},
+		{ID: 3, WorkflowStateID: 100, OwnerIDs: []string{"osmia-member"}},
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query().Get("query")
-		assert.Contains(t, q, "owner:osmia")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(searchResponse{Data: []scStory{}})
+		switch r.URL.Path {
+		case "/members":
+			_, _ = w.Write([]byte(`[{"id":"osmia-member","profile":{"mention_name":"osmia"}}]`))
+		case "/search/stories":
+			assert.Contains(t, r.URL.Query().Get("query"), "owner:osmia")
+			_ = json.NewEncoder(w).Encode(searchResponse{Data: stories})
+		default:
+			workflowsHandler(t, testWorkflows)(w, r)
+		}
 	}))
 	defer srv.Close()
 
 	b := NewShortcutBackend("tok", 500, testLogger(),
 		WithBaseURL(srv.URL),
 		WithHTTPClient(srv.Client()),
+		WithOwnerMentionName("osmia"),
 	)
-	b.ownerMentionName = "osmia" // set directly, bypassing Init
 
-	_, err := b.PollReadyTickets(context.Background())
+	ctx := context.Background()
+	require.NoError(t, b.Init(ctx))
+	tickets, err := b.PollReadyTickets(ctx)
 	require.NoError(t, err)
+	require.Len(t, tickets, 1)
+	assert.Equal(t, "1", tickets[0].ID)
 }
 
 func TestShortcutBackend_PollReadyTickets_NoStateIDReturnsError(t *testing.T) {
@@ -393,6 +497,9 @@ func TestShortcutBackend_PollReadyTickets_ExcludeLabels(t *testing.T) {
 			AppURL: "https://app.shortcut.com/org/story/4",
 		},
 	}
+	for i := range stories {
+		stories[i].WorkflowStateID = 500
+	}
 
 	tests := []struct {
 		name          string
@@ -441,19 +548,101 @@ func TestShortcutBackend_PollReadyTickets_ExcludeLabels(t *testing.T) {
 	}
 }
 
+func TestShortcutBackend_PollReadyTickets_RequiredLabels(t *testing.T) {
+	stories := []scStory{
+		{ID: 1, WorkflowStateID: 500, Name: "Unlabelled story"},
+		{ID: 2, WorkflowStateID: 500, Name: "Team A story", Labels: []scLabel{{Name: "team-a"}}},
+		{ID: 3, WorkflowStateID: 500, Name: "Both teams story", Labels: []scLabel{{Name: "team-a"}, {Name: "team b"}}},
+		{ID: 4, WorkflowStateID: 500, Name: "Failed team A story", Labels: []scLabel{{Name: "team-a"}, {Name: "osmia-failed"}}},
+	}
+
+	tests := []struct {
+		name          string
+		opts          []Option
+		wantTerms     []string
+		wantNoLabel   bool
+		wantTicketIDs []string
+	}{
+		{
+			name:          "no labels configured",
+			wantNoLabel:   true,
+			wantTicketIDs: []string{"1", "2", "3"},
+		},
+		{
+			name:          "one required label",
+			opts:          []Option{WithLabels([]string{"team-a"})},
+			wantTerms:     []string{`label:"team-a"`},
+			wantTicketIDs: []string{"2", "3"},
+		},
+		{
+			name:          "two labels, one with a space",
+			opts:          []Option{WithLabels([]string{"team-a", "team b"})},
+			wantTerms:     []string{`label:"team-a"`, `label:"team b"`},
+			wantTicketIDs: []string{"3"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotQuery = r.URL.Query().Get("query")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(searchResponse{Data: stories})
+			}))
+			defer srv.Close()
+
+			allOpts := append([]Option{
+				WithBaseURL(srv.URL),
+				WithHTTPClient(srv.Client()),
+			}, tc.opts...)
+			b := NewShortcutBackend("tok", 500, testLogger(), allOpts...)
+
+			tickets, err := b.PollReadyTickets(context.Background())
+			require.NoError(t, err)
+
+			for _, term := range tc.wantTerms {
+				assert.Contains(t, gotQuery, term)
+			}
+			if tc.wantNoLabel {
+				assert.NotContains(t, gotQuery, "label:")
+			}
+			gotIDs := make([]string, 0, len(tickets))
+			for _, tk := range tickets {
+				gotIDs = append(gotIDs, tk.ID)
+			}
+			assert.Equal(t, tc.wantTicketIDs, gotIDs)
+		})
+	}
+}
+
 func TestShortcutBackend_PollReadyTickets_RepoURLFromExternalLinks(t *testing.T) {
 	stories := []scStory{
 		{
-			ID:            10,
-			Name:          "With repo",
-			AppURL:        "https://app.shortcut.com/org/story/10",
-			ExternalLinks: []string{"https://www.notion.so/org/Spec-1", "https://gitlab.com/groups/org/-/epics/3", "https://gitlab.com/org/repo"},
+			ID:              10,
+			Name:            "With repo",
+			AppURL:          "https://app.shortcut.com/org/story/10",
+			ExternalLinks:   []string{"https://www.notion.so/org/Spec-1", "https://gitlab.com/groups/org/-/epics/3", "https://gitlab.com/org/repo"},
+			WorkflowStateID: 500,
 		},
 		{
-			ID:     11,
-			Name:   "Without repo",
-			AppURL: "https://app.shortcut.com/org/story/11",
+			ID:              11,
+			Name:            "Without repo",
+			AppURL:          "https://app.shortcut.com/org/story/11",
+			WorkflowStateID: 500,
 		},
+	}
+
+	for i, link := range []string{
+		"https://gitlab.com/org/repo.git%2Egit/-/merge_requests/12",
+		"http://github.com/owner/repo/pull/7",
+		"https://example-user@github.com/owner/repo",
+		"https://github.com/owner/repo/%2e%2E/other",
+		"https://github.com/owner/repo/pull%2f7",
+		"https://github.com/owner/repo/pull%5C7",
+		"https://github.com/owner/repo//pull/7",
+	} {
+		stories = append(stories, scStory{ID: 12 + i, WorkflowStateID: 500, ExternalLinks: []string{link}})
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -470,9 +659,11 @@ func TestShortcutBackend_PollReadyTickets_RepoURLFromExternalLinks(t *testing.T)
 
 	tickets, err := b.PollReadyTickets(context.Background())
 	require.NoError(t, err)
-	require.Len(t, tickets, 2)
+	require.Len(t, tickets, len(stories))
 	assert.Equal(t, "https://gitlab.com/org/repo", tickets[0].RepoURL)
-	assert.Empty(t, tickets[1].RepoURL)
+	for i, ticket := range tickets[1:] {
+		assert.Empty(t, ticket.RepoURL, "story %d", stories[i+1].ID)
+	}
 }
 
 func TestRepoURLFromLinks(t *testing.T) {
@@ -503,7 +694,7 @@ func TestRepoURLFromLinks(t *testing.T) {
 		{name: "query and fragment dropped", links: []string{"https://gitlab.com/org/repo?tab=readme#top"}, want: "https://gitlab.com/org/repo"},
 		{name: "host alone is not a repository", links: []string{"https://github.com/owner"}, want: ""},
 		{name: "gitlab group without project is not a repository", links: []string{"https://gitlab.com/org"}, want: ""},
-		{name: "non-http scheme ignored", links: []string{"ssh://gitlab.com/org/repo"}, want: ""},
+		{name: "non-HTTPS scheme ignored", links: []string{"ssh://gitlab.com/org/repo"}},
 		{
 			name:  "github settings page before repository",
 			links: []string{"https://github.com/settings/apps/new", "https://github.com/owner/repo"},
@@ -682,30 +873,156 @@ func TestShortcutBackend_MarkComplete(t *testing.T) {
 	assert.Equal(t, int64(400), statePayload["workflow_state_id"])
 }
 
-func TestShortcutBackend_MarkFailed(t *testing.T) {
-	var labelPayload map[string]string
-	var commentPayload map[string]string
-
+func TestShortcutBackend_Init_HandbackRequiresBotMention(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
-			_ = json.NewDecoder(r.Body).Decode(&labelPayload)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
-			_ = json.NewDecoder(r.Body).Decode(&commentPayload)
-			w.WriteHeader(http.StatusCreated)
+		if r.URL.Path != "/workflows" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
+	for name, option := range map[string]Option{
+		"failure owner": WithFailureOwner("pat"),
+		"failure state": WithFailureStateName("Needs a person"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL), option)
+			require.Error(t, b.Init(t.Context()))
+		})
+	}
+}
+
+func TestShortcutBackend_Init_RejectsMissingFailureState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/workflows":
+			_, _ = w.Write([]byte(`[
+				{"name":"Engineering","states":[{"id":100,"name":"Ready"},{"id":101,"name":"Needs a person"}]},
+				{"name":"Operations","states":[{"id":200,"name":"Ready"}]}
+			]`))
+		case "/members":
+			_, _ = w.Write([]byte(`[{"id":"11111111-1111-4111-8111-111111111111","profile":{"mention_name":"robodev"}}]`))
 		default:
-			w.WriteHeader(http.StatusOK)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, state := range []string{"Typo", "Needs a person"} {
+		t.Run(state, func(t *testing.T) {
+			b := NewShortcutBackend("tok", 0, testLogger(), WithBaseURL(srv.URL),
+				WithOwnerMentionName("robodev"), WithWorkflowStateName("Ready"), WithFailureStateName(state))
+			require.ErrorContains(t, b.Init(t.Context()), state)
+		})
+	}
+}
+
+func TestShortcutBackend_MarkFailed_DoesNotCommentWhenUpdateFails(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := r.Method + " " + r.URL.Path
+		calls = append(calls, call)
+		if call == "PUT /stories/bulk" {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		}
 	}))
 	defer srv.Close()
 
 	b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL))
-	err := b.MarkFailed(context.Background(), "7", "timeout exceeded")
-	require.NoError(t, err)
+	for range 2 {
+		require.Error(t, b.MarkFailed(t.Context(), "7", "timeout exceeded"))
+	}
+	assert.Equal(t, []string{"PUT /stories/bulk", "PUT /stories/bulk"}, calls)
+}
 
-	assert.Equal(t, "osmia-failed", labelPayload["name"])
-	assert.Contains(t, commentPayload["text"], "timeout exceeded")
+func TestShortcutBackend_MarkFailed(t *testing.T) {
+	const botID = "11111111-1111-4111-8111-111111111111"
+	const personID = "22222222-2222-4222-8222-222222222222"
+	const failureState = "Needs a person"
+	tests := []struct {
+		name, owner, state, update string
+		storyStateID               int
+	}{
+		{
+			name:   "without handback options",
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}]}`,
+		},
+		{
+			name:   "mention name and state",
+			owner:  "@Pat",
+			state:  failureState,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"],"workflow_state_id":600}`,
+		},
+		{
+			name:   "member UUID only",
+			owner:  personID,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"]}`,
+		},
+		{
+			name:   "state only",
+			state:  failureState,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"workflow_state_id":600}`,
+		},
+		{
+			name:         "story moved to unknown workflow",
+			owner:        "pat",
+			state:        failureState,
+			storyStateID: 700,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storyStateID := tt.storyStateID
+			if storyStateID == 0 {
+				storyStateID = 500
+			}
+			var update json.RawMessage
+			var comment map[string]string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /workflows":
+					_, _ = w.Write([]byte(`[
+						{"id":1,"states":[{"id":400,"name":"` + failureState + `"}]},
+						{"id":2,"states":[{"id":500,"name":"In Development"},{"id":600,"name":"` + failureState + `"}]}
+					]`))
+				case "GET /members":
+					_, _ = w.Write([]byte(`[
+						{"id":"` + botID + `","profile":{"mention_name":"robodev"}},
+						{"id":"` + personID + `","profile":{"mention_name":"pat"}}
+					]`))
+				case "GET /stories/7":
+					_, _ = fmt.Fprintf(w, `{"id":7,"workflow_state_id":%d}`, storyStateID)
+				case "PUT /stories/bulk":
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&update))
+				case "POST /stories/7/comments":
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&comment))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL),
+				WithOwnerMentionName("robodev"), WithFailureOwner(tt.owner), WithFailureStateName(tt.state))
+			ctx := t.Context()
+			require.NoError(t, b.Init(ctx))
+			err := b.MarkFailed(ctx, "7", "timeout exceeded")
+			if tt.storyStateID != 0 {
+				require.Error(t, err)
+				assert.Empty(t, update)
+				assert.Empty(t, comment)
+				return
+			}
+			require.NoError(t, err)
+
+			assert.JSONEq(t, tt.update, string(update))
+			assert.Contains(t, comment["text"], "timeout exceeded")
+		})
+	}
 }
 
 func TestShortcutBackend_AddComment(t *testing.T) {
@@ -760,7 +1077,7 @@ var twoWorkflowFixture = []scWorkflow{
 }
 
 func TestShortcutBackend_Init_MultipleWorkflowMappings(t *testing.T) {
-	// Init should resolve the triggerStateID for each mapping independently.
+	// Init should resolve the trigger state IDs for each mapping independently.
 	srv := httptest.NewServer(workflowsHandler(t, twoWorkflowFixture))
 	defer srv.Close()
 
@@ -791,10 +1108,10 @@ func TestShortcutBackend_PollReadyTickets_MultipleWorkflows(t *testing.T) {
 	// distinct stories for each query. Verify that all stories are returned in
 	// the merged result.
 	storiesA := []scStory{
-		{ID: 1, Name: "Story in WF A", AppURL: "https://app.shortcut.com/org/story/1"},
+		{ID: 1, WorkflowStateID: 201, Name: "Story in WF A", AppURL: "https://app.shortcut.com/org/story/1"},
 	}
 	storiesB := []scStory{
-		{ID: 2, Name: "Story in WF B", AppURL: "https://app.shortcut.com/org/story/2"},
+		{ID: 2, WorkflowStateID: 202, Name: "Story in WF B", AppURL: "https://app.shortcut.com/org/story/2"},
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -806,7 +1123,7 @@ func TestShortcutBackend_PollReadyTickets_MultipleWorkflows(t *testing.T) {
 		case strings.Contains(q, "Ready for Dev B"):
 			_ = json.NewEncoder(w).Encode(searchResponse{Data: storiesB})
 		default:
-			_ = json.NewEncoder(w).Encode(searchResponse{Data: []scStory{}})
+			workflowsHandler(t, twoWorkflowFixture)(w, r)
 		}
 	}))
 	defer srv.Close()
@@ -821,7 +1138,9 @@ func TestShortcutBackend_PollReadyTickets_MultipleWorkflows(t *testing.T) {
 		WithExcludeLabels([]string{}),
 	)
 
-	tickets, err := b.PollReadyTickets(context.Background())
+	ctx := context.Background()
+	require.NoError(t, b.Init(ctx))
+	tickets, err := b.PollReadyTickets(ctx)
 	require.NoError(t, err)
 	require.Len(t, tickets, 2)
 
@@ -837,9 +1156,13 @@ func TestShortcutBackend_PollReadyTickets_DeduplicatesOverlap(t *testing.T) {
 	// When the same story appears in the results for two different trigger state
 	// queries (e.g. because the search DSL is fuzzy), it should only appear
 	// once in the final result.
-	sharedStory := scStory{ID: 99, Name: "Shared story", AppURL: "https://app.shortcut.com/org/story/99"}
+	sharedStory := scStory{ID: 99, WorkflowStateID: 201, Name: "Shared story", AppURL: "https://app.shortcut.com/org/story/99"}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/search/stories" {
+			workflowsHandler(t, twoWorkflowFixture)(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		// Both queries return the same story.
 		_ = json.NewEncoder(w).Encode(searchResponse{Data: []scStory{sharedStory}})
@@ -850,13 +1173,15 @@ func TestShortcutBackend_PollReadyTickets_DeduplicatesOverlap(t *testing.T) {
 		WithBaseURL(srv.URL),
 		WithHTTPClient(srv.Client()),
 		WithWorkflowMappings([]WorkflowMapping{
-			{TriggerState: "State A", InProgressState: "In Dev A"},
-			{TriggerState: "State B", InProgressState: "In Dev B"},
+			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A"},
+			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B"},
 		}),
 		WithExcludeLabels([]string{}),
 	)
 
-	tickets, err := b.PollReadyTickets(context.Background())
+	ctx := context.Background()
+	require.NoError(t, b.Init(ctx))
+	tickets, err := b.PollReadyTickets(ctx)
 	require.NoError(t, err)
 	require.Len(t, tickets, 1, "duplicate story should appear only once")
 	assert.Equal(t, "99", tickets[0].ID)
@@ -864,7 +1189,7 @@ func TestShortcutBackend_PollReadyTickets_DeduplicatesOverlap(t *testing.T) {
 
 func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 	// When two mappings are configured, MarkInProgress should select the
-	// mapping whose triggerStateID matches the story's current state and
+	// mapping whose trigger state IDs include the story's current state and
 	// transition to that mapping's InProgressState — not the other one.
 	//
 	// The story is currently in state 202 ("Ready for Dev B"), so mapping 2
@@ -883,7 +1208,7 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&statePayload)
 			w.WriteHeader(http.StatusOK)
 		default:
-			w.WriteHeader(http.StatusOK)
+			workflowsHandler(t, twoWorkflowFixture)(w, r)
 		}
 	}))
 	defer srv.Close()
@@ -892,13 +1217,13 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 		WithBaseURL(srv.URL),
 		WithHTTPClient(srv.Client()),
 		WithWorkflowMappings([]WorkflowMapping{
-			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A", triggerStateID: 201},
-			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B", triggerStateID: 202},
+			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A"},
+			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B"},
 		}),
 	)
-	b.workflows = twoWorkflowFixture // pre-populate cache (skips Init)
-
-	require.NoError(t, b.MarkInProgress(context.Background(), "55"))
+	ctx := context.Background()
+	require.NoError(t, b.Init(ctx))
+	require.NoError(t, b.MarkInProgress(ctx, "55"))
 
 	// The state transition must use "In Dev B" (ID 302), not "In Dev A" (ID 301).
 	assert.Equal(t, int64(302), statePayload["workflow_state_id"],

@@ -6,8 +6,9 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 
 | Section | Purpose |
 |---|---|
+| `shadow` | Run agents on real tickets without updating the ticketing system (default: `false`) |
 | `ticketing` | Where tasks come from (GitHub Issues, GitLab Issues, Jira via plugin) |
-| `engines` | Which AI coding agents are available and which is the default |
+| `engines` | Which execution engines are available and which is the default |
 | `notifications` | Where status updates are sent (Slack, Microsoft Teams via plugin) |
 | `secrets` | How the controller retrieves credentials (`k8s` for Kubernetes Secrets) |
 | `scm` | Source code management backend for cloning and opening PRs |
@@ -29,6 +30,8 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 | `routing` | Intelligent engine selection based on historical data (disabled by default) |
 | `estimator` | Pre-execution cost and duration prediction (disabled by default) |
 | `competitive_execution` | Tournament-style parallel execution (disabled by default) |
+| `callbacks` | Signed callbacks that send a run's result to the callback URL its task carried (see [Callbacks](#callbacks)) |
+| `review_tasks` | Signed endpoint on the webhook server through which an external system submits read-only review tasks (see [Review tasks](#review-tasks)) |
 
 !!! note "Intelligence features"
     The intelligence subsystems (`prm`, `memory`, `diagnosis`, `routing`, `estimator`, `competitive_execution`) are integrated into the controller and work when enabled. They are all disabled by default and have no effect unless you add their configuration blocks.
@@ -38,6 +41,30 @@ For the full set of fields and their defaults, see `charts/osmia/values.yaml` an
 ## Ticketing
 
 The ticketing backend is the primary input source. The controller polls it every reconciliation cycle (default: 30 seconds).
+
+### Shadow mode
+
+```yaml
+shadow: true
+taskrun_store:
+  backend: sqlite
+  sqlite:
+    path: /data/taskruns.db
+```
+
+Shadow mode reads real tickets through polling and webhooks. The controller logs skipped ticketing writes and only recovers shadow Jobs while shadow mode is enabled. Review monitoring and follow-ups are disabled, including for PRs and MRs opened before the switch to shadow mode. Shadow runs skip approval holds, code review, PR/MR monitoring and competitive execution. Shadow mode requires incident triage intake to be disabled.
+
+When switching to shadow mode, the controller waits for live Jobs recorded in its task-run store to finish or be removed before admitting new shadow work.
+
+The controller refuses to start in shadow mode when any notifier is configured. Remove all entries from `notifications.channels` before enabling shadow mode.
+
+The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Prompt-driven engines in shadow mode support public repositories only. Use a public HTTP(S) clone URL. Shadow mode refuses non-model secret references for prompt-driven engines. SSH clone URLs containing a username and scp-style clone URLs fail repository URL validation. Shadow sandbox jobs receive only filtered model secret references.
+
+Keep the SQLite database on a persistent volume so shadow runs are deduplicated across restarts. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store` and enable `persistence.enabled`. Shortcut polling and native webhooks deduplicate stories within the configured token’s workspace. Native webhooks accept a story ID and re-check the current story against the polling filters for excluded labels, owner and trigger state. Tickets rejected before reservation can run once corrected.
+
+The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run.
+
+To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Any `secret_key_refs` must point to read-only credentials in a Secret the controller does not use and must use environment names outside the SCM and Slack credential prefixes. The sandbox backend accepts only model secret references in shadow mode.
 
 ### GitHub Issues
 
@@ -74,6 +101,10 @@ ticketing:
     in_progress_state_name: "In Development"       # state set when agent starts
     completed_state_name: "Ready for Review"       # state set on success (optional)
     owner_mention_name: "osmia"                  # mention name of the Osmia user
+    failure_owner: "@pat"                         # mention name or member UUID
+    failure_state_name: "Needs a person"
+    labels:                                      # stories must carry all of these (optional)
+      - "team-a"
     exclude_labels:
       - "osmia-failed"
 ```
@@ -84,8 +115,15 @@ ticketing:
 | `workflow_state_name` | Yes | Exact name of the state that triggers pickup (e.g. `"Ready for Development"`) |
 | `in_progress_state_name` | No | State the story is moved to when the agent starts work |
 | `completed_state_name` | No | State the story is moved to on success. Defaults to the first done-type state in the workflow |
-| `owner_mention_name` | No | Only pick up stories assigned to this Shortcut user (e.g. `"osmia"`) |
+| `owner_mention_name` | For handback | The Osmia bot’s Shortcut mention name (e.g. `"osmia"`). When set, only stories assigned to this user are picked up |
+| `failure_owner` | No | Add this Shortcut member as an owner when Osmia gives up. Accepts a mention name (with optional `@`) or member UUID |
+| `failure_state_name` | No | Move failed stories to this state in their current workflow. The state must exist in every workflow containing a configured trigger state |
+| `labels` | No | Stories must carry every one of these labels, named exactly as written in Shortcut. Blank entries are refused at start-up |
 | `exclude_labels` | No | Stories with any of these labels are skipped |
+
+Either failure option requires `owner_mention_name` to name the Osmia bot. Handback removes that member from failed stories and preserves other owners. With both failure options omitted, Shortcut records the label and reason comment alone.
+
+**Several instances on one workspace.** When more than one Osmia instance polls the same workspace, state and owner, give each its own label in `labels` and put that label on the stories it should take. A story carrying two instances' labels is taken by both. An instance without `labels` still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook applies the same label filters as polling.
 
 **Multi-workflow support.** If your workspace has several workflows with different state names, use the `workflows` array instead of the flat keys above:
 
@@ -214,6 +252,110 @@ engines:
 
 See [Engine Reference](../plugins/engines.md) for the full list of Claude Code fields (skills, agent teams, tool whitelist/blacklist, JSON schema, etc.) and detailed per-engine configuration.
 
+### Command engine
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/repo-check:v1
+    command: ["/usr/local/bin/repo-check", "check"]
+    env:
+      CHECK_MODE: strict
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+      https://gitlab.example.com/team/second-repo: second-repo-auth
+    secret_key_refs:
+      GITLAB_TOKEN:
+        per_repository: true
+        key: token
+    active_deadline_seconds: 600
+```
+
+`image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TASK_RUN_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. Optional `resource_requests` and `resource_limits` take Kubernetes `cpu` and `memory` quantities. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
+
+Set `secret_name` on a reference to use a fixed Secret. For a repository-scoped
+reference, set `per_repository: true`, omit `secret_name`, and configure
+`repository_secrets` with Kubernetes Secret names keyed by HTTPS repository URL.
+Use an ASCII host and omit userinfo, queries, fragments, dot segments and empty
+path segments. Osmia lowercases the host, removes an optional trailing slash and
+`.git` suffix, and preserves explicit ports and path case. It uses the same
+normalised URL for Secret lookup and `OSMIA_REPO_URL`. An invalid or unmapped
+repository fails the TaskRun before a Job is created.
+
+Any `per_repository` reference, including a sidecar reference, requires
+`competitive_execution.enabled: false`.
+
+Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
+
+See the [command result format](../plugins/engines.md#command).
+
+#### Command engine sidecars
+
+Sidecars require `execution.backend: job`, a Kubernetes API server on version
+1.29 or later, and eligible worker nodes on version 1.29 or later with native
+sidecars enabled (the `SidecarContainers` feature gate where available). The
+controller checks the API server version at startup. Installations without
+sidecars still support Kubernetes 1.28.
+
+!!! warning "Worker node version"
+    The start-up check covers the API server only. Version skew allows a 1.28
+    worker node under a 1.29 API server, and such a node ignores
+    `restartPolicy: Always` on init containers: the sidecar then runs as a
+    plain init container, blocks the agent from starting, and the pod hangs
+    until its deadline. Keep every node that can run agent pods on 1.29 or
+    later.
+
+!!! warning "AWS role"
+    Every container in the pod, sidecars included, receives the pod's IRSA
+    role; `automountServiceAccountToken: false` does not stop the EKS webhook
+    injecting it. Either give the pod role nothing a sidecar must not have, or
+    exclude the sidecar with the `eks.amazonaws.com/skip-containers` pod
+    annotation through `execution.pod_annotations`.
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/driver:v1
+    command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
+    secret_key_refs:
+      DRIVER_TOKEN: {secret_name: driver-auth, key: token}
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+    volumes:
+      - {name: session-socket, mount_path: /run/session}
+    sidecars:
+      - name: session
+        image: registry.example.com/tools/session:v1
+        command:
+          - /bin/sh
+          - -ec
+          - |
+            umask 0007
+            exec /usr/local/bin/session --socket /run/session/session.sock
+        run_as_user: 10001
+        run_as_group: 10000
+        secret_key_refs:
+          GITLAB_TOKEN: {per_repository: true, key: token}
+        volume_mounts:
+          - {name: session-socket, mount_path: /run/session}
+```
+
+The driver's UID and the pod's `fsGroup` are both 10000. The session creates
+a group-writable socket owned by GID 10000. The driver should wait until it can connect.
+
+Volumes default to `emptyDir`. Set `configmap_name` for a read-only ConfigMap.
+Omit a volume's `mount_path` to mount it only through sidecar `volume_mounts`.
+Sidecar mounts can set `read_only: true`. The sandbox backend supports only
+mounted `emptyDir` command volumes.
+
+Each sidecar needs a unique name and positive `run_as_user`. It can set
+`run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit `image`
+to use the driver image. Environment variables and `secret_key_refs` apply to
+the declaring container. Sidecar refs with `per_repository: true` use the
+command engine's `repository_secrets` map. Pods with sidecars disable the
+default Kubernetes service account token mount. Containers share the pod network
+and any IAM role available through IRSA or EKS Pod Identity.
+
 ### Engine image updates
 
 Agent jobs re-check the registry for the engine image every time they start, unless the image is pinned by digest. A tag such as `main` is rewritten on every build, and without this a node that had downloaded an earlier `main` would keep running it, so which version a job got depended on which node it landed on. Layers the node already has are not downloaded again, so an unchanged tag costs one small registry request.
@@ -274,14 +416,18 @@ Every model is required because Claude Code's own defaults on Bedrock are
 cross-region inference profiles, which would send calls outside the region
 without saying so.
 
-- **AWS identity.** Osmia does not set a service account on agent pods, so
-  they run under the `default` service account of their namespace, and sign
-  their Bedrock calls with the AWS identity bound to that account, for example
-  through IRSA or EKS Pod Identity. That identity must be allowed to invoke the
-  four models in the region. Every pod in the namespace that uses the
-  `default` service account then shares it. Osmia does not create it. IRSA
+- **AWS identity.** Agent pods sign their Bedrock calls with the AWS identity
+  bound to their service account, for example through IRSA or EKS Pod
+  Identity. That identity must be allowed to invoke the four models in the
+  region. By default agent pods run under the `default` service account of
+  their namespace, which every pod there shares; to give agents an identity of
+  their own, set `execution.service_account_name` (see
+  [Giving agents a cloud identity](#giving-agents-a-cloud-identity)). Osmia
+  does not create the account. IRSA
   works with the chart's agent network policy as it is, since it exchanges
-  the pod's token with AWS STS over port 443. EKS Pod Identity fetches
+  the pod's token with AWS STS over port 443. If you replace the default
+  rules with `networkPolicy.agent.egressRules`, that list must still allow
+  port 443 to AWS STS, and DNS. EKS Pod Identity fetches
   credentials from the Pod Identity Agent at `169.254.170.23` on TCP port 80,
   which that policy blocks, so when `networkPolicy.enabled` is `true` add an
   egress rule for it (and for `fd00:ec2::23/128` on IPv6 clusters):
@@ -302,13 +448,13 @@ without saying so.
   sub-agent's `model` are passed to Claude Code as given. If either names a
   model ID rather than an alias, it must also be one that stays in the
   region. Osmia does not check what kind of ID it is given.
-- **Other engines.** Only Claude Code uses Bedrock; every other engine calls
-  its own provider with its own key, outside the region. So the controller
+- **Other engines.** Only Claude Code uses the configured Bedrock region.
+  Other engines may send task data outside that region, so the controller
   refuses to start when `engines.default`, any entry of
   `engines.fallback_engines`, `competitive_execution.judge_engine` (with
   competitive execution enabled) or `incident_triage.engine` names an engine
   other than `claude-code`, or when any other engine's block
-  (`engines.aider`, `engines.cline`, `engines.codex`, `engines.opencode`) is
+  (`engines.aider`, `engines.cline`, `engines.codex`, `engines.command`, `engines.opencode`) is
   set. A configured engine is registered, and a registered engine can be
   given a task by an `osmia:engine:<name>` ticket label, by intelligent
   routing, or as a tournament candidate or judge, so refusing the block is
@@ -571,6 +717,7 @@ execution:
     env_stripping: true
   pod_annotations:            # added to every agent pod (job and sandbox backends)
     karpenter.sh/do-not-disrupt: "true"
+  service_account_name: osmia-agent   # every agent pod runs as this account (job and sandbox backends)
 ```
 
 ### Keeping the autoscaler away from running work
@@ -589,6 +736,40 @@ podAnnotations:
 ```
 
 The controller tracks running agent jobs in memory, so moving it while a job is running orphans that job.
+
+### Giving agents a cloud identity
+
+Without a service account named, agent pods run as the `default` account of the namespace their jobs run in. A cloud role is attached to a service account (for example through AWS IRSA, EKS Pod Identity or GKE Workload Identity), so to give agents a role of their own, name an account for them:
+
+```yaml
+execution:
+  service_account_name: osmia-agent
+```
+
+Every agent pod on the `job` and `sandbox` backends then runs as that account. An invalid name is rejected when the config is loaded at startup. With the Helm chart, set it as `config.execution.service_account_name`.
+
+The `job` and `sandbox` backends disable Kubernetes API token automount whether or not an account is named. IRSA projects its own token into the pod, and EKS Pod Identity and GKE Workload Identity serve credentials from an agent on the node.
+
+With GKE Workload Identity and `networkPolicy.enabled: true`, allow TCP egress to the GKE metadata server through `networkPolicy.agent.extraEgressRules`. The example uses standard network policy enforcement (`169.254.169.252/32` on port `988`). For Dataplane V2, use `169.254.169.254/32` on port `80`. See [Google's GKE authentication guidance](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/authentication).
+
+```yaml
+networkPolicy:
+  enabled: true
+  agent:
+    extraEgressRules:
+      - to:
+          - ipBlock:
+              cidr: 169.254.169.252/32
+        ports:
+          - protocol: TCP
+            port: 988
+```
+
+Osmia does not create the account. Create it and attach the cloud role in the namespace where agent jobs run. On the `job` and `sandbox` backends, the controller reads the named account at startup and refuses to start if it is missing or unreadable. When `serviceAccount.create` is `true`, the Helm chart creates a `Role` and `RoleBinding` granting the controller `get` on `serviceaccounts` in the release namespace. If `serviceAccount.create` is `false`, agent jobs run in another namespace, or you deploy without Helm, grant the controller that permission in the agent jobs' namespace.
+
+When deployed with the Helm chart, the controller receives its service account name and namespace through `OSMIA_CONTROLLER_SERVICE_ACCOUNT` and `OSMIA_CONTROLLER_NAMESPACE`. On the `job` and `sandbox` backends, it refuses to start if the named agent account and the agent jobs' namespace match the controller's account and namespace. Other deployments need to set both variables for this check. If the agent account setting is unset, the check is skipped and agents use the namespace's `default` account, which the controller can also use.
+
+The `local` (Docker) backend ignores this setting.
 
 ## Webhook
 
@@ -609,6 +790,89 @@ webhook:
     field_map:
       title: "summary"
       description: "body"
+```
+
+## Callbacks
+
+A task can carry a callback URL. When the run ends, Osmia posts the run's
+status, the agent's structured output and its usage there, signed with
+HMAC-SHA256. The payload, the signature and how a receiver verifies it are
+described in the [Callback API reference](../api/callbacks.md).
+
+```yaml
+callbacks:
+  signing_secret: "osmia-callbacks"   # Kubernetes Secret holding the HMAC key
+  signing_secret_key: "signing_secret" # key within it (default: signing_secret)
+  allowed_hosts:                       # the only hosts callbacks may go to
+    - "hooks.example.com"
+  allow_insecure_http: false           # true allows http URLs, for local testing only
+  request_timeout_seconds: 10          # per request (default: 10)
+  max_attempts: 5                      # network errors and 5xx are retried (default: 5)
+  max_findings_bytes: 1048576          # larger structured output is sent as null (default: 1 MiB)
+```
+
+Set `signing_secret` and `allowed_hosts` together, or neither. With only one
+of them, or a signing secret that is missing, unreadable or empty, the
+controller stops at start-up. Callbacks fail closed: with neither set, no
+callback is sent; nor is one sent to a URL that is not `https` (unless
+`allow_insecure_http` is on), or whose host is not listed in `allowed_hosts`.
+Each refusal is logged and recorded on the run, and never changes the run's
+own outcome.
+
+Create the Secret in the namespace the controller runs in (`osmia` in the
+[Kubernetes guide](kubernetes.md)):
+
+```bash
+kubectl create secret generic osmia-callbacks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
+```
+
+## Review tasks
+
+An external system, such as a CI pipeline or a merge request bot, can ask
+Osmia to review a repository at a given commit or ref by posting a review
+task to `POST /api/v1/review-tasks` on the [webhook server](#webhook). No
+ticketing backend is involved: the agent checks the repository out
+read-only, and the result is sent to the callback URL the task carried, as
+a [callback](#callbacks). The request, its signature and the responses are
+described in the [Review task API reference](../api/review-tasks.md).
+
+```yaml
+review_tasks:
+  enabled: true                          # registers the endpoint (default: false)
+  signing_secret: "osmia-review-tasks"   # Kubernetes Secret holding the HMAC key requests are signed with
+  signing_secret_key: "signing_secret"   # key within it (default: signing_secret)
+  replay_window_seconds: 300             # allowed clock difference for the signed timestamp (default: 300)
+  allowed_engines:                       # engines a task may ask for (required)
+    - "claude-code"
+  default_engine: "claude-code"          # engine when a task names none (default: first allowed engine)
+  allowed_models:                        # models a task may ask for; empty means none may be chosen
+    - "claude-sonnet-4-5"
+  allowed_plugin_profiles: []            # plugin profiles a task may choose by label; empty means none
+```
+
+Enabling review tasks requires `webhook.enabled` and a complete
+[`callbacks`](#callbacks) block, since every review task sends its result to a
+callback URL; a task whose callback URL the callbacks policy would refuse is
+refused when it is submitted. With `engines.claude-code.auth.method: bedrock`,
+`allowed_models` must be among `engines.claude-code.models`, and
+`allowed_engines` may only name `claude-code` unless
+`engines.claude-code.allow_other_engines` is set. Enabling review tasks
+also requires `guardrails.allowed_repos`, and a review task's repository must
+match it: a review run gets the deployment's SCM credentials, so the
+[signing key grants](../api/review-tasks.md#what-the-signing-key-grants)
+an agent with them. A task submitted while `guardrails.max_concurrent_jobs` jobs are running is
+refused with `429` rather than queued.
+
+The signing secret is read once at start-up, and a secret that is missing,
+unreadable or empty stops the controller. Use a different secret from the
+callbacks one. Create it in the namespace the controller runs in:
+
+```bash
+kubectl create secret generic osmia-review-tasks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
 ```
 
 ## Streaming
@@ -698,7 +962,7 @@ review:
 
 ## Review response
 
-When enabled, Osmia monitors merge requests it has opened for new review comments. Actionable comments (e.g. inline suggestions from CodeRabbit or human reviewers) trigger a follow-up job that addresses the feedback and pushes to the existing MR branch.
+When enabled, Osmia monitors merge requests it has opened for new review comments. Actionable comments (e.g. inline suggestions from CodeRabbit or human reviewers) trigger a follow-up job that uses the original engine to address the feedback and push to the existing MR branch.
 
 ```yaml
 review_response:
@@ -706,9 +970,10 @@ review_response:
   poll_interval_minutes: 5        # How often to check for new comments
   settling_minutes: 10            # Wait before first poll (for bots to finish)
   min_severity: "warning"         # Minimum severity to act on
-  max_follow_up_jobs: 3           # Max batched follow-ups per PR
+  max_follow_up_jobs: 3           # Default review revisions per PR
   reply_to_comments: true         # Post acknowledgement replies
   resolve_threads: true           # Resolve threads on completion (GitLab only)
+  bot_authors: ["coderabbit-ai"]   # Restrict comment triggers to these usernames
   fix_failed_pipelines: true      # Start a follow-up when the MR's pipeline fails
   ignore_summary_authors:         # Regex patterns for bot summary filtering
     - "^group_\\d+_bot_"          # GitLab group bot tokens
@@ -720,10 +985,11 @@ review_response:
 | `poll_interval_minutes` | int | `5` | Minutes between comment polling cycles |
 | `settling_minutes` | int | `0` | Minimum minutes to wait after a PR is registered before polling. Set this to give review bots time to finish posting, for example `10` for CodeRabbit, which typically takes 8-10 minutes |
 | `min_severity` | string | `"warning"` | Minimum comment severity that triggers a follow-up. One of `info`, `warning`, `error` |
-| `max_follow_up_jobs` | int | `3` | Maximum number of batched follow-up jobs per PR over its lifetime |
+| `max_follow_up_jobs` | int | `3` | Maximum number of automatic revisions per PR, including failed-pipeline follow-ups |
 | `reply_to_comments` | bool | `true` | Post an acknowledgement reply to each actionable comment |
 | `resolve_threads` | bool | `false` | Resolve discussion threads on follow-up completion. Only supported on GitLab |
 | `llm_classifier` | bool | `false` | Use LLM-backed classification with rule-based fallback |
+| `bot_authors` | list | unset | Omit this field to allow comments from any author eligible under the other filters. A list restricts follow-ups to those usernames, matched case-insensitively. Use `[]` to disable comment-triggered follow-ups. A missing value or a blank list entry is invalid. Matching uses the original author of an edited comment. |
 | `ignore_summary_authors` | list | `[]` | Regex patterns for author usernames whose non-inline comments (summaries, coverage reports) are ignored. Inline diff comments from these authors are still processed. Merged with built-in defaults (`osmia`, `dependabot`, `github-actions[bot]`, `copilot`, `gemini-code-assist`, `coderabbit-ai`) |
 | `fix_failed_pipelines` | bool | `false` | Start a follow-up job when the CI pipeline on a PR Osmia opened fails. See [Failed pipelines](#failed-pipelines) |
 
@@ -733,7 +999,11 @@ Review bots like CodeRabbit take several minutes to analyse a diff and post all 
 
 ### Comment batching
 
-All actionable comments discovered in a single poll cycle are batched into one follow-up job. The job receives an enriched description containing all comments. This prevents multiple separate jobs from being spawned for what is logically one round of review feedback.
+Each review batch starts one revision using the originating engine and saved profile labels. The revision works on the existing source branch. One follow-up job per PR can run at a time. Feedback posted during a run remains eligible and goes into the next batch.
+
+Osmia requires a source branch recorded by the originating run, and checks that the SCM reports that branch in the originating repository. Before launching a job, Osmia rechecks the source and that the PR is still open. Closing or merging a PR prevents new jobs for it. Any job already running is left to finish, and the publishing tool must check the PR is still open before publishing.
+
+When the revision budget is spent, Osmia posts one notice on the PR and one on the originating ticket. Raising `max_follow_up_jobs` allows subsequent feedback to use the new capacity.
 
 ### Bot summary filtering
 
@@ -743,16 +1013,16 @@ For GitLab, group bot tokens use usernames like `group_123456_bot_abcdef...`. Ad
 
 ### Restarts
 
-The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. Comments posted before the restart that were already handled are not acted on again, and each PR's follow-up budget carries over. PRs opened more than 30 days ago are not restored.
+The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. The store carries each PR’s revision budget, delivered feedback, permanently declined comment IDs and budget notices across restarts. Edits to processed comments are ignored. Older follow-ups without comment IDs or a pipeline ID are counted as revisions. PRs opened more than 30 days ago are not restored.
 
-This needs a persistent `taskrun_store` (for example `backend: sqlite`). With the default in-memory store there is nothing to rebuild from, and a restart forgets every watched PR.
+Use a shared SQLite `taskrun_store` when multiple controllers can dispatch revisions. SQLite claims the budget before Job creation. Budget notices are sent outside SQLite transactions so a slow SCM or ticketing backend leaves the store available. An unconfirmed submission whose Job has disappeared still spends its claim. With the default in-memory store, a restart forgets the watched PRs and their budgets.
 
 ### Failed pipelines
 
 With `fix_failed_pipelines: true`, Osmia also checks the CI pipeline on each MR it is watching. When the latest pipeline on the MR's current commit has failed, Osmia starts a follow-up job on the same branch. The job is given the name and stage of each failed job, up to five, and the last 8 KiB of each job's log.
 
 - **Once per failure.** Each failed pipeline is acted on at most once. A push that fails again, or failed jobs that are retried and fail again, count as a new failure. On GitLab this uses the MR's head pipeline, so merged-results pipelines work too.
-- **Shared budget.** These follow-ups count against `max_follow_up_jobs`, the same as comment follow-ups. A pipeline that fails for a reason the agent cannot fix, such as missing credentials, blocked network access or a broken runner, therefore stops being retried. The job is also told to report such a failure rather than work around it.
+- **Review budget.** Every follow-up job uses one revision, whether it handles comments, a failed pipeline, or both. When the review budget is exhausted, all automatic follow-ups for the PR stop.
 - **No reacting too early.** A pipeline that is still running is left alone, and so is one on an older commit. A pipeline that failed before the MR's last follow-up is passed over too, since that follow-up will push a new commit and run CI again. After a restart, the last follow-up is read from the TaskRun store, so a failure nobody acted on before the restart is still picked up.
 - **One job per poll.** If new review comments and a failed pipeline turn up in the same poll, they go into one follow-up job.
 - **Logs are data.** Job logs can contain output from the code under review, so they are passed to the agent fenced and labelled as data.

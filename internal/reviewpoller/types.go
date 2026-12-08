@@ -120,3 +120,12 @@ type FollowUpRequest struct {
 	// follow-up, or nil when only review comments did.
 	FailedPipeline *scm.Pipeline
 }
+
+// CommentIDs returns the IDs of the comments in the batch.
+func (r FollowUpRequest) CommentIDs() []string {
+	ids := make([]string, 0, len(r.Comments))
+	for _, comment := range r.Comments {
+		ids = append(ids, comment.ID)
+	}
+	return ids
+}

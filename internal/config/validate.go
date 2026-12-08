@@ -351,6 +351,12 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	for i, author := range c.ReviewResponse.BotAuthors {
+		if strings.TrimSpace(author) == "" {
+			return fmt.Errorf("review_response.bot_authors[%d] must not be blank", i)
+		}
+	}
+
 	for i, pat := range c.ReviewResponse.IgnoreSummaryAuthors {
 		if strings.TrimSpace(pat) == "" {
 			return fmt.Errorf("review_response.ignore_summary_authors[%d] must not be blank", i)

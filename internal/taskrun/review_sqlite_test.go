@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,4 +87,29 @@ func TestSQLiteReviewNoticeRestartsOnlyUndeliveredDestination(t *testing.T) {
 	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "merge_request", post("merge_request", nil)))
 	require.NoError(t, second.DeliverReviewNotice(ctx, "mr", "ticket", post("ticket", nil)))
 	assert.Equal(t, map[string]int{"merge_request": 1, "ticket": 2}, posts)
+}
+
+func TestSQLiteReviewNoticeLeavesStoreAvailableDuringPost(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "review.db")
+	store, err := NewSQLiteStore(t.Context(), path, testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	competing, err := NewSQLiteStore(t.Context(), path, testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = competing.Close() })
+
+	err = store.DeliverReviewNotice(t.Context(), "mr", "ticket", func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if err := store.Save(ctx, New("run", "key", "T-1", "codex")); err != nil {
+			return err
+		}
+		err := competing.DeliverReviewNotice(ctx, "mr", "ticket", func(context.Context) error {
+			t.Error("the competing store posted a duplicate notice")
+			return nil
+		})
+		require.Error(t, err)
+		return nil
+	})
+	require.NoError(t, err)
 }

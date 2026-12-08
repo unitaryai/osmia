@@ -123,8 +123,34 @@ type ReviewResponseConfig struct {
 	// defaults (e.g. "osmia", "dependabot"). Case-insensitive.
 	IgnoreSummaryAuthors []string `yaml:"ignore_summary_authors,omitempty"`
 	// FixFailedPipelines passes failed jobs and log tails to a follow-up.
-	// It requires SCM pipeline support. Pipeline-only jobs leave the revision budget unchanged.
+	// It requires SCM pipeline support. Pipeline-only jobs share the revision budget.
 	FixFailedPipelines bool `yaml:"fix_failed_pipelines"`
+}
+
+// UnmarshalYAML distinguishes an omitted bot author list from a null value.
+func (c *ReviewResponseConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain ReviewResponseConfig
+	if err := value.Decode((*plain)(c)); err != nil {
+		return err
+	}
+
+	var fields struct {
+		BotAuthors yaml.Node `yaml:"bot_authors"`
+	}
+	if err := value.Decode(&fields); err != nil {
+		return err
+	}
+	node := &fields.BotAuthors
+	for node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node.Kind == 0 {
+		return nil
+	}
+	if node.Kind != yaml.SequenceNode || len(node.Content) != len(c.BotAuthors) {
+		return fmt.Errorf("review_response.bot_authors must be a list of non-blank usernames")
+	}
+	return nil
 }
 
 // CompetitiveExecutionConfig configures competitive execution with tournament selection.

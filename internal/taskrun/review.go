@@ -32,14 +32,9 @@ func checkReviewClaim(runs []*TaskRun, run *TaskRun, limit int) (ReviewClaim, er
 		if previous.PriorBranchName != "" && previous.PriorBranchName != run.PriorBranchName {
 			return ReviewClaim{}, fmt.Errorf("merge request source branch differs from its previous follow-up")
 		}
-		if previous.ReviewBudgetExhausted {
-			return ReviewClaim{Exhausted: previous}, nil
-		}
-		if previous.ReviewPipelineID == "" || len(previous.ReviewFeedbackIDs) > 0 {
-			revisions++
-			if latest == nil || previous.CreatedAt.After(latest.CreatedAt) {
-				latest = previous
-			}
+		revisions++
+		if latest == nil || previous.CreatedAt.After(latest.CreatedAt) {
+			latest = previous
 		}
 	}
 	if revisions >= limit {
@@ -58,7 +53,7 @@ func checkReviewClaim(runs []*TaskRun, run *TaskRun, limit int) (ReviewClaim, er
 			}
 		}
 	}
-	run.ReviewBudgetExhausted = len(run.ReviewFeedbackIDs) > 0 && revisions+1 == limit
+	run.ReviewBudgetExhausted = revisions+1 == limit
 	return ReviewClaim{}, nil
 }
 

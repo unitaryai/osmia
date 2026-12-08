@@ -98,7 +98,10 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	if !tracked {
 		return "", fmt.Errorf("no succeeded task run for the merge request")
 	}
-	if recordedBranch != "" && req.BranchName != recordedBranch {
+	if recordedBranch == "" {
+		return "", fmt.Errorf("originating run did not record the merge request branch")
+	}
+	if req.BranchName != recordedBranch {
 		return "", fmt.Errorf("merge request source branch differs from the originating run")
 	}
 	if sourceRepo != repositoryIdentity(origin.RepoURL) {

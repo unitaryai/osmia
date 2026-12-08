@@ -21,6 +21,7 @@ type Poller struct {
 	scmRouter        *scmrouter.Router // non-nil when using multi-backend routing
 	classifier       Classifier
 	validateFollowUp func(context.Context, *FollowUpRequest) (retry bool, err error)
+	recordDeclined   func(context.Context, string, []string) error
 	cfg              config.ReviewResponseConfig
 	logger           *slog.Logger
 
@@ -66,6 +67,11 @@ func (p *Poller) WithSCMRouter(r *scmrouter.Router) *Poller {
 // Configure it before starting the poller.
 func (p *Poller) WithFollowUpValidator(validate func(context.Context, *FollowUpRequest) (retry bool, err error)) {
 	p.validateFollowUp = validate
+}
+
+// WithDeclinedCommentRecorder persists permanently declined comments before they are consumed.
+func (p *Poller) WithDeclinedCommentRecorder(record func(context.Context, string, []string) error) {
+	p.recordDeclined = record
 }
 
 // Register begins monitoring a pull/merge request for review comments. If
@@ -282,7 +288,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 
 	actionable, err := p.actionableComments(ctx, backend, prURL, pr)
 	if err != nil {
-		p.logger.Warn("failed to list review comments", "pr_url", prURL, "error", err)
+		p.logger.Warn("could not process review comments", "pr_url", prURL, "error", err)
 		return
 	}
 	pipeline := p.failedPipeline(ctx, backend, prURL, pr)
@@ -302,7 +308,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 	}
 	const maxFeedbackBytes = 100 * 1024
 	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
-		p.markDeclinedBatch(pr, req)
+		p.markDeclinedBatch(ctx, pr, req)
 		p.logger.Warn("review feedback exceeds size limit, skipping follow-up", "pr_url", prURL, "bytes", size, "limit_bytes", maxFeedbackBytes)
 		return
 	}
@@ -311,7 +317,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		retry, err := p.validateFollowUp(ctx, &req)
 		if err != nil {
 			if !retry {
-				p.markDeclinedBatch(pr, req)
+				p.markDeclinedBatch(ctx, pr, req)
 			}
 			p.logger.Warn("review follow-up declined", "pr_url", prURL, "error", err)
 			return
@@ -379,30 +385,36 @@ func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, pr
 		// MaxFollowUpJobs runs out. Applies to inline replies as well as
 		// top-level notes.
 		if self != "" && strings.EqualFold(comment.Author, self) {
-			p.markProcessed(pr, comment.ID)
+			if err := p.declineComment(ctx, pr, comment.ID); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
 		if p.cfg.BotAuthors != nil && !slices.ContainsFunc(p.cfg.BotAuthors, func(author string) bool {
 			return strings.EqualFold(comment.Author, author)
 		}) {
-			p.markProcessed(pr, comment.ID)
+			if err := p.declineComment(ctx, pr, comment.ID); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
 		classified, err := p.classifier.Classify(ctx, comment)
 		if err != nil {
-			p.markProcessed(pr, comment.ID)
 			p.logger.Warn("comment classification failed",
 				"pr_url", prURL,
 				"comment_id", comment.ID,
 				"error", err,
 			)
+			p.markProcessed(pr, comment.ID)
 			continue
 		}
 
 		if classified.Classification != ClassificationRequiresAction || !meetsMinSeverity(classified.Severity, minSeverity) {
-			p.markProcessed(pr, comment.ID)
+			if err := p.declineComment(ctx, pr, comment.ID); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -451,7 +463,14 @@ func (p *Poller) failedPipeline(ctx context.Context, backend scm.Backend, prURL 
 	return pipeline
 }
 
-func (p *Poller) markDeclinedBatch(pr *TrackedPR, req FollowUpRequest) {
+func (p *Poller) markDeclinedBatch(ctx context.Context, pr *TrackedPR, req FollowUpRequest) {
+	if p.recordDeclined != nil && len(req.Comments) > 0 {
+		if err := p.recordDeclined(ctx, pr.PRURL, req.CommentIDs()); err != nil {
+			p.logger.Warn("could not record declined review feedback", "pr_url", pr.PRURL, "error", err)
+			return
+		}
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	markFeedbackProcessed(pr, req)
@@ -464,6 +483,16 @@ func markFeedbackProcessed(pr *TrackedPR, req FollowUpRequest) {
 	if req.FailedPipeline != nil {
 		pr.HandledPipelineID = req.FailedPipeline.ID
 	}
+}
+
+func (p *Poller) declineComment(ctx context.Context, pr *TrackedPR, id string) error {
+	if p.recordDeclined != nil {
+		if err := p.recordDeclined(ctx, pr.PRURL, []string{id}); err != nil {
+			return fmt.Errorf("recording declined review comment: %w", err)
+		}
+	}
+	p.markProcessed(pr, id)
+	return nil
 }
 
 // markProcessed records a comment as handled.

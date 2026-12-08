@@ -27,6 +27,12 @@ const (
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
 	launched, retry, err := r.dispatchReviewFollowUp(ctx, req)
+	if !launched && !retry && len(req.Comments) != 0 {
+		if recordErr := r.taskRunStore.RecordDeclinedReviewComments(ctx, req.PRURL, req.CommentIDs()); recordErr != nil {
+			err = errors.Join(err, recordErr)
+			retry = true
+		}
+	}
 	if err != nil {
 		r.logger.WarnContext(ctx, "cannot dispatch review follow-up", "pr_url", req.PRURL, "error", err)
 	}
@@ -229,7 +235,10 @@ func (r *Reconciler) retireMissingReviewJob(ctx context.Context, tr *taskrun.Tas
 	r.mu.Lock()
 	active := r.taskRuns[tr.IdempotencyKey]
 	if active != nil && active.State == taskrun.StateRunning {
-		_ = active.Transition(taskrun.StateFailed)
+		if err := active.Transition(taskrun.StateFailed); err != nil {
+			r.mu.Unlock()
+			return err
+		}
 		metrics.ActiveJobs.Dec()
 	}
 	r.mu.Unlock()

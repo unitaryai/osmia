@@ -835,11 +835,11 @@ review_response:
 | `poll_interval_minutes` | int | `5` | Minutes between comment polling cycles |
 | `settling_minutes` | int | `0` | Minimum minutes to wait after a PR is registered before polling. Set this to give review bots time to finish posting, for example `10` for CodeRabbit, which typically takes 8-10 minutes |
 | `min_severity` | string | `"warning"` | Minimum comment severity that triggers a follow-up. One of `info`, `warning`, `error` |
-| `max_follow_up_jobs` | int | `3` | Default maximum number of comment-triggered revisions per PR |
+| `max_follow_up_jobs` | int | `3` | Maximum number of automatic revisions per PR, including failed-pipeline follow-ups |
 | `reply_to_comments` | bool | `true` | Post an acknowledgement reply to each actionable comment |
 | `resolve_threads` | bool | `false` | Resolve discussion threads on follow-up completion. Only supported on GitLab |
 | `llm_classifier` | bool | `false` | Use LLM-backed classification with rule-based fallback |
-| `bot_authors` | list | unset | When set, only comments from these usernames can trigger follow-ups. Matching is case-insensitive. An empty list disables comment-triggered follow-ups. The allowlist uses the original author of an edited comment, and edits after processing are ignored. |
+| `bot_authors` | list | unset | Omit this field to allow comments from any author eligible under the other filters. A list restricts follow-ups to those usernames, matched case-insensitively. Use `[]` to disable comment-triggered follow-ups. A missing value or a blank list entry is invalid. Matching uses the original author of an edited comment. |
 | `ignore_summary_authors` | list | `[]` | Regex patterns for author usernames whose non-inline comments (summaries, coverage reports) are ignored. Inline diff comments from these authors are still processed. Merged with built-in defaults (`osmia`, `dependabot`, `github-actions[bot]`, `copilot`, `gemini-code-assist`, `coderabbit-ai`) |
 | `fix_failed_pipelines` | bool | `false` | Start a follow-up job when the CI pipeline on a PR Osmia opened fails. See [Failed pipelines](#failed-pipelines) |
 
@@ -851,9 +851,9 @@ Review bots like CodeRabbit take several minutes to analyse a diff and post all 
 
 Each review batch starts one revision using the originating engine and saved profile labels. The revision works on the existing source branch. One follow-up job per PR can run at a time. Feedback posted during a run remains eligible and goes into the next batch.
 
-Before launching a job, Osmia checks that the PR is still open and its source branch still matches the bot branch. Closing or merging a PR prevents new jobs for it. Any job already running is left to finish, and the publishing tool must check the PR is still open before publishing.
+Osmia requires a source branch recorded by the originating run, and checks that the SCM reports that branch in the originating repository. Before launching a job, Osmia rechecks the source and that the PR is still open. Closing or merging a PR prevents new jobs for it. Any job already running is left to finish, and the publishing tool must check the PR is still open before publishing.
 
-When the revision budget is spent, Osmia posts one notice on the PR and one on the originating ticket. Further feedback requires manual action.
+When the revision budget is spent, Osmia posts one notice on the PR and one on the originating ticket. Raising `max_follow_up_jobs` allows subsequent feedback to use the new capacity.
 
 ### Bot summary filtering
 
@@ -863,16 +863,16 @@ For GitLab, group bot tokens use usernames like `group_123456_bot_abcdef...`. Ad
 
 ### Restarts
 
-The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. The store carries each PR’s revision budget, delivered feedback and budget notices across restarts. Older follow-ups without comment IDs or a pipeline ID are counted as revisions. PRs opened more than 30 days ago are not restored.
+The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. The store carries each PR’s revision budget, delivered feedback, permanently declined comment IDs and budget notices across restarts. Edits to processed comments are ignored. Older follow-ups without comment IDs or a pipeline ID are counted as revisions. PRs opened more than 30 days ago are not restored.
 
-Use a shared SQLite `taskrun_store` when multiple controllers can dispatch revisions. SQLite claims the budget before Job creation. An unconfirmed submission whose Job has disappeared still spends its claim. With the default in-memory store, a restart forgets the watched PRs and their budgets.
+Use a shared SQLite `taskrun_store` when multiple controllers can dispatch revisions. SQLite claims the budget before Job creation. Budget notices are sent outside SQLite transactions so a slow SCM or ticketing backend leaves the store available. An unconfirmed submission whose Job has disappeared still spends its claim. With the default in-memory store, a restart forgets the watched PRs and their budgets.
 
 ### Failed pipelines
 
 With `fix_failed_pipelines: true`, Osmia also checks the CI pipeline on each MR it is watching. When the latest pipeline on the MR's current commit has failed, Osmia starts a follow-up job on the same branch. The job is given the name and stage of each failed job, up to five, and the last 8 KiB of each job's log.
 
 - **Once per failure.** Each failed pipeline is acted on at most once. A push that fails again, or failed jobs that are retried and fail again, count as a new failure. On GitLab this uses the MR's head pipeline, so merged-results pipelines work too.
-- **Review budget.** A CI-only follow-up leaves the revision budget unchanged. A batch containing actionable comments uses one revision even if it also includes CI feedback. When the review budget is exhausted, all automatic follow-ups for the PR stop.
+- **Review budget.** Every follow-up job uses one revision, whether it handles comments, a failed pipeline, or both. When the review budget is exhausted, all automatic follow-ups for the PR stop.
 - **No reacting too early.** A pipeline that is still running is left alone, and so is one on an older commit. A pipeline that failed before the MR's last follow-up is passed over too, since that follow-up will push a new commit and run CI again. After a restart, the last follow-up is read from the TaskRun store, so a failure nobody acted on before the restart is still picked up.
 - **One job per poll.** If new review comments and a failed pipeline turn up in the same poll, they go into one follow-up job.
 - **Logs are data.** Job logs can contain output from the code under review, so they are passed to the agent fenced and labelled as data.

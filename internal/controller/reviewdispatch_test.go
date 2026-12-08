@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,19 +281,91 @@ func TestReconcilerLeavesRunningRevisionWhenMergeRequestCloses(t *testing.T) {
 	assert.Equal(t, jobs[0].Name, fixture.jobs()[0].Name)
 }
 
-func TestReconcilerFailedCIDoesNotSpendRevision(t *testing.T) {
-	fixture := newReviewFixture(t, config.ReviewResponseConfig{FixFailedPipelines: true, MaxFollowUpJobs: 1})
+func TestReconcilerFailedCISharesReviewBudget(t *testing.T) {
+	fixture := newReviewFixture(t, config.ReviewResponseConfig{FixFailedPipelines: true, MaxFollowUpJobs: 2})
 	fixture.scm.pipeline = &scm.Pipeline{ID: "pipeline-1", Status: scm.PipelineFailed}
 	fixture.pollAndReconcile()
 	jobs := fixture.jobs()
 	require.Len(t, jobs, 1)
-	assert.Empty(t, fixture.scm.notes)
 	fixture.complete(jobs[0])
 
 	fixture.feedback("fix this review issue")
 	fixture.pollAndReconcile()
-	require.Len(t, fixture.jobs(), 2)
+	jobs = fixture.jobs()
+	require.Len(t, jobs, 2)
 	assert.Len(t, fixture.scm.notes, 1)
+	for _, job := range jobs {
+		if len(job.Status.Conditions) == 0 {
+			fixture.complete(job)
+		}
+	}
+	fixture.scm.pipeline = &scm.Pipeline{ID: "pipeline-2", Status: scm.PipelineFailed}
+	fixture.pollAndReconcile()
+	assert.Len(t, fixture.jobs(), 2)
+}
+
+func TestReconcilerResumesReviewsWhenBudgetIncreases(t *testing.T) {
+	cfg := config.ReviewResponseConfig{MaxFollowUpJobs: 1}
+	fixture := newReviewFixture(t, cfg)
+	fixture.feedback("fix the first issue")
+	fixture.pollAndReconcile()
+	require.Len(t, fixture.jobs(), 1)
+	fixture.complete(fixture.jobs()[0])
+
+	cfg.MaxFollowUpJobs = 2
+	fixture.restart(cfg)
+	fixture.feedback("fix the second issue")
+	fixture.pollAndReconcile()
+	assert.Len(t, fixture.jobs(), 2)
+}
+
+func TestReconcilerRemembersDeclinedFeedbackAfterRestart(t *testing.T) {
+	for _, name := range []string{"allowlist", "classification", "size", "provenance", "dispatch refusal"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.ReviewResponseConfig{}
+			fixture := newReviewFixture(t, cfg)
+			path := filepath.Join(t.TempDir(), "reviews.db")
+			store, err := taskrun.NewSQLiteStore(fixture.ctx, path, testLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			origin, err := fixture.store.Get(fixture.ctx, "origin")
+			require.NoError(t, err)
+			fixture.store = store
+			fixture.feedback("fix this issue")
+			switch name {
+			case "allowlist":
+				cfg.BotAuthors = []string{"bot"}
+			case "classification":
+				fixture.scm.comments[0].Body = "Looks good to me"
+			case "size":
+				fixture.scm.comments[0].Body += strings.Repeat("x", 101*1024)
+			case "provenance":
+				fixture.scm.status.BranchName = "another-branch"
+			}
+			require.NoError(t, store.Save(fixture.ctx, origin))
+			fixture.restart(cfg)
+			if name == "dispatch refusal" {
+				fixture.engine.specErr = errors.New("cannot build execution spec")
+			}
+			fixture.pollAndReconcile()
+			require.Empty(t, fixture.jobs())
+
+			require.NoError(t, store.Close())
+			reopened, err := taskrun.NewSQLiteStore(fixture.ctx, path, testLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.Close() })
+			fixture.store = reopened
+			fixture.scm.status.BranchName = origin.Result.BranchName
+			fixture.scm.comments[0].Body = "fix the edited issue"
+			cfg.BotAuthors = nil
+			fixture.restart(cfg)
+			fixture.feedback("fix new issue")
+			fixture.pollAndReconcile()
+			require.Len(t, fixture.jobs(), 1)
+			assert.Contains(t, fixture.engine.lastTask.Description, "fix new issue")
+			assert.NotContains(t, fixture.engine.lastTask.Description, "fix the edited issue")
+		})
+	}
 }
 
 type reviewFixture struct {

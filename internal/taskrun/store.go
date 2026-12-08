@@ -27,6 +27,12 @@ type TaskRunStore interface {
 	// DeliverReviewNotice posts to a destination unless delivery has already succeeded.
 	DeliverReviewNotice(ctx context.Context, prURL, destination string, post func(context.Context) error) error
 
+	// RecordDeclinedReviewComments remembers the IDs of permanently declined comments.
+	RecordDeclinedReviewComments(ctx context.Context, prURL string, ids []string) error
+
+	// DeclinedReviewComments returns the permanently declined comment IDs for a PR.
+	DeclinedReviewComments(ctx context.Context, prURL string) ([]string, error)
+
 	// Get retrieves a TaskRun by its unique ID. Returns an error if the
 	// TaskRun does not exist.
 	Get(ctx context.Context, id string) (*TaskRun, error)
@@ -44,13 +50,15 @@ type MemoryStore struct {
 	store    map[string]*TaskRun
 	noticeMu sync.Mutex
 	notices  map[[2]string]bool
+	declined map[string]map[string]struct{}
 }
 
 // NewMemoryStore creates a new MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		store:   make(map[string]*TaskRun),
-		notices: make(map[[2]string]bool),
+		store:    make(map[string]*TaskRun),
+		notices:  make(map[[2]string]bool),
+		declined: make(map[string]map[string]struct{}),
 	}
 }
 
@@ -98,4 +106,28 @@ func (m *MemoryStore) ListByTicketID(_ context.Context, ticketID string) ([]*Tas
 		}
 	}
 	return result, nil
+}
+
+// RecordDeclinedReviewComments remembers the IDs of permanently declined comments.
+func (m *MemoryStore) RecordDeclinedReviewComments(_ context.Context, prURL string, ids []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.declined[prURL] == nil {
+		m.declined[prURL] = make(map[string]struct{})
+	}
+	for _, id := range ids {
+		m.declined[prURL][id] = struct{}{}
+	}
+	return nil
+}
+
+// DeclinedReviewComments returns the permanently declined comment IDs for a PR.
+func (m *MemoryStore) DeclinedReviewComments(_ context.Context, prURL string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var ids []string
+	for id := range m.declined[prURL] {
+		ids = append(ids, id)
+	}
+	return ids, nil
 }

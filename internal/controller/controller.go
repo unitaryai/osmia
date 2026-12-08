@@ -515,6 +515,7 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	}
 	if r.reviewPoller != nil {
 		r.reviewPoller.WithFollowUpValidator(r.validateReviewFollowUp)
+		r.reviewPoller.WithDeclinedCommentRecorder(r.taskRunStore.RecordDeclinedReviewComments)
 	}
 	r.useCases = newUseCaseRegistry(r.callbackHandler)
 

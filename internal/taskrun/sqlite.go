@@ -89,6 +89,8 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		createTaskRunsTicketIdx,
 		createTaskRunsStateIdx,
 		createReviewNoticesTable,
+		createReviewNoticeClaimsTable,
+		createDeclinedReviewCommentsTable,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {

@@ -47,6 +47,7 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			origin := succeeded("origin", reviewTestMR, time.Now().Add(-time.Minute))
 			origin.RepoURL, origin.ResultEngine, origin.TicketDescription = reviewTestRepo, tt.engine.Name(), tt.description
 			origin.Engine, origin.CurrentEngine = tt.engine.Name(), tt.engine.Name()
+			origin.Result.BranchName = "actual"
 			require.NoError(t, store.Save(ctx, origin))
 			backend := &commandReviewSCM{
 				status:   scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo, HeadSHA: "head"},
@@ -108,6 +109,9 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 		{"fork", func(_ *taskrun.TaskRun, mr *scm.PullRequest, _ *taskrun.TaskRun) {
 			mr.SourceRepoURL = "https://gitlab.com/fork/repo"
 		}, false},
+		{"origin has no recorded branch", func(run *taskrun.TaskRun, _ *scm.PullRequest, _ *taskrun.TaskRun) {
+			run.Result.BranchName = ""
+		}, false},
 		{"source branch differs from the recorded branch", func(run *taskrun.TaskRun, _ *scm.PullRequest, _ *taskrun.TaskRun) {
 			run.Result.BranchName = "other"
 		}, false},
@@ -145,6 +149,7 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 			store := taskrun.NewMemoryStore()
 			origin := succeeded("origin", reviewTestMR, time.Now().Add(-time.Minute))
 			origin.Engine, origin.CurrentEngine, origin.RepoURL = command.Name, command.Name, reviewTestRepo
+			origin.Result.BranchName = "actual"
 			later := succeeded("later", reviewTestMR, time.Now())
 			later.Engine, later.CurrentEngine, later.RepoURL = command.Name, command.Name, reviewTestRepo
 			mr := scm.PullRequest{State: "open", BranchName: "actual", SourceRepoURL: reviewTestRepo}
@@ -187,6 +192,7 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	store := taskrun.NewMemoryStore()
 	origin := succeeded("first", reviewTestMR, time.Now().Add(-time.Minute))
 	origin.RepoURL, origin.TicketTitle, origin.TicketDescription = reviewTestRepo, "First title", "First description"
+	origin.Result.BranchName = "actual"
 	later := succeeded("later", reviewTestMR, time.Now())
 	later.RepoURL, later.TicketTitle, later.TicketDescription = reviewTestRepo+".git", "Later title", "Later description"
 	require.NoError(t, store.Save(ctx, origin))
@@ -220,6 +226,7 @@ func TestReviewFollowUpRetriesStoreReadFailure(t *testing.T) {
 	store := &reviewReadStore{MemoryStore: taskrun.NewMemoryStore()}
 	origin := succeeded("origin", reviewTestMR, time.Now())
 	origin.RepoURL = reviewTestRepo
+	origin.Result.BranchName = "actual"
 	origin.CurrentEngine = origin.Engine
 	require.NoError(t, store.Save(ctx, origin))
 	backend := &commandReviewSCM{

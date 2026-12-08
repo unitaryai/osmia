@@ -8,7 +8,7 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 )
 
-const reviewBudgetNotice = "Osmia has used the automatic revision budget for this merge request. No further automatic revisions will run."
+const reviewBudgetNotice = "Osmia has used the automatic revision budget for this merge request. Automatic revisions stop at the configured limit."
 
 func (r *Reconciler) queueReviewBudgetNotice(tr *taskrun.TaskRun) {
 	if tr.ReviewBudgetExhausted && !tr.ReviewClaimReleased && tr.State != taskrun.StateQueued {

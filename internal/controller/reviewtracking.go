@@ -81,6 +81,12 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 	}
 	restored := reviewTrackingFromTaskRuns(watched, time.Now())
 	for _, pr := range restored {
+		ids, err := r.taskRunStore.DeclinedReviewComments(ctx, pr.PRURL)
+		if err != nil {
+			r.logger.WarnContext(ctx, "could not restore declined review comments", "pr_url", pr.PRURL, "error", err)
+			continue
+		}
+		pr.ProcessedIDs = append(pr.ProcessedIDs, ids...)
 		r.reviewPoller.Restore(pr)
 	}
 

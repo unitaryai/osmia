@@ -6,6 +6,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 
 | Section | Purpose |
 |---|---|
+| `shadow` | Run agents on real tickets without updating the ticketing system (default: `false`) |
 | `ticketing` | Where tasks come from (GitHub Issues, GitLab Issues, Jira via plugin) |
 | `engines` | Which execution engines are available and which is the default |
 | `notifications` | Where status updates are sent (Slack, Microsoft Teams via plugin) |
@@ -40,6 +41,30 @@ For the full set of fields and their defaults, see `charts/osmia/values.yaml` an
 ## Ticketing
 
 The ticketing backend is the primary input source. The controller polls it every reconciliation cycle (default: 30 seconds).
+
+### Shadow mode
+
+```yaml
+shadow: true
+taskrun_store:
+  backend: sqlite
+  sqlite:
+    path: /data/taskruns.db
+```
+
+Shadow mode reads real tickets through polling and webhooks. The controller logs skipped ticketing writes and only recovers shadow Jobs while shadow mode is enabled. Review monitoring and follow-ups are disabled, including for PRs and MRs opened before the switch to shadow mode. Shadow runs skip approval holds, code review, PR/MR monitoring and competitive execution. Shadow mode requires incident triage intake to be disabled.
+
+When switching to shadow mode, the controller waits for live Jobs recorded in its task-run store to finish or be removed before admitting new shadow work.
+
+The controller refuses to start in shadow mode when any notifier is configured. Remove all entries from `notifications.channels` before enabling shadow mode.
+
+The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Prompt-driven engines in shadow mode support public repositories only. Use a public HTTP(S) clone URL. Shadow mode refuses non-model secret references for prompt-driven engines. SSH clone URLs containing a username and scp-style clone URLs fail repository URL validation. Shadow sandbox jobs receive only filtered model secret references.
+
+Keep the SQLite database on a persistent volume so shadow runs are deduplicated across restarts. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store` and enable `persistence.enabled`. Shortcut polling and native webhooks deduplicate stories within the configured token’s workspace. Native webhooks accept a story ID and re-check the current story against the polling filters for excluded labels, owner and trigger state. Tickets rejected before reservation can run once corrected.
+
+The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run.
+
+To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Any `secret_key_refs` must point to read-only credentials in a Secret the controller does not use and must use environment names outside the SCM and Slack credential prefixes. The sandbox backend accepts only model secret references in shadow mode.
 
 ### GitHub Issues
 

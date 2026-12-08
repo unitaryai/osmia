@@ -32,6 +32,16 @@ func TestReviewTaskBeforeRecovery(t *testing.T) {
 	assert.Empty(t, h.engine.tasks)
 }
 
+func TestReviewTaskRejectedInShadowMode(t *testing.T) {
+	h := newReviewHarness(t, reviewTestConfig())
+	h.r.config.Shadow = true
+
+	rec := h.submit(h.validReviewFields())
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Empty(t, h.engine.tasks)
+}
+
 // TestAdmitTicketAtCapacity checks that a polled ticket is not launched when
 // a slot was taken after the poll began, such as by a review task.
 func TestAdmitTicketAtCapacity(t *testing.T) {

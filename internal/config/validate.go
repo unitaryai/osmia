@@ -401,7 +401,9 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
+	if c.ReviewResponse.Enabled && !slices.ContainsFunc(c.Engines.DefaultChain(), func(name string) bool {
+		return c.Engines.configuredPromptEngine(name) != nil
+	}) {
 		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
 	}
 	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {
@@ -422,6 +424,16 @@ func (c *Config) Validate() error {
 		if g.Secret == "" {
 			return fmt.Errorf("webhook.generic.secret is required")
 		}
+	}
+
+	if c.Shadow && c.Webhook.Enabled && c.Webhook.IncidentIO != nil {
+		return fmt.Errorf("shadow mode cannot be used with incident triage intake")
+	}
+	if c.Shadow && len(c.Notifications.Channels) > 0 {
+		return fmt.Errorf("shadow mode requires notifications.channels to be empty")
+	}
+	if c.Shadow && c.TaskRunStore.Backend != "sqlite" {
+		return fmt.Errorf("shadow mode requires taskrun_store.backend to be sqlite")
 	}
 
 	switch c.TaskRunStore.Backend {

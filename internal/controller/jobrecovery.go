@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sort"
 
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -53,6 +55,10 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return true
 	}
 
+	// Webhooks can dispatch concurrently with startup recovery.
+	r.shadowDispatchMu.Lock()
+	defer r.shadowDispatchMu.Unlock()
+
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
 		r.logger.WarnContext(ctx, "could not read task runs to restore running jobs; will try again",
@@ -69,7 +75,41 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		"skipped_tournament", counts.tournament,
 		"recovery_failed", counts.failed,
 	)
-	return counts.failed == 0
+	return counts.failed == 0 && (!r.config.Shadow || r.liveJobsDrained(ctx, runs))
+}
+
+func (r *Reconciler) liveJobsDrained(ctx context.Context, runs []*taskrun.TaskRun) bool {
+	for _, tr := range runs {
+		if tr.Shadow || (tr.State != taskrun.StateRunning && tr.State != taskrun.StateRetrying) {
+			continue
+		}
+		if !r.liveJobDrained(ctx, tr.JobName) ||
+			(tr.PendingJobName != tr.JobName && !r.liveJobDrained(ctx, tr.PendingJobName)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Reconciler) liveJobDrained(ctx context.Context, jobName string) bool {
+	if jobName == "" {
+		return true
+	}
+	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	if err != nil {
+		r.logger.WarnContext(ctx, "could not check live job before shadow admission; will retry", "job", jobName, "error", err)
+		return false
+	}
+	if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
+		return condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
+	}) {
+		r.logger.InfoContext(ctx, "waiting for live job before admitting shadow work", "job", jobName)
+		return false
+	}
+	return true
 }
 
 // adoptRunningJobs re-adopts each restorable run whose Job still exists and
@@ -77,6 +117,10 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	for _, tr := range runningTaskRunsToRestore(runs) {
+		if r.config.Shadow && !tr.Shadow {
+			continue
+		}
+
 		if tr.TournamentID != "" {
 			// Tournament progress is held by the in-memory coordinator, which
 			// a restart has lost; a lone candidate cannot be completed.
@@ -89,6 +133,21 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		}
 
 		if _, tracked := r.GetTaskRun(tr.IdempotencyKey); tracked {
+			continue
+		}
+
+		if tr.Shadow {
+			restored, gone, err := r.restoreShadowJob(ctx, tr)
+			switch {
+			case err != nil:
+				r.logger.WarnContext(ctx, "could not recover shadow job; will try again",
+					"task_run_id", tr.ID, "error", err)
+				counts.failed++
+			case gone:
+				counts.jobGone++
+			case restored:
+				counts.restored++
+			}
 			continue
 		}
 
@@ -188,14 +247,14 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	}
 
-	// Only a run that works on a ticket stands in for one in the ticket
-	// cache; any other run's TicketID is an ID of its own.
-	if _, cached := r.ticketCache[tr.TicketID]; !cached && r.hasTicketLifecycle(tr) {
-		r.ticketCache[tr.TicketID] = ticketing.Ticket{
+	cacheKey := ticketCacheKey(tr)
+	if _, cached := r.ticketCache[cacheKey]; !cached && r.hasTicketLifecycle(tr) {
+		r.ticketCache[cacheKey] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			ExternalURL: tr.TicketURL,
 			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}
@@ -215,7 +274,7 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 
 	out := make([]*taskrun.TaskRun, 0, len(latest))
 	for _, tr := range latest {
-		if recoveryJobName(tr) != "" {
+		if recoveryJobName(tr) != "" || (tr.Shadow && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateReserved)) {
 			out = append(out, tr)
 		}
 	}

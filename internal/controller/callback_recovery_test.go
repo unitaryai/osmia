@@ -13,6 +13,39 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 )
 
+func TestShadowSuppressesRunCallbacks(t *testing.T) {
+	for _, shadowController := range []bool{false, true} {
+		name := "shadow runs on a live controller"
+		if shadowController {
+			name = "live runs on a shadow controller"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			rcv := newCallbackReceiver(t, http.StatusNoContent)
+			store := taskrun.NewMemoryStore()
+			stored := endedCallbackRun("tr-stored", rcv.url(), taskrun.StateSucceeded)
+			stored.Shadow = !shadowController
+			stored.Callback = &taskrun.CallbackDelivery{Status: "succeeded", Outcome: taskrun.CallbackPending}
+			require.NoError(t, store.Save(ctx, stored))
+			tracked := endedCallbackRun("tr-tracked", rcv.url(), taskrun.StateFailed)
+			tracked.Shadow = !shadowController
+			cfg := testConfig()
+			cfg.Shadow = shadowController
+			r := NewReconciler(cfg, testLogger(),
+				WithTaskRunStore(store),
+				WithCallbackHandler(testCallbackHandler(callbackSecret)))
+			r.taskRuns[tracked.IdempotencyKey] = tracked
+
+			r.callbacksResumed = r.resumeRunCallbacks(ctx)
+			r.runCallbacks(ctx)
+			r.waitForCallbacks()
+
+			assert.Empty(t, rcv.received())
+			assert.Nil(t, tracked.Callback)
+		})
+	}
+}
+
 // TestReplacedRunStillCallsBack checks that an ended run whose callback has
 // not been claimed yet still calls back when a new run for the same ticket
 // replaces it in the tracked runs before the next pass.

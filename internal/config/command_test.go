@@ -27,6 +27,10 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"unknown merged key", validCommand + "    <<: {secret_env: {TOOL_CONFIG: tool-auth}}\n", `engines.command: unknown key "secret_env"`},
 		{"missing secret name", validCommand + "    secret_key_refs: {TOOL_TOKEN: {key: token}}\n", "secret_key_refs.TOOL_TOKEN.secret_name is required"},
 		{"missing secret key", validCommand + "    secret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth}}\n", "secret_key_refs.TOOL_TOKEN.key is required"},
+		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n", "shadow_command"},
+		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
+		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
+		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_SHADOW"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")

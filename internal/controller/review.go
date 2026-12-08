@@ -57,6 +57,10 @@ var _ webhook.ReviewTaskHandler = (*Reconciler)(nil)
 // neither both pass the capacity check nor both start a run for the same
 // request ID.
 func (r *Reconciler) SubmitReviewTask(ctx context.Context, req webhook.ReviewTaskRequest) (webhook.ReviewTaskResult, error) {
+	if r.config.Shadow {
+		return webhook.ReviewTaskResult{}, fmt.Errorf("%w: review tasks are unavailable in shadow mode", webhook.ErrReviewTaskInvalid)
+	}
+
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
 

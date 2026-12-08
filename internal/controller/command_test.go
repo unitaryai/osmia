@@ -15,13 +15,17 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	restfake "k8s.io/client-go/rest/fake"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/sessionstore"
@@ -40,6 +44,91 @@ const (
 	ownedCommandPod   = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Succeeded","containerStatuses":[{"name":"agent","state":{"terminated":{"startedAt":"2026-12-05T10:00:00Z"}}}]}}`
 )
 
+func TestCommandJobDispatch(t *testing.T) {
+	for _, tt := range []struct {
+		name, configuredShadow string
+		shadow                 bool
+		repositorySecrets      string
+		wantError              string
+		wantArgv               []string
+	}{
+		{name: "shadow uses the configured shadow argv", shadow: true, configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "check"}},
+		{name: "shadow refuses a missing shadow argv", shadow: true, wantError: "requires shadow_command"},
+		{name: "shadow records a repository secret refusal", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/other: other-auth}\nsecret_key_refs: {TOOL_TOKEN: {per_repository: true, key: token}}\n",
+			wantError:         command.ErrNoRepositorySecret.Error()},
+		{name: "shadow refuses a sidecar with SCM credentials", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
+			wantError:         "sidecar \"session\": engine requests an SCM or Slack secret reference"},
+		{name: "live uses the normal argv", configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "apply"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := testConfig()
+			cfg.Shadow = tt.shadow
+			cfg.Engines.Default = command.Name
+			var commandCfg command.Config
+			credentialConfig := tt.repositorySecrets
+			if credentialConfig == "" {
+				credentialConfig = "secret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth, key: token}}\n"
+			}
+			require.NoError(t, yaml.Unmarshal([]byte("image: tool:v1\ncommand: [tool, apply]\n"+credentialConfig+tt.configuredShadow), &commandCfg))
+			cfg.Engines.Command = &commandCfg
+			store := newShadowTestStore(t)
+			k8s := fake.NewSimpleClientset()
+			backend := newMockTicketing(nil)
+			r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+				WithEngine(command.New(commandCfg)), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")),
+				WithK8sClient(k8s), WithNamespace("test-ns"))
+			defer r.stopEarly()
+
+			err := r.ProcessTicket(ctx, ticketing.Ticket{
+				ID: "42", Title: "Run the tool", RepoURL: "https://gitlab.com/team/repo",
+			})
+			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			require.NoError(t, listErr)
+			if tt.wantArgv == nil {
+				require.ErrorContains(t, err, tt.wantError)
+				require.Empty(t, jobs.Items)
+				runs, err := store.ListByTicketID(ctx, "42")
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				assert.Equal(t, taskrun.StateFailed, runs[0].State)
+				require.NotNil(t, runs[0].Result)
+				assert.Contains(t, runs[0].Result.Summary, tt.wantError)
+				assert.Empty(t, backend.markedFailed)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, jobs.Items, 1)
+			agent := jobs.Items[0].Spec.Template.Spec.Containers[0]
+			assert.Equal(t, tt.wantArgv, agent.Command)
+			var flag, token *corev1.EnvVar
+			for _, env := range agent.Env {
+				switch env.Name {
+				case command.ShadowEnv:
+					require.Nil(t, flag)
+					flag = &env
+				case "TOOL_TOKEN":
+					token = &env
+				}
+			}
+			if !tt.shadow {
+				require.Nil(t, flag)
+				return
+			}
+			require.NotNil(t, flag)
+			assert.True(t, flag.Value == "true" && flag.ValueFrom == nil, "expected a literal shadow flag")
+			require.NotNil(t, token)
+			require.NotNil(t, token.ValueFrom)
+			assert.Equal(t, &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "tool-auth"}, Key: "token",
+			}, token.ValueFrom.SecretKeyRef)
+			assert.Empty(t, agent.EnvFrom)
+		})
+	}
+}
+
 func TestCommandJobCompletion(t *testing.T) {
 	const reportedFailure = `{"type": "result", "success": false, "summary": "admission_refused"}`
 	const waiting = `"waiting":{"reason":"ImagePullBackOff"}`
@@ -49,6 +138,7 @@ func TestCommandJobCompletion(t *testing.T) {
 	}{
 		{name: "no result", wantFailure: true},
 		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
+		{name: "null summary in followed logs", log: `{"type":"result","success":true,"summary":null}`, follow: true, wantFailure: true},
 		{name: "trailing diagnostic", log: commandSuccessLog + "\ncleanup diagnostic\n", follow: true, renamed: true, wantFailure: true},
 		{name: "reported failure preserves the tool summary", log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
 		{name: "reported failure permits fallback", log: reportedFailure, wantRetry: true},
@@ -87,8 +177,12 @@ func TestCommandJobCompletion(t *testing.T) {
 				switch req.URL.Path {
 				case "/api/v1/namespaces/test-ns/pods":
 					pods := tt.pods
-					if tt.followPods != "" && (pods == "" || strings.HasPrefix(req.URL.Query().Get("labelSelector"), batchv1.JobNameLabel+"=")) {
+					following := strings.HasPrefix(req.URL.Query().Get("labelSelector"), batchv1.JobNameLabel+"=")
+					if tt.followPods != "" && (pods == "" || following) {
 						pods = tt.followPods
+					}
+					if following && tt.follow && strings.Contains(pods, "replacement-pod") {
+						pods = strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1)
 					}
 					if pods == "" {
 						pods = ownedCommandPod
@@ -238,11 +332,13 @@ func commandEngine() *command.Engine {
 }
 
 func TestCommandJobLaunchCollectsResult(t *testing.T) {
+	const shadowResult = ` {"type":"result", "success":true, "summary":"checked", "diff":"a < b"} `
 	const costLog = "{\"type\":\"cost\",\"input_tokens\":10,\"output_tokens\":5,\"cost_usd\":0.01}\n" +
 		"{\"type\":\"cost\",\"input_tokens\":20,\"output_tokens\":7,\"cost_usd\":0.02}\n"
 	tests := []struct {
 		name          string
 		fallback      bool
+		shadow        bool
 		followError   bool
 		snapshotFails int32
 		wantFailure   bool
@@ -250,6 +346,8 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 	}{
 		{name: "fallback follows command pod logs", fallback: true, snapshotFails: 10},
 		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1},
+		{name: "shadow stores the streamed result without writing to the ticket", shadow: true, snapshotFails: 10},
+		{name: "shadow stores the recovered result without writing to the ticket", shadow: true, followError: true},
 		{name: "transport failure recovers result and latest cost from completed logs", followError: true, snapshotFails: 1, costLog: costLog},
 		{name: "completed logs without cost record zero usage", followError: true},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
@@ -259,9 +357,25 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			ctx := context.Background()
 			tb := newMockTicketing(nil)
 			cfg := testConfig()
+			cfg.Shadow = tt.shadow
 			cfg.Engines.Default, cfg.Engines.FallbackEngines = "command", []string{"codex"}
 			if tt.fallback {
 				cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"command"}
+			}
+			resultLog := commandSuccessLog
+			commandCfg := command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			}
+			opts := []ReconcilerOption{WithEngine(&mockEngine{name: "codex"}), WithTicketing(tb),
+				WithJobBuilder(&mockJobBuilder{}), WithNamespace("test-ns")}
+			if tt.shadow {
+				resultLog = shadowResult + "\n"
+				commandCfg.Command = []string{"tool", "apply"}
+				commandCfg.ShadowCommand = []string{"tool", "check"}
+				cfg.Engines.Command = &commandCfg
+				opts = append(opts, WithTaskRunStore(newShadowTestStore(t)))
 			}
 			var jobs, follows, reads atomic.Int32
 			client := restfake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
@@ -281,10 +395,10 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 					if req.URL.Query().Get("follow") == "true" {
 						follows.Add(1)
 						if !tt.followError {
-							return commandAPIResponse(http.StatusOK, "text/plain", commandSuccessLog), nil
+							return commandAPIResponse(http.StatusOK, "text/plain", resultLog), nil
 						}
 					} else if reads.Add(1) > tt.snapshotFails {
-						return commandAPIResponse(http.StatusOK, "text/plain", tt.costLog+commandSuccessLog), nil
+						return commandAPIResponse(http.StatusOK, "text/plain", tt.costLog+resultLog), nil
 					}
 					return commandAPIResponse(http.StatusInternalServerError, "text/plain", "log unavailable"), nil
 				default:
@@ -292,16 +406,16 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				}
 			})
 			k8s := kubernetes.NewForConfigOrDie(&rest.Config{Host: "https://kubernetes.example", Transport: client.Transport})
-			eng := command.New(command.Config{
-				Image: "tool:v1", Command: []string{"tool"},
-				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
-				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
-			})
-			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithEngine(&mockEngine{name: "codex"}),
-				WithTicketing(tb), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"))
+			r := NewReconciler(cfg, testLogger(), append(opts, WithEngine(command.New(commandCfg)), WithK8sClient(k8s))...)
 			defer r.stopEarly()
 			require.NoError(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: "https://gitlab.com/team/repo"}))
 			tr := r.taskRuns["TICKET-1-1"]
+			if tt.shadow {
+				require.Len(t, r.taskRuns, 1)
+				for _, run := range r.taskRuns {
+					tr = run
+				}
+			}
 			require.NotNil(t, tr)
 			if tt.fallback {
 				r.ticketCache[tr.TicketID] = ticketing.Ticket{ID: tr.TicketID, RepoURL: "https://gitlab.com/team/unmapped"}
@@ -323,9 +437,22 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				return
 			}
 			assert.Equal(t, taskrun.StateSucceeded, tr.State)
+			if tt.shadow {
+				runs, err := r.taskRunStore.ListByTicketID(ctx, "TICKET-1")
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				require.NotNil(t, runs[0].Result)
+				assert.Equal(t, "checked", runs[0].Result.Summary)
+				assert.Equal(t, shadowResult, string(runs[0].Result.RawResult))
+				assert.Empty(t, tb.markedProgress)
+				assert.Empty(t, tb.markedComplete)
+				assert.Empty(t, tb.markedFailed)
+				return
+			}
 			assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
 			require.NotNil(t, tr.Result)
 			assert.Equal(t, commandSummary+"\n\n"+commandMRURL, tr.Result.Summary)
+			assert.Empty(t, tr.Result.RawResult)
 			if tt.costLog != "" {
 				assert.Equal(t, 0.02, tr.Result.CostEstimateUSD)
 				assert.Equal(t, &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}, tr.Result.TokenUsage)

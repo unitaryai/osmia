@@ -65,7 +65,7 @@ func (r *Reconciler) saveFailedRun(ctx context.Context, tr *taskrun.TaskRun) err
 // awaitsCallback reports whether tr has ended, carries a callback URL and
 // has no callback record yet.
 func awaitsCallback(tr *taskrun.TaskRun) bool {
-	if tr.CallbackURL == "" || tr.Callback != nil {
+	if tr.Shadow || tr.CallbackURL == "" || tr.Callback != nil {
 		return false
 	}
 	_, ended := callback.EndedStatus(tr)
@@ -86,6 +86,9 @@ func (r *Reconciler) runCallbacks(ctx context.Context) {
 // under r.mu so later passes cannot claim them again. Delivery runs in the
 // background so a slow receiver never holds up the reconcile loop.
 func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
+	if r.config.Shadow {
+		return
+	}
 	r.mu.Lock()
 	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns)+len(r.endedRuns))
 	for _, tr := range r.taskRuns {
@@ -110,7 +113,7 @@ func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
 // are left alone: their stored copy can be stale. It reports false when the
 // store could not be read, so the caller can try again.
 func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
-	if r.taskRunStore == nil {
+	if r.config.Shadow || r.taskRunStore == nil {
 		return true
 	}
 	// A delivery may finish while List is reading its pending record.
@@ -180,7 +183,7 @@ func claimCallbacks(runs []*taskrun.TaskRun, eligible func(*taskrun.CallbackDeli
 	var claims []callbackClaim
 	now := time.Now()
 	for _, tr := range runs {
-		if tr.CallbackURL == "" || !eligible(tr.Callback) {
+		if tr.Shadow || tr.CallbackURL == "" || !eligible(tr.Callback) {
 			continue
 		}
 		status, ended := callback.EndedStatus(tr)

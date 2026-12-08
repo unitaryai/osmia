@@ -17,12 +17,12 @@ type Format struct {
 }
 
 // NewReader constructs a reader for this format's log protocol.
-func (f *Format) NewReader(logger *slog.Logger) *agentstream.Reader {
+func (f *Format) NewReader(logger *slog.Logger, options ...agentstream.ReaderOption) *agentstream.Reader {
 	opts := []agentstream.ReaderOption{agentstream.WithTranslator(f.translator)}
 	if f.FinalResult {
 		opts = append(opts, agentstream.WithFinalResult())
 	}
-	return agentstream.NewReader(logger, opts...)
+	return agentstream.NewReader(logger, append(opts, options...)...)
 }
 
 var formats = map[engine.StreamFormat]*Format{

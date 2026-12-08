@@ -161,6 +161,34 @@ func TestRecordTaskOnRunRecordsLabels(t *testing.T) {
 	assert.Equal(t, []string{"osmia", "review"}, tr.TicketLabels)
 }
 
+func TestTaskForShadowRunUsesItsOwnTicket(t *testing.T) {
+	tr := taskrun.New("tr-shadow", "shadow-key", "TICKET-1", "claude-code")
+	tr.Shadow = true
+	recordTaskOnRun(tr, engine.Task{
+		Title:         recordedDetails.title,
+		RepoURL:       recordedDetails.repoURL,
+		TicketURL:     cachedTicketURL,
+		ExecutionMode: engine.ModeReadOnly,
+		CheckoutRef:   readOnlyRef,
+	})
+	tr.CallbackURL = "https://callbacks.example.com/results"
+	r := NewReconciler(testConfig(), testLogger())
+	r.ticketCache[tr.TicketID] = ticketing.Ticket{Title: "Live ticket"}
+	r.ticketCache[ticketCacheKey(tr)] = ticketing.Ticket{Title: cachedDetails.title}
+
+	assert.Equal(t, cachedDetails.title, r.taskForRun(tr).Title)
+	delete(r.ticketCache, ticketCacheKey(tr))
+
+	task := r.taskForRun(tr)
+	assert.True(t, task.Shadow)
+	assert.Empty(t, task.CallbackURL)
+	assert.Equal(t, recordedDetails.title, task.Title)
+	assert.Equal(t, recordedDetails.repoURL, task.RepoURL)
+	assert.Equal(t, cachedTicketURL, task.TicketURL)
+	assert.Equal(t, engine.ModeReadOnly, task.ExecutionMode)
+	assert.Equal(t, readOnlyRef, task.CheckoutRef)
+}
+
 // recordTicketOnRun records ticket on tr as a launch with the given mode and
 // ref would.
 func recordTicketOnRun(tr *taskrun.TaskRun, ticket ticketDetails, mode engine.ExecutionMode, ref string) {

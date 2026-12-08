@@ -21,6 +21,7 @@ import (
 // Config is the top-level configuration for the Osmia controller,
 // loaded from osmia-config.yaml.
 type Config struct {
+	Shadow               bool                       `yaml:"shadow"`
 	Ticketing            TicketingConfig            `yaml:"ticketing"`
 	Notifications        NotificationsConfig        `yaml:"notifications"`
 	Secrets              SecretsConfig              `yaml:"secrets"`
@@ -364,7 +365,7 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
-// UnmarshalYAML rejects repository-scoped refs in non-command engine blocks.
+// UnmarshalYAML restricts shadow commands and repository-scoped refs to the command engine.
 func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
 	type fields EnginesConfig
 	if err := value.Decode((*fields)(e)); err != nil {
@@ -375,6 +376,9 @@ func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
 	if err := value.Decode(&blocks); err != nil {
 		return err
 	}
+	if _, exists := blocks["shadow_command"]; exists {
+		return fmt.Errorf("shadow_command is only supported under engines.command")
+	}
 	type secretRefs struct {
 		SecretKeyRefs map[string]engine.SecretKeyRef `yaml:"secret_key_refs"`
 	}
@@ -384,10 +388,14 @@ func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
 		}
 		var settings struct {
 			secretRefs `yaml:",inline"`
-			Sidecars   []secretRefs `yaml:"sidecars"`
+			Sidecars   []secretRefs         `yaml:"sidecars"`
+			Other      map[string]yaml.Node `yaml:",inline"`
 		}
 		if err := block.Decode(&settings); err != nil {
 			return fmt.Errorf("engines.%s: %w", name, err)
+		}
+		if _, exists := settings.Other["shadow_command"]; exists {
+			return fmt.Errorf("shadow_command is only supported under engines.command")
 		}
 		for _, container := range append(settings.Sidecars, settings.secretRefs) {
 			for _, ref := range container.SecretKeyRefs {
@@ -418,10 +426,6 @@ func PromptEngineChain(names []string, available func(string) bool) []string {
 		}
 	}
 	return eligible
-}
-
-func (e EnginesConfig) enablesPromptEngine(name string) bool {
-	return e.configuredPromptEngine(name) != nil
 }
 
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {

@@ -31,6 +31,16 @@ func (c Config) UsesRepositorySecrets() bool {
 	return false
 }
 
+// RepositorySecretFor returns the configured Secret name for the repository URL.
+func (c Config) RepositorySecretFor(repoURL string) (string, error) {
+	secrets, err := c.repositorySecretsByURL()
+	if err != nil {
+		return "", err
+	}
+	_, secret, err := repositorySecretFor(repoURL, secrets)
+	return secret, err
+}
+
 func hasRepositoryRef(refs map[string]engine.SecretKeyRef) bool {
 	for _, ref := range refs {
 		if ref.PerRepository {
@@ -87,6 +97,18 @@ func (c Config) validateSecretRefs(refs map[string]engine.SecretKeyRef) error {
 		}
 	}
 	return nil
+}
+
+func repositorySecretFor(rawURL string, secrets map[string]string) (string, string, error) {
+	canonical, ok := canonicalRepositoryURL(rawURL)
+	if !ok {
+		return "", "", fmt.Errorf("%w: invalid HTTPS repository URL", ErrNoRepositorySecret)
+	}
+	secret := secrets[canonical]
+	if secret == "" {
+		return "", "", ErrNoRepositorySecret
+	}
+	return canonical, secret, nil
 }
 
 func resolveSecretRefs(refs map[string]engine.SecretKeyRef, repositorySecret string) map[string]engine.SecretKeyRef {

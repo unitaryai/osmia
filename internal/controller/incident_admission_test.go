@@ -57,6 +57,16 @@ func TestAdmitIncidentEventBeforeRecovery(t *testing.T) {
 	assert.Zero(t, eng.buildCalled)
 }
 
+func TestAdmitIncidentEventWhileShadowRecoveryPending(t *testing.T) {
+	r, eng := newIncidentAdmissionReconciler(t, 5)
+	r.shadowRecoveryPending.Store(true)
+
+	err := r.AdmitIncidentEvent(context.Background(), incidentTestEvent("01HZSHADOW"))
+
+	assert.ErrorIs(t, err, webhook.ErrTicketsNotReady)
+	assert.Zero(t, eng.buildCalled)
+}
+
 // TestAdmitIncidentEventInProgressAtCapacity checks that an incident event
 // delivered again while its run is in progress is accepted at the limit: it
 // launches nothing, so incident.io is not told to keep retrying it.

@@ -15,12 +15,16 @@ import (
 )
 
 // Name identifies the command engine in configuration and ticket labels.
-const Name = "command"
+const Name = engine.CommandName
+
+// ShadowEnv identifies a controller-authorised shadow command invocation.
+const ShadowEnv = "OSMIA_SHADOW"
 
 // Config defines the executable and its container settings.
 type Config struct {
 	Image                 string                         `yaml:"image"`
 	Command               []string                       `yaml:"command"`
+	ShadowCommand         []string                       `yaml:"shadow_command,omitempty"`
 	Env                   map[string]string              `yaml:"env,omitempty"`
 	SecretKeyRefs         map[string]engine.SecretKeyRef `yaml:"secret_key_refs,omitempty"`
 	RepositorySecrets     map[string]string              `yaml:"repository_secrets,omitempty"`
@@ -55,13 +59,18 @@ func (c Config) Validate() error {
 	if !validImageReference(c.Image) {
 		return fmt.Errorf("image must be a valid container image reference")
 	}
-	if err := validateCommand(c.Command); err != nil {
+	if err := validateArgv("command", c.Command); err != nil {
 		return err
+	}
+	if c.ShadowCommand != nil {
+		if err := validateArgv("shadow_command", c.ShadowCommand); err != nil {
+			return err
+		}
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	for _, name := range engine.TaskEnvironmentKeys() {
+	for _, name := range append(engine.TaskEnvironmentKeys(), ShadowEnv) {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}
@@ -73,18 +82,6 @@ func (c Config) Validate() error {
 		return err
 	}
 	return c.validatePodVolumes()
-}
-
-func validateCommand(command []string) error {
-	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
-		return fmt.Errorf("command must contain an executable")
-	}
-	for i, arg := range command {
-		if strings.ContainsRune(arg, 0) {
-			return fmt.Errorf("command argument %d contains a null byte", i)
-		}
-	}
-	return nil
 }
 
 func (c Config) validatePodVolumes() error {
@@ -134,7 +131,7 @@ func validateSidecar(sidecar engine.Sidecar, volumes map[string]struct{}) error 
 		}
 	}
 	if len(sidecar.Command) > 0 {
-		if err := validateCommand(sidecar.Command); err != nil {
+		if err := validateArgv("command", sidecar.Command); err != nil {
 			return err
 		}
 	}
@@ -144,6 +141,18 @@ func validateSidecar(sidecar engine.Sidecar, volumes map[string]struct{}) error 
 		}
 		if !path.IsAbs(mount.MountPath) {
 			return fmt.Errorf("volume %q mount_path must be absolute", mount.Name)
+		}
+	}
+	return nil
+}
+
+func validateArgv(field string, argv []string) error {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return fmt.Errorf("%s must contain an executable", field)
+	}
+	for i, arg := range argv {
+		if strings.ContainsRune(arg, 0) {
+			return fmt.Errorf("%s argument %d contains a null byte", field, i)
 		}
 	}
 	return nil
@@ -175,20 +184,20 @@ func (*Engine) BuildPrompt(engine.Task) (string, error) { return "", nil }
 
 // BuildExecutionSpec combines the task environment with the configured container settings.
 func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig) (*engine.ExecutionSpec, error) {
+	if task.Shadow {
+		return nil, fmt.Errorf("command engine does not support shadow mode")
+	}
 	if task.ExecutionMode == engine.ModeReadOnly {
 		return nil, fmt.Errorf("the command engine does not support execution mode %q", task.ExecutionMode)
 	}
 
 	var repositorySecret string
 	if e.config.UsesRepositorySecrets() {
-		canonical, ok := canonicalRepositoryURL(task.RepoURL)
-		if !ok {
-			return nil, fmt.Errorf("%w: invalid HTTPS repository URL", ErrNoRepositorySecret)
+		canonical, selected, err := repositorySecretFor(task.RepoURL, e.repositorySecrets)
+		if err != nil {
+			return nil, err
 		}
-		repositorySecret = e.repositorySecrets[canonical]
-		if repositorySecret == "" {
-			return nil, ErrNoRepositorySecret
-		}
+		repositorySecret = selected
 		task.RepoURL = canonical
 	}
 	sidecars := slices.Clone(e.config.Sidecars)

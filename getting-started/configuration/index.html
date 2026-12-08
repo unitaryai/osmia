@@ -4049,18 +4049,19 @@ callbacks one. Create it in the namespace the controller runs in:</p>
 <a id="__codelineno-38-4" name="__codelineno-38-4" href="#__codelineno-38-4"></a><span class="w">    </span><span class="nt">api_key_secret</span><span class="p">:</span><span class="w"> </span><span class="s">"coderabbit-api-key"</span>
 </code></pre></div>
 <h2 id="review-response">Review response<a class="headerlink" href="#review-response" title="Permanent link">&para;</a></h2>
-<p>When enabled, Osmia monitors merge requests it has opened for new review comments. Actionable comments (e.g. inline suggestions from CodeRabbit or human reviewers) trigger a follow-up job that addresses the feedback and pushes to the existing MR branch.</p>
+<p>When enabled, Osmia monitors merge requests it has opened for new review comments. Actionable comments (e.g. inline suggestions from CodeRabbit or human reviewers) trigger a follow-up job that uses the original engine to address the feedback and push to the existing MR branch.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-39-1" name="__codelineno-39-1" href="#__codelineno-39-1"></a><span class="nt">review_response</span><span class="p">:</span>
 <a id="__codelineno-39-2" name="__codelineno-39-2" href="#__codelineno-39-2"></a><span class="w">  </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 <a id="__codelineno-39-3" name="__codelineno-39-3" href="#__codelineno-39-3"></a><span class="w">  </span><span class="nt">poll_interval_minutes</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span><span class="w">        </span><span class="c1"># How often to check for new comments</span>
 <a id="__codelineno-39-4" name="__codelineno-39-4" href="#__codelineno-39-4"></a><span class="w">  </span><span class="nt">settling_minutes</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span><span class="w">            </span><span class="c1"># Wait before first poll (for bots to finish)</span>
 <a id="__codelineno-39-5" name="__codelineno-39-5" href="#__codelineno-39-5"></a><span class="w">  </span><span class="nt">min_severity</span><span class="p">:</span><span class="w"> </span><span class="s">"warning"</span><span class="w">         </span><span class="c1"># Minimum severity to act on</span>
-<a id="__codelineno-39-6" name="__codelineno-39-6" href="#__codelineno-39-6"></a><span class="w">  </span><span class="nt">max_follow_up_jobs</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">           </span><span class="c1"># Max batched follow-ups per PR</span>
+<a id="__codelineno-39-6" name="__codelineno-39-6" href="#__codelineno-39-6"></a><span class="w">  </span><span class="nt">max_follow_up_jobs</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">           </span><span class="c1"># Default review revisions per PR</span>
 <a id="__codelineno-39-7" name="__codelineno-39-7" href="#__codelineno-39-7"></a><span class="w">  </span><span class="nt">reply_to_comments</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">         </span><span class="c1"># Post acknowledgement replies</span>
 <a id="__codelineno-39-8" name="__codelineno-39-8" href="#__codelineno-39-8"></a><span class="w">  </span><span class="nt">resolve_threads</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">           </span><span class="c1"># Resolve threads on completion (GitLab only)</span>
-<a id="__codelineno-39-9" name="__codelineno-39-9" href="#__codelineno-39-9"></a><span class="w">  </span><span class="nt">fix_failed_pipelines</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">      </span><span class="c1"># Start a follow-up when the MR's pipeline fails</span>
-<a id="__codelineno-39-10" name="__codelineno-39-10" href="#__codelineno-39-10"></a><span class="w">  </span><span class="nt">ignore_summary_authors</span><span class="p">:</span><span class="w">         </span><span class="c1"># Regex patterns for bot summary filtering</span>
-<a id="__codelineno-39-11" name="__codelineno-39-11" href="#__codelineno-39-11"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"^group_\\d+_bot_"</span><span class="w">          </span><span class="c1"># GitLab group bot tokens</span>
+<a id="__codelineno-39-9" name="__codelineno-39-9" href="#__codelineno-39-9"></a><span class="w">  </span><span class="nt">bot_authors</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"coderabbit-ai"</span><span class="p p-Indicator">]</span><span class="w">   </span><span class="c1"># Restrict comment triggers to these usernames</span>
+<a id="__codelineno-39-10" name="__codelineno-39-10" href="#__codelineno-39-10"></a><span class="w">  </span><span class="nt">fix_failed_pipelines</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">      </span><span class="c1"># Start a follow-up when the MR's pipeline fails</span>
+<a id="__codelineno-39-11" name="__codelineno-39-11" href="#__codelineno-39-11"></a><span class="w">  </span><span class="nt">ignore_summary_authors</span><span class="p">:</span><span class="w">         </span><span class="c1"># Regex patterns for bot summary filtering</span>
+<a id="__codelineno-39-12" name="__codelineno-39-12" href="#__codelineno-39-12"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"^group_\\d+_bot_"</span><span class="w">          </span><span class="c1"># GitLab group bot tokens</span>
 </code></pre></div>
 <table>
 <thead>
@@ -4100,7 +4101,7 @@ callbacks one. Create it in the namespace the controller runs in:</p>
 <td><code>max_follow_up_jobs</code></td>
 <td>int</td>
 <td><code>3</code></td>
-<td>Maximum number of batched follow-up jobs per PR over its lifetime</td>
+<td>Maximum number of automatic revisions per PR, including failed-pipeline follow-ups</td>
 </tr>
 <tr>
 <td><code>reply_to_comments</code></td>
@@ -4121,6 +4122,12 @@ callbacks one. Create it in the namespace the controller runs in:</p>
 <td>Use LLM-backed classification with rule-based fallback</td>
 </tr>
 <tr>
+<td><code>bot_authors</code></td>
+<td>list</td>
+<td>unset</td>
+<td>Omit this field to allow comments from any author eligible under the other filters. A list restricts follow-ups to those usernames, matched case-insensitively. Use <code>[]</code> to disable comment-triggered follow-ups. A missing value or a blank list entry is invalid. Matching uses the original author of an edited comment.</td>
+</tr>
+<tr>
 <td><code>ignore_summary_authors</code></td>
 <td>list</td>
 <td><code>[]</code></td>
@@ -4137,18 +4144,20 @@ callbacks one. Create it in the namespace the controller runs in:</p>
 <h3 id="settling-period">Settling period<a class="headerlink" href="#settling-period" title="Permanent link">&para;</a></h3>
 <p>Review bots like CodeRabbit take several minutes to analyse a diff and post all their comments. Without a settling period, Osmia may poll the MR before the bot has finished, act on the first few comments, and miss later ones. Setting <code>settling_minutes: 10</code> makes Osmia wait at least 10 minutes after the MR is opened before checking for comments.</p>
 <h3 id="comment-batching">Comment batching<a class="headerlink" href="#comment-batching" title="Permanent link">&para;</a></h3>
-<p>All actionable comments discovered in a single poll cycle are batched into one follow-up job. The job receives an enriched description containing all comments. This prevents multiple separate jobs from being spawned for what is logically one round of review feedback.</p>
+<p>Each review batch starts one revision using the originating engine and saved profile labels. The revision works on the existing source branch. One follow-up job per PR can run at a time. Feedback posted during a run remains eligible and goes into the next batch.</p>
+<p>Osmia requires a source branch recorded by the originating run, and checks that the SCM reports that branch in the originating repository. Before launching a job, Osmia rechecks the source and that the PR is still open. Closing or merging a PR prevents new jobs for it. Any job already running is left to finish, and the publishing tool must check the PR is still open before publishing.</p>
+<p>When the revision budget is spent, Osmia posts one notice on the PR and one on the originating ticket. Raising <code>max_follow_up_jobs</code> allows subsequent feedback to use the new capacity.</p>
 <h3 id="bot-summary-filtering">Bot summary filtering<a class="headerlink" href="#bot-summary-filtering" title="Permanent link">&para;</a></h3>
 <p>Bots like CodeRabbit post both summary comments (general MR notes) and inline diff comments (positioned on specific file and line). The <code>ignore_summary_authors</code> patterns only filter non-inline comments. Inline review suggestions from matched authors are still treated as actionable, so Osmia acts on real code review feedback and ignores automated summaries.</p>
 <p>For GitLab, group bot tokens use usernames like <code>group_123456_bot_abcdef...</code>. Add <code>"^group_\\d+_bot_"</code> to catch all of them.</p>
 <h3 id="restarts">Restarts<a class="headerlink" href="#restarts" title="Permanent link">&para;</a></h3>
-<p>The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. Comments posted before the restart that were already handled are not acted on again, and each PR's follow-up budget carries over. PRs opened more than 30 days ago are not restored.</p>
-<p>This needs a persistent <code>taskrun_store</code> (for example <code>backend: sqlite</code>). With the default in-memory store there is nothing to rebuild from, and a restart forgets every watched PR.</p>
+<p>The list of PRs/MRs Osmia is watching is rebuilt from the TaskRun store when the controller starts, so a restart, or the cluster autoscaler moving the controller to another node, does not stop it following up on PRs it opened. The store carries each PR’s revision budget, delivered feedback, permanently declined comment IDs and budget notices across restarts. Edits to processed comments are ignored. Older follow-ups without comment IDs or a pipeline ID are counted as revisions. PRs opened more than 30 days ago are not restored.</p>
+<p>Use a shared SQLite <code>taskrun_store</code> when multiple controllers can dispatch revisions. SQLite claims the budget before Job creation. Budget notices are sent outside SQLite transactions so a slow SCM or ticketing backend leaves the store available. An unconfirmed submission whose Job has disappeared still spends its claim. With the default in-memory store, a restart forgets the watched PRs and their budgets.</p>
 <h3 id="failed-pipelines">Failed pipelines<a class="headerlink" href="#failed-pipelines" title="Permanent link">&para;</a></h3>
 <p>With <code>fix_failed_pipelines: true</code>, Osmia also checks the CI pipeline on each MR it is watching. When the latest pipeline on the MR's current commit has failed, Osmia starts a follow-up job on the same branch. The job is given the name and stage of each failed job, up to five, and the last 8 KiB of each job's log.</p>
 <ul>
 <li><strong>Once per failure.</strong> Each failed pipeline is acted on at most once. A push that fails again, or failed jobs that are retried and fail again, count as a new failure. On GitLab this uses the MR's head pipeline, so merged-results pipelines work too.</li>
-<li><strong>Shared budget.</strong> These follow-ups count against <code>max_follow_up_jobs</code>, the same as comment follow-ups. A pipeline that fails for a reason the agent cannot fix, such as missing credentials, blocked network access or a broken runner, therefore stops being retried. The job is also told to report such a failure rather than work around it.</li>
+<li><strong>Review budget.</strong> Every follow-up job uses one revision, whether it handles comments, a failed pipeline, or both. When the review budget is exhausted, all automatic follow-ups for the PR stop.</li>
 <li><strong>No reacting too early.</strong> A pipeline that is still running is left alone, and so is one on an older commit. A pipeline that failed before the MR's last follow-up is passed over too, since that follow-up will push a new commit and run CI again. After a restart, the last follow-up is read from the TaskRun store, so a failure nobody acted on before the restart is still picked up.</li>
 <li><strong>One job per poll.</strong> If new review comments and a failed pipeline turn up in the same poll, they go into one follow-up job.</li>
 <li><strong>Logs are data.</strong> Job logs can contain output from the code under review, so they are passed to the agent fenced and labelled as data.</li>

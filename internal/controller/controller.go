@@ -78,12 +78,14 @@ type Reconciler struct {
 	taskRunStore   taskrun.TaskRunStore
 	namespace      string
 
-	claimMu              sync.Mutex
-	launching            map[string]struct{}
-	recoverClaims        atomic.Bool
-	startupReady         func()
-	reviewRestorePending bool
-	reviewRestorePRs     map[string]struct{}
+	claimMu   sync.Mutex
+	launching map[string]struct{}
+	// missingConcurrencyKeyWarnings is guarded by mu.
+	missingConcurrencyKeyWarnings map[string]struct{}
+	recoverClaims                 atomic.Bool
+	startupReady                  func()
+	reviewRestorePending          bool
+	reviewRestorePRs              map[string]struct{}
 
 	terminalMu    sync.Mutex
 	terminalSaves map[string]taskrun.TaskRun
@@ -774,8 +776,8 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 	defer r.finishAdmission(tr)
 	releaseClaim := true
 	defer func() {
-		if releaseClaim && tr.JobName == "" && tr.PendingJobName == "" {
-			r.failTicketClaim(ctx, tr)
+		if releaseClaim {
+			r.failUnlaunchedTicketClaim(ctx, tr)
 		}
 	}()
 
@@ -1413,8 +1415,7 @@ func (r *Reconciler) handleFollowUpComplete(ctx context.Context, tr *taskrun.Tas
 }
 
 // processFollowUpTask creates and launches a K8s Job for a review follow-up
-// request. Unlike ProcessTicket, it skips ticketing backend calls (no
-// MarkInProgress) and sets the review-specific TaskRun fields. It returns
+// request without marking the parent story in progress. It returns
 // whether the request should be tried again on a later poll.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
 	// Derive a synthetic ticket for engine selection and job building.
@@ -1464,6 +1465,12 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		}
 		key, eligible := r.concurrencyKey(ctx, parent)
 		if !eligible {
+			message := fmt.Sprintf("Osmia could not process the review follow-up for %s because the %q field is empty. Set the field and request the follow-up again.",
+				req.PRURL, r.config.Concurrency.KeyFrom.CustomField)
+			if err := r.ticketing.AddComment(ctx, req.TicketID, message); err != nil {
+				r.logger.ErrorContext(ctx, "failed to report blocked review follow-up", "ticket_id", req.TicketID, "error", err)
+				return true
+			}
 			return false
 		}
 		tr.ConcurrencyKey = key
@@ -1477,11 +1484,7 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 		return true
 	}
 	defer r.finishAdmission(tr)
-	defer func() {
-		if tr.State == taskrun.StateQueued && tr.JobName == "" && tr.PendingJobName == "" {
-			r.failTicketClaim(ctx, tr)
-		}
-	}()
+	defer r.failUnlaunchedTicketClaim(ctx, tr)
 
 	task := engine.Task{
 		ID:              ticket.ID,
@@ -2093,11 +2096,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 
 	defer func() {
 		if launchErr != nil && tr.Claimed {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if tr.JobName == "" && tr.PendingJobName == "" && !tr.IsTerminal() {
-				r.failTicketClaim(ctx, tr)
-			}
+			r.failUnlaunchedTicketClaim(ctx, tr)
 		}
 	}()
 

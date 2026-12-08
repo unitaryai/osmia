@@ -49,6 +49,22 @@ guardrails:
 
 When the limit is reached, new tickets are queued until running jobs complete.
 
+Shortcut stories can also share a queue based on a custom field.
+
+```yaml
+concurrency:
+  key_from:
+    custom_field: Use Case
+```
+
+This requires the SQLite TaskRun store and competitive execution to be disabled.
+Osmia claims one story at a time for each field value. Polling admits ready stories
+in ready order after giving queued review follow-ups a chance to claim capacity.
+Osmia skips stories with an empty field and logs a warning once per story until
+it sees a value or the controller restarts. If the field is empty when a review
+follow-up arrives, Osmia comments on the parent story. Set the field and leave a
+new review comment to request the follow-up again.
+
 The claim settle window assumes that the Kubernetes API server request timeout stays at or below its 60-second default.
 
 ## Cost controls

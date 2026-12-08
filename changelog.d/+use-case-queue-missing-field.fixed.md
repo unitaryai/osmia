@@ -1,0 +1,1 @@
+Osmia reports a blocked review follow-up on its parent story when the configured concurrency field is empty. Warnings for skipped stories are logged once per story until the field is filled or the controller restarts.

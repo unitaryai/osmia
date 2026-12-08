@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -35,17 +36,22 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return true
 	}
 
+	// Let any active admission finish, then keep new work paused while
+	// recovery checks Jobs and tickets without holding admissionMu.
 	r.admissionMu.Lock()
-	defer r.admissionMu.Unlock()
-	r.claimMu.Lock()
-	defer r.claimMu.Unlock()
+	r.jobsRecovered.Store(false)
+	r.admissionMu.Unlock()
 
 	if err := r.retryTerminalSaves(ctx); err != nil {
 		r.logger.WarnContext(ctx, "could not recover terminal task runs", "error", err)
 		return false
 	}
 
+	// A stored claim may still belong to a launch in this process.
+	r.claimMu.Lock()
 	runs, err := r.taskRunStore.List(ctx)
+	launching := maps.Clone(r.launching)
+	r.claimMu.Unlock()
 	if err != nil {
 		r.logger.WarnContext(ctx, "could not read task runs to restore running jobs; will try again",
 			"error", err,
@@ -53,7 +59,7 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return false
 	}
 
-	counts := r.adoptRunningJobs(ctx, runs)
+	counts := r.adoptRunningJobs(ctx, runs, launching)
 
 	r.logger.InfoContext(ctx, "restored running jobs from persisted task runs",
 		"restored", counts.restored,
@@ -66,11 +72,11 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 
 // adoptRunningJobs re-adopts each restorable run whose Job still exists and
 // starts its stream reader.
-func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
+func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun, launching map[string]struct{}) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	var approvals []*taskrun.TaskRun
 	for _, tr := range runningTaskRunsToRestore(runs) {
-		if _, launching := r.launching[tr.ID]; launching {
+		if _, inFlight := launching[tr.ID]; inFlight {
 			r.recoverClaims.Store(true)
 			continue
 		}
@@ -142,8 +148,18 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 			// The name was written before Create. No Job was found to adopt.
 			tr.JobName = ""
 		}
+		missingJob := tr.State == taskrun.StateRunning || jobName != ""
 		expireTicketClaim(tr)
-		return r.taskRunStore.Save(ctx, tr)
+		if missingJob {
+			tr.FailureReason = "job no longer exists"
+		}
+		if err := r.taskRunStore.Save(ctx, tr); err != nil {
+			return err
+		}
+		if missingJob {
+			r.reportMissingClaimJob(ctx, tr, jobName)
+		}
+		return nil
 	}
 	if tr.TournamentID != "" {
 		if jobFinished(job) {
@@ -191,8 +207,12 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 			_ = r.settleMissingRelaunch(ctx, tr)
 		} else {
 			r.mu.Lock()
-			r.failTicketClaim(ctx, tr)
+			tr.FailureReason = "job could not be started"
+			expireTicketClaim(tr)
+			saved := *tr
 			r.mu.Unlock()
+			r.saveExpiredClaim(ctx, &saved)
+			r.reportMissingClaimJob(ctx, &saved, name)
 		}
 		return
 	}
@@ -208,6 +228,19 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 	if r.engineEmitsStream(tr.CurrentEngine) {
 		r.startStreamReader(ctx, tr)
 	}
+}
+
+func (r *Reconciler) reportMissingClaimJob(ctx context.Context, tr *taskrun.TaskRun, jobName string) {
+	r.logger.WarnContext(ctx, "expired task run claim because its job was missing",
+		"task_run_id", tr.ID, "ticket_id", tr.TicketID, "job", jobName, "reason", tr.FailureReason)
+	if tr.TournamentID != "" || !r.hasTicketLifecycle(tr) {
+		return
+	}
+	ticketID := tr.TicketID
+	if tr.ParentTicketID != "" {
+		ticketID = tr.ParentTicketID
+	}
+	r.markTicketFailed(ctx, ticketID, tr.FailureReason)
 }
 
 func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
@@ -280,18 +313,25 @@ func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRu
 		return
 	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	// Serialise with terminal saves so an older progress snapshot cannot
+	// overwrite a terminal record.
+	r.terminalMu.Lock()
+	defer r.terminalMu.Unlock()
+	r.mu.RLock()
 	if tr.IsTerminal() {
+		r.mu.RUnlock()
 		return
 	}
 	saved := *tr
+	r.mu.RUnlock()
 	saved.PendingMarkInProgress = false
 	if err := r.taskRunStore.Save(ctx, &saved); err != nil {
 		r.logger.ErrorContext(ctx, "failed to save ticket progress update", "task_run_id", tr.ID, "error", err)
 		return
 	}
+	r.mu.Lock()
 	tr.PendingMarkInProgress = false
+	r.mu.Unlock()
 }
 
 func (r *Reconciler) recoverApproval(ctx context.Context, tr *taskrun.TaskRun) error {
@@ -340,6 +380,9 @@ func (r *Reconciler) backfillConcurrencyKey(ctx context.Context, tr *taskrun.Tas
 		ticketID = tr.ParentTicketID
 	}
 	ticket, err := fetcher.FetchTicket(ctx, ticketID)
+	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -395,7 +438,9 @@ func recoveryBlocked(tracked, recovered *taskrun.TaskRun) bool {
 func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
-		if prev, ok := latest[tr.IdempotencyKey]; ok && !tr.UpdatedAt.After(prev.UpdatedAt) {
+		prev := latest[tr.IdempotencyKey]
+		if prev != nil && (tr.UpdatedAt.Before(prev.UpdatedAt) ||
+			(tr.UpdatedAt.Equal(prev.UpdatedAt) && tr.ID < prev.ID)) {
 			continue
 		}
 		latest[tr.IdempotencyKey] = tr

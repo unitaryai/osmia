@@ -1,0 +1,1 @@
+Osmia keeps a story claimed after an unconfirmed Job create or while a replacement Job is being deleted. It resumes watchdog failure handling after a restart and retries a stalled story status update while the run is active.

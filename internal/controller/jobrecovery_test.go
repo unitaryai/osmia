@@ -1,11 +1,13 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -245,7 +247,7 @@ func TestAdoptRunningJobs(t *testing.T) {
 				r.taskRuns["k1"] = current
 			}
 
-			got := r.adoptRunningJobs(context.Background(), []*taskrun.TaskRun{tt.run})
+			got := r.adoptRunningJobs(context.Background(), []*taskrun.TaskRun{tt.run}, nil)
 
 			assert.Equal(t, tt.want, got)
 			tracked, ok := r.GetTaskRun("k1")
@@ -400,7 +402,7 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	}
 
 	restarted := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(k8s), WithNamespace("test-ns"))
-	got := restarted.adoptRunningJobs(ctx, runs)
+	got := restarted.adoptRunningJobs(ctx, runs, nil)
 
 	assert.Equal(t, jobRecoveryCounts{tournament: 3}, got)
 	assert.Zero(t, restarted.activeJobCount())
@@ -903,4 +905,112 @@ func TestRecoveryDoesNotRepeatStartCommentWhenStoryProgressStalls(t *testing.T) 
 	assert.False(t, saved.PendingMarkInProgress)
 	assert.Equal(t, 2, statusAttempts)
 	assert.Len(t, comments, 1)
+}
+
+type recoveryTicketBackend struct {
+	*mockTicketing
+	fetch func() error
+	mark  func()
+}
+
+func (s recoveryTicketBackend) FetchTicket(_ context.Context, id string) (ticketing.Ticket, error) {
+	return keyedStory(id, "shared", time.Now()), s.fetch()
+}
+
+func (s recoveryTicketBackend) MarkInProgress(ctx context.Context, id string) error {
+	s.mark()
+	return s.mockTicketing.MarkInProgress(ctx, id)
+}
+
+func TestRecoveryAdoptsJobForDeletedStory(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-deleted", "deleted-1", "job-deleted", time.Now())
+	require.NoError(t, store.Save(t.Context(), tr))
+	cfg := testConfig()
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	backend := recoveryTicketBackend{mockTicketing: newMockTicketing(nil), fetch: func() error {
+		return fmt.Errorf("fetch failed: %w", ticketing.HTTPStatusError(http.StatusNotFound))
+	}}
+	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset(agentJob(tr.JobName))), WithNamespace(recoveryNamespace))
+
+	require.True(t, r.tick(t.Context(), false))
+	assert.Equal(t, 1, r.activeJobCount())
+}
+
+func TestRecoveryDoesNotLockAdmissionDuringTicketCalls(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-pending", "pending-1", "", time.Now())
+	tr.State = taskrun.StateQueued
+	tr.Claimed = true
+	tr.PendingJobName = "job-pending"
+	require.NoError(t, store.Save(t.Context(), tr))
+	cfg := testConfig()
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	var r *Reconciler
+	checkAdmissionLock := func() {
+		assert.False(t, r.jobsRecovered.Load())
+		if assert.True(t, r.admissionMu.TryLock()) {
+			r.admissionMu.Unlock()
+		}
+	}
+	backend := recoveryTicketBackend{mockTicketing: newMockTicketing(nil), mark: checkAdmissionLock, fetch: func() error {
+		checkAdmissionLock()
+		return nil
+	}}
+	r = NewReconciler(cfg, testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset(agentJob(tr.PendingJobName))), WithNamespace(recoveryNamespace))
+	r.jobsRecovered.Store(true)
+
+	require.True(t, r.tick(t.Context(), false))
+	assert.Equal(t, []string{tr.TicketID}, backend.markedProgress)
+}
+
+func TestRecoveryReportsMissingRunningJobOnStory(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-missing", "missing-1", "job-missing", time.Now())
+	require.NoError(t, store.Save(t.Context(), tr))
+	backend := newMockTicketing(nil)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	r := NewReconciler(testConfig(), logger, WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+
+	require.True(t, r.restoreRunningJobs(t.Context()))
+	require.True(t, r.restoreRunningJobs(t.Context()))
+	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+	assert.Contains(t, logs.String(), "task_run_id="+tr.ID)
+}
+
+type terminalSaveProbe struct {
+	*taskrun.MemoryStore
+	onTerminalSave func()
+}
+
+func (s terminalSaveProbe) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.IsTerminal() {
+		s.onTerminalSave()
+	}
+	return s.MemoryStore.Save(ctx, tr)
+}
+
+func TestMissingUnconfirmedJobSavesOutsideRunLock(t *testing.T) {
+	tr := runningRun("tr-pending", "pending-1", "", time.Now())
+	tr.State = taskrun.StateQueued
+	tr.PendingJobName = "job-missing"
+	var r *Reconciler
+	store := terminalSaveProbe{MemoryStore: taskrun.NewMemoryStore(), onTerminalSave: func() {
+		if assert.True(t, r.mu.TryRLock()) {
+			r.mu.RUnlock()
+		}
+	}}
+	r = NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+	require.True(t, r.adoptTaskRun(tr))
+
+	r.checkRunningJobs(t.Context())
+
+	saved, err := store.Get(t.Context(), tr.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.IsTerminal())
 }

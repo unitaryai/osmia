@@ -1,8 +1,11 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,4 +176,72 @@ func TestStoryCanRetryAfterJobBuildFailure(t *testing.T) {
 	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Len(t, jobs.Items, 1)
+}
+
+func TestFollowUpReportsMissingParentField(t *testing.T) {
+	backend := fetchingShortcut{mockTicketing: newMockTicketing(nil)}
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithEngine(&mockEngine{name: "codex"}))
+	r.jobsRecovered.Store(true)
+
+	r.admitFollowUps(t.Context(), []reviewpoller.FollowUpRequest{{
+		TicketID: "1", PRURL: "https://github.com/org/repo/pull/2",
+	}})
+
+	require.Len(t, backend.comments["1"], 1)
+	assert.Contains(t, backend.comments["1"][0], "Use Case")
+	assert.Empty(t, r.pendingFollowUps)
+}
+
+func TestMissingConcurrencyFieldWarnsOnce(t *testing.T) {
+	var logs bytes.Buffer
+	cfg := testConfig()
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	story := keyedStory("1", "", time.Now())
+	r := NewReconciler(cfg, slog.New(slog.NewTextHandler(&logs, nil)),
+		WithTicketing(newMockTicketing([]ticketing.Ticket{story})),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace("test-ns"))
+	r.jobsRecovered.Store(true)
+
+	require.NoError(t, r.reconcileOnce(t.Context()))
+	require.NoError(t, r.reconcileOnce(t.Context()))
+	assert.Equal(t, 1, strings.Count(logs.String(), "ticket has no concurrency key"))
+}
+
+func TestSQLiteCapacityWhenPollAndWebhookBothSeeFreeSlot(t *testing.T) {
+	polled := keyedStory("1", "one", time.Now())
+	webhookStory := keyedStory("2", "two", time.Now())
+	backend := newMockTicketing([]ticketing.Ticket{polled})
+	k8s := fake.NewSimpleClientset()
+	builder := &heldJobBuilder{entered: make(chan struct{}), proceed: make(chan struct{})}
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	store, err := taskrun.NewSQLiteStore(t.Context(), ":memory:", testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithK8sClient(k8s),
+		WithNamespace("test-ns"), WithJobBuilder(builder), WithTaskRunStore(store),
+		WithEngine(&mockEngine{name: "codex"}))
+	r.jobsRecovered.Store(true)
+
+	pollDone := make(chan error, 1)
+	go func() { pollDone <- r.reconcileOnce(t.Context()) }()
+	<-builder.entered
+	active := r.activeJobCount()
+	// Enter at the webhook's ticket launch step to exercise SQLite without
+	// the admission mutex serialising the two requests.
+	webhookErr := r.ProcessTicket(t.Context(), webhookStory)
+	close(builder.proceed)
+	require.NoError(t, <-pollDone)
+	require.NoError(t, webhookErr)
+
+	assert.Zero(t, active, "the poll has claimed its slot but its Job is not yet tracked")
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, len(jobs.Items))
+	assert.Equal(t, []string{polled.ID}, backend.markedProgress)
 }

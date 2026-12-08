@@ -101,12 +101,24 @@ func (s *SQLiteStore) Claim(ctx context.Context, tr *TaskRun, maxActive int) (bo
 		return false, fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
 	}
 
+	// The promoted timestamp has second precision. Read the fractional part
+	// from the JSON to order legacy rows updated in the same second.
 	result, err := s.db.ExecContext(ctx, `
 		WITH active AS (
-			SELECT ticket_id, content_json FROM task_runs
+			SELECT ticket_id, content_json FROM task_runs AS run
 			WHERE id != ? AND state NOT IN ('Succeeded', 'TimedOut')
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
 			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1)
+			  AND (NULLIF(json_extract(content_json, '$.tournament_id'), '') IS NOT NULL OR id = (
+				SELECT latest.id FROM task_runs AS latest
+				WHERE latest.idempotency_key = run.idempotency_key
+				ORDER BY latest.updated_at DESC,
+					CASE WHEN substr(json_extract(latest.content_json, '$.updated_at'), 20, 1) = '.'
+						THEN CAST(substr(json_extract(latest.content_json, '$.updated_at'), 20) AS REAL)
+						ELSE 0 END DESC,
+					latest.id DESC
+				LIMIT 1
+			  ))
 		)
 		INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?

@@ -17,11 +17,21 @@ func (r *Reconciler) concurrencyKey(ctx context.Context, ticket ticketing.Ticket
 		return "", true
 	}
 	key := strings.TrimSpace(ticket.CustomFields[source.CustomField])
-	if key == "" {
-		r.logger.WarnContext(ctx, "ticket has no concurrency key", "ticket_id", ticket.ID, "custom_field", source.CustomField)
-		return "", false
+	r.mu.Lock()
+	_, warned := r.missingConcurrencyKeyWarnings[ticket.ID]
+	if key != "" {
+		delete(r.missingConcurrencyKeyWarnings, ticket.ID)
+	} else if !warned {
+		if r.missingConcurrencyKeyWarnings == nil {
+			r.missingConcurrencyKeyWarnings = make(map[string]struct{})
+		}
+		r.missingConcurrencyKeyWarnings[ticket.ID] = struct{}{}
 	}
-	return key, true
+	r.mu.Unlock()
+	if key == "" && !warned {
+		r.logger.WarnContext(ctx, "ticket has no concurrency key", "ticket_id", ticket.ID, "custom_field", source.CustomField)
+	}
+	return key, key != ""
 }
 
 func (r *Reconciler) claimTicketRun(ctx context.Context, tr *taskrun.TaskRun) (bool, error) {
@@ -47,8 +57,19 @@ func (r *Reconciler) finishAdmission(tr *taskrun.TaskRun) {
 	delete(r.launching, tr.ID)
 }
 
-func (r *Reconciler) failTicketClaim(ctx context.Context, tr *taskrun.TaskRun) {
+func (r *Reconciler) failUnlaunchedTicketClaim(ctx context.Context, tr *taskrun.TaskRun) {
+	r.mu.Lock()
+	if tr.JobName != "" || tr.PendingJobName != "" || tr.IsTerminal() {
+		r.mu.Unlock()
+		return
+	}
 	expireTicketClaim(tr)
+	saved := *tr
+	r.mu.Unlock()
+	r.saveExpiredClaim(ctx, &saved)
+}
+
+func (r *Reconciler) saveExpiredClaim(ctx context.Context, tr *taskrun.TaskRun) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_ = r.saveTerminalRun(ctx, tr)

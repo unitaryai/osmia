@@ -1,0 +1,1 @@
+SQLite ignores superseded TaskRun rows when claiming a story or counting available slots. Job recovery continues when the story has been deleted and reports missing Jobs on their associated stories where applicable.

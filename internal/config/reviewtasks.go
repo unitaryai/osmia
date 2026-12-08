@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -80,6 +81,11 @@ type ContextRepoCloneConfig struct {
 	TokenSecret string `yaml:"token_secret,omitempty"`
 	// TokenSecretKey is the key within TokenSecret. Default: "token".
 	TokenSecretKey string `yaml:"token_secret_key,omitempty"`
+	// TokenHost is the host, with its port if it has one, the token is
+	// for. Git is given the token only for that host, so a context
+	// repository elsewhere, or a redirect to another host, never gets it.
+	// Required when TokenSecret is set.
+	TokenHost string `yaml:"token_host,omitempty"`
 	// Username is the user name sent with the token. Default:
 	// "x-access-token".
 	Username string `yaml:"username,omitempty"`
@@ -173,11 +179,25 @@ func validateReviewTasks(c *Config) error {
 	return validateReviewTaskNames("review_tasks.allowed_plugin_profiles", rt.AllowedPluginProfiles)
 }
 
-// validateContextRepoClone refuses a token key without a Secret to read it
-// from, and a user name no server would match.
+// contextTokenHostPattern is a host name with an optional port: what git
+// matches a credential.<url> setting against.
+var contextTokenHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$`)
+
+// validateContextRepoClone refuses a token key or host without a Secret to
+// read the token from, a token without the one host it may be sent to, and
+// a user name no server would match.
 func validateContextRepoClone(c ContextRepoCloneConfig) error {
 	if c.TokenSecretKey != "" && c.TokenSecret == "" {
 		return fmt.Errorf("review_tasks.context_repo_clone.token_secret_key is set but review_tasks.context_repo_clone.token_secret is not")
+	}
+	if c.TokenHost != "" && c.TokenSecret == "" {
+		return fmt.Errorf("review_tasks.context_repo_clone.token_host is set but review_tasks.context_repo_clone.token_secret is not")
+	}
+	if c.TokenSecret != "" && c.TokenHost == "" {
+		return fmt.Errorf("review_tasks.context_repo_clone.token_host is required when review_tasks.context_repo_clone.token_secret is set, so the token is only ever sent to that host")
+	}
+	if c.TokenHost != "" && !contextTokenHostPattern.MatchString(c.TokenHost) {
+		return fmt.Errorf("review_tasks.context_repo_clone.token_host must be a host name, optionally with a port, got %q", c.TokenHost)
 	}
 	if strings.TrimSpace(c.Username) != c.Username {
 		return fmt.Errorf("review_tasks.context_repo_clone.username must not have surrounding whitespace")

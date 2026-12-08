@@ -98,8 +98,25 @@ func TestValidate_ReviewTasks(t *testing.T) {
 		},
 		{name: "allowed context repositories", change: func(c *Config) {
 			c.ReviewTasks.AllowedContextRepos = []string{"https://git.example.com/acme/*"}
-			c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenSecretKey: "pat"}
+			c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenSecretKey: "pat", TokenHost: "git.example.com"}
 		}},
+		{name: "context clone token host with a port", change: func(c *Config) {
+			c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "git.example.com:8443"}
+		}},
+		{
+			name: "context clone token without a host",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host is required when review_tasks.context_repo_clone.token_secret is set",
+		},
+		{
+			name: "context clone token host without a token",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenHost: "git.example.com"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host is set but review_tasks.context_repo_clone.token_secret is not",
+		},
 		{
 			name:    "blank allowed context repository",
 			change:  func(c *Config) { c.ReviewTasks.AllowedContextRepos = []string{""} },
@@ -111,6 +128,27 @@ func TestValidate_ReviewTasks(t *testing.T) {
 				c.ReviewTasks = ReviewTasksConfig{ContextRepoClone: ContextRepoCloneConfig{TokenSecretKey: "pat"}}
 			},
 			wantErr: "review_tasks.context_repo_clone.token_secret_key is set but review_tasks.context_repo_clone.token_secret is not",
+		},
+		{
+			name: "context clone token host with a scheme",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "https://git.example.com"}
+			},
+			wantErr: `review_tasks.context_repo_clone.token_host must be a host name, optionally with a port, got "https://git.example.com"`,
+		},
+		{
+			name: "context clone token host with a path",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "git.example.com/acme"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host must be a host name",
+		},
+		{
+			name: "context clone token host with a wildcard",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "*.example.com"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host must be a host name",
 		},
 		{
 			name:    "padded context clone username",
@@ -254,6 +292,7 @@ review_tasks:
     image: git.example.com/tools/git:1
     token_secret: context-clone
     token_secret_key: pat
+    token_host: git.example.com
     username: oauth2
 `), 0o600))
 
@@ -274,6 +313,7 @@ review_tasks:
 			Image:          "git.example.com/tools/git:1",
 			TokenSecret:    "context-clone",
 			TokenSecretKey: "pat",
+			TokenHost:      "git.example.com",
 			Username:       "oauth2",
 		},
 	}, got.ReviewTasks)

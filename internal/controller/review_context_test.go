@@ -33,6 +33,7 @@ func contextReviewConfig() *config.Config {
 	cfg.ReviewTasks.ContextRepoClone = config.ContextRepoCloneConfig{
 		Image:       "git.example.com/tools/git:1",
 		TokenSecret: "context-clone",
+		TokenHost:   "git.example.com",
 	}
 	return cfg
 }
@@ -60,10 +61,11 @@ func TestReviewTaskMountsAllowedContextRepos(t *testing.T) {
 	}}
 	require.Len(t, jobs.specs, 1)
 	assert.Equal(t, &engine.ContextRepoMounts{
-		Repos:    want,
-		Image:    "git.example.com/tools/git:1",
-		Token:    &engine.SecretKeyRef{SecretName: "context-clone", Key: config.DefaultContextRepoCloneTokenSecretKey},
-		Username: config.DefaultContextRepoCloneUsername,
+		Repos:     want,
+		Image:     "git.example.com/tools/git:1",
+		Token:     &engine.SecretKeyRef{SecretName: "context-clone", Key: config.DefaultContextRepoCloneTokenSecretKey},
+		TokenHost: "git.example.com",
+		Username:  config.DefaultContextRepoCloneUsername,
 	}, jobs.specs[0].ContextRepos)
 	assert.Equal(t, want, h.engine.tasks[0].ContextRepos)
 	assert.Equal(t, want, tr.ContextRepos, "recorded on the run, so a retry or a restart keeps them")

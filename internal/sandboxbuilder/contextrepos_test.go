@@ -14,8 +14,9 @@ import (
 func TestBuildMountsContextReposReadOnly(t *testing.T) {
 	spec := validSpec()
 	spec.ContextRepos = &engine.ContextRepoMounts{
-		Repos: []engine.ContextRepo{{RepoURL: "https://git.example.com/acme/lib", Paths: []string{"docs"}}},
-		Token: &engine.SecretKeyRef{SecretName: "context-clone-token", Key: "token"},
+		Repos:     []engine.ContextRepo{{RepoURL: "https://git.example.com/acme/lib", Paths: []string{"docs"}}},
+		Token:     &engine.SecretKeyRef{SecretName: "context-clone-token", Key: "token"},
+		TokenHost: "git.example.com",
 	}
 
 	job, err := New("osmia-agents", defaultSandboxConfig()).Build("tr-1", "claude-code", spec)

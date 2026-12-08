@@ -39,6 +39,7 @@ func (r *Reconciler) contextRepoMounts(repos []engine.ContextRepo) *engine.Conte
 	}
 	if clone.TokenSecret != "" {
 		mounts.Token = &engine.SecretKeyRef{SecretName: clone.TokenSecret, Key: clone.EffectiveTokenSecretKey()}
+		mounts.TokenHost = clone.TokenHost
 		mounts.Username = clone.EffectiveUsername()
 	}
 	return mounts

@@ -119,6 +119,7 @@ func ReadOnlyInstructions(task Task) string {
 	b.WriteString("   ```\n\n")
 
 	writeDetachedCheckoutStep(&b, task.CheckoutRef, 3)
+	writeContextRepos(&b, task.ContextRepos)
 
 	b.WriteString("4. When you have finished, write /workspace/result.json containing:\n")
 	b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\"}`\n")

@@ -55,9 +55,10 @@ review_tasks:
 | `review_tasks.allowed_models` | None | Models a review task may ask for. When empty, a task may not choose a model. |
 | `review_tasks.allowed_plugin_profiles` | None | Claude Code plugin profiles a review task may choose with an `osmia-plugins:<profile>` label. When empty, a task may not choose one and runs with the default plugins only. |
 | `review_tasks.allowed_context_repos` | None | Repositories a review task may ask to have mounted read-only as [context](#context-repositories), as patterns in the syntax of `guardrails.allowed_repos`. When empty, a task may not ask for any. |
-| `review_tasks.context_repo_clone.image` | The agent's image | Image of the init containers that fetch context repositories. It needs `/bin/sh` and git 2.25 or later. |
+| `review_tasks.context_repo_clone.image` | The agent's image | Image of the init containers that fetch context repositories. It needs `/bin/sh` and git 2.25 or later. When unset, each attempt uses the image of the engine it runs on, so after a fallback to an engine whose image lacks them the attempt fails to start; set it to an image you know has them if review tasks may fall back. |
 | `review_tasks.context_repo_clone.token_secret` | None | Name of the Kubernetes Secret, in the agents' namespace, holding a token with read access to the context repositories. Only the init containers get it. When unset, context repositories are fetched without credentials. |
 | `review_tasks.context_repo_clone.token_secret_key` | `token` | Key within that Secret. |
+| `review_tasks.context_repo_clone.token_host` | None | The host, with its port if it has one, the token is for, such as `git.example.com`. Required with `token_secret`. Only context repositories on this host get the token, and git is configured to answer credential requests for this host only, so a repository elsewhere or a redirect to another host never receives it. |
 | `review_tasks.context_repo_clone.username` | `x-access-token` | User name sent with the token. GitHub and GitLab accept any user name with an access token; use `oauth2` for a GitLab OAuth token. |
 
 `guardrails.allowed_repos` must be set when review tasks are enabled: an
@@ -153,18 +154,21 @@ directory. The agent finds each repository, read-only, at
 `/context/<host>/<path>`, where `<host>/<path>` comes from `repo_url` without
 a trailing `.git`: `https://git.example.com/acme/shared-lib.git` is at
 `/context/git.example.com/acme/shared-lib`. The agent's environment variable
-`OSMIA_CONTEXT_REPOS_DIR` holds `/context`. Tell the agent in the prompt what
-each repository is and where to find it.
+`OSMIA_CONTEXT_REPOS_DIR` holds `/context`. The read-only instructions every
+engine gives the agent list each mounted repository, with its directory, ref
+and paths, so the prompt need only say why they are there.
 
-The token in `review_tasks.context_repo_clone.token_secret` is given to the
-clone init containers only. The agent's container gets no environment
-variable or volume carrying it. A Job in which any other container,
+The token in `review_tasks.context_repo_clone.token_secret` is given only to
+the clone init containers of repositories on
+`review_tasks.context_repo_clone.token_host`, and git in them sends it to
+that host only; repositories on other hosts are fetched without credentials.
+The agent's container gets no environment variable or volume carrying it. A Job in which any other container,
 including an init container or native sidecar, would get that Secret
 through `env` or `envFrom`, or which has a `secret` or `projected` volume
 holding it, is refused, so use a Secret of its own: not, for example, one an
-engine reads its own credentials from. The init containers run as the agent's user, with
-no privileges and a read-only root filesystem, and write to a scratch volume
-of at most 1 GiB. A repository or ref that cannot be fetched fails the
+engine reads its own credentials from. The init containers run as the
+agent's user, with no privileges and a read-only root filesystem, and write
+to a scratch volume of at most 1 GiB. A repository or ref that cannot be fetched fails the
 init container, so the agent never starts and the attempt fails like any
 other; a path that does not exist at `ref` is simply absent.
 
@@ -335,8 +339,9 @@ the key as you would the credentials that agent gets:
   you can.
 - **The model provider's API key** for the engine the task runs on.
 - **Read access to context repositories** in
-  `review_tasks.allowed_context_repos`, through the context clone token.
-  The agent never holds the token, but it can read what was fetched and put
+  `review_tasks.allowed_context_repos`, through the context clone token for
+  those on `review_tasks.context_repo_clone.token_host`. The agent never
+  holds the token, and it is never sent to another host, but it can read what was fetched and put
   it in its findings, so allow only repositories you would let any key
   holder read.
 - **Plugin profiles** in `review_tasks.allowed_plugin_profiles` only. A

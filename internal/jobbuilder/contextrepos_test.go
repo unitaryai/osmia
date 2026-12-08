@@ -25,8 +25,9 @@ func contextReposSpec() *engine.ExecutionSpec {
 			{RepoURL: "https://git.example.com/acme/lib.git", Ref: "main", Paths: []string{"docs", "api/schema.proto"}},
 			{RepoURL: "https://git.example.com/acme/consumer", Paths: []string{"internal/client/"}},
 		},
-		Token:    &engine.SecretKeyRef{SecretName: contextTokenSecret, Key: "token"},
-		Username: "x-access-token",
+		Token:     &engine.SecretKeyRef{SecretName: contextTokenSecret, Key: "token"},
+		TokenHost: "git.example.com",
+		Username:  "x-access-token",
 	}
 	return spec
 }
@@ -119,6 +120,7 @@ func TestBuildGivesTheCloneTokenToInitContainersOnly(t *testing.T) {
 			}},
 		})
 		assert.Contains(t, c.Env, corev1.EnvVar{Name: contextCloneUsernameEnv, Value: "x-access-token"})
+		assert.Contains(t, c.Env, corev1.EnvVar{Name: contextCloneHostEnv, Value: "git.example.com"})
 	}
 
 	require.Len(t, pod.Containers, 1)
@@ -138,6 +140,47 @@ func TestBuildGivesTheCloneTokenToInitContainersOnly(t *testing.T) {
 		assert.Nil(t, v.Secret, "volume %q mounts a Secret", v.Name)
 		assert.Nil(t, v.Projected, "volume %q projects a Secret", v.Name)
 	}
+}
+
+// TestBuildGivesTheCloneTokenOnlyForReposOnTheTokenHost keeps the token
+// away from a repository on any other host, such as one an over-broad
+// allow-list pattern lets a task name.
+func TestBuildGivesTheCloneTokenOnlyForReposOnTheTokenHost(t *testing.T) {
+	spec := contextReposSpec()
+	spec.ContextRepos.Repos = append(spec.ContextRepos.Repos,
+		engine.ContextRepo{RepoURL: "https://other.example.org/acme/lib", Paths: []string{"docs"}},
+		engine.ContextRepo{RepoURL: "https://git.example.com.other.example.org/acme/lib", Paths: []string{"docs"}},
+		engine.ContextRepo{RepoURL: "https://GIT.example.com/acme/upper", Paths: []string{"docs"}},
+	)
+
+	pod := buildPod(t, spec)
+
+	require.Len(t, pod.InitContainers, 5)
+	for _, c := range pod.InitContainers[2:4] {
+		for _, env := range c.Env {
+			assert.Nil(t, env.ValueFrom, "%s: env %q", c.Name, env.Name)
+			assert.NotContains(t, []string{contextCloneTokenEnv, contextCloneUsernameEnv, contextCloneHostEnv}, env.Name, c.Name)
+		}
+	}
+	assert.Contains(t, envNames(pod.InitContainers[4]), contextCloneTokenEnv, "host names are compared without case")
+}
+
+func envNames(c corev1.Container) []string {
+	names := make([]string, 0, len(c.Env))
+	for _, env := range c.Env {
+		names = append(names, env.Name)
+	}
+	return names
+}
+
+func TestBuildRefusesACloneTokenWithoutAHost(t *testing.T) {
+	spec := contextReposSpec()
+	spec.ContextRepos.TokenHost = ""
+
+	_, err := NewJobBuilder("osmia-agents").Build("tr-1", "claude-code", spec)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no host")
 }
 
 func TestBuildFetchesContextReposWithoutATokenWhenNoneIsConfigured(t *testing.T) {
@@ -352,14 +395,15 @@ func TestContextCloneScriptFetchesOnlyTheAskedForPaths(t *testing.T) {
 	runGit(t, src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-am", "second")
 	runGit(t, src, "checkout", "-q", "main")
 
-	// The token variant checks that the credential helper's quoting parses;
-	// git does not ask a helper for a file:// remote.
+	// The token variant checks that the credential setting parses; git
+	// does not ask a helper for a file:// remote.
 	for name, token := range map[string]string{"without a token": "", "with a token": "example-token"} {
 		t.Run(name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "context", "lib")
 			cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone",
 				"file://"+src, "next", dest, "/docs", "/api/schema.proto")
-			cmd.Env = append(os.Environ(), contextCloneTokenEnv+"="+token, contextCloneUsernameEnv+"=x-access-token")
+			cmd.Env = append(os.Environ(), contextCloneTokenEnv+"="+token, contextCloneUsernameEnv+"=x-access-token",
+				contextCloneHostEnv+"=git.example.com", contextCredentialHelperEnv+"="+contextCredentialHelper)
 
 			out, err := cmd.CombinedOutput()
 
@@ -370,6 +414,38 @@ func TestContextCloneScriptFetchesOnlyTheAskedForPaths(t *testing.T) {
 			assert.NoDirExists(t, filepath.Join(dest, "internal"))
 			assert.NoDirExists(t, filepath.Join(dest, ".git"), "git metadata, including the remote, must not reach the agent")
 		})
+	}
+}
+
+// TestContextCredentialConfigAnswersOnlyForTheTokenHost asks git for
+// credentials, configured exactly as the clone script configures it, for
+// the token's host and for others: the helper must answer only for the
+// token's host, so a redirect or a repository elsewhere gets nothing.
+func TestContextCredentialConfigAnswersOnlyForTheTokenHost(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGitConfig(t)
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv(contextCloneHostEnv, "git.example.com")
+	t.Setenv(contextCloneUsernameEnv, "x-access-token")
+	t.Setenv(contextCloneTokenEnv, "example-token")
+	t.Setenv(contextCredentialHelperEnv, contextCredentialHelper)
+	fill := func(host string) (string, error) {
+		cmd := exec.Command("/bin/sh", "-c", `git -c "`+contextCredentialConfig+`" credential fill`)
+		cmd.Stdin = strings.NewReader("protocol=https\nhost=" + host + "\n\n")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	out, err := fill("git.example.com")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "password=example-token\n")
+
+	for _, host := range []string{"attacker.example", "git.example.com.attacker.example", "git.example.com:8443"} {
+		out, err := fill(host)
+		assert.Error(t, err, "git must not find credentials for %s", host)
+		assert.NotContains(t, out, "example-token", host)
 	}
 }
 

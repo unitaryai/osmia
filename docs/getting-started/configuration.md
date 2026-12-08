@@ -683,6 +683,7 @@ review_tasks:
     image: ""                            # image with sh and git (default: the agent's image)
     token_secret: ""                     # Secret holding a read token (default: fetch without credentials)
     token_secret_key: "token"            # key within it (default: token)
+    token_host: ""                       # the only host the token is sent to (required with token_secret)
     username: "x-access-token"           # user name sent with the token (default: x-access-token)
 ```
 

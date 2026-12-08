@@ -88,6 +88,7 @@ type Reconciler struct {
 	shadowDispatchMu      sync.Mutex
 	shadowRecoveryPending atomic.Bool
 	taskRuns              map[string]*taskrun.TaskRun // keyed by idempotency key
+	repoURLHandbacks      map[string]struct{}         // keyed by idempotency key, guarded by mu
 
 	// approvalCleanupTimeout bounds each external call made while failing an
 	// unanswered approval. Zero means defaultApprovalCleanupTimeout; tests

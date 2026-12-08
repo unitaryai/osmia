@@ -35,6 +35,9 @@ type commandStreamState struct {
 type commandOutcome struct {
 	result       *engine.TaskResult
 	neverStarted bool
+	startedAt    *time.Time
+	finishedAt   *time.Time
+	podUID       string
 }
 
 func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition, format *adapters.Format) {
@@ -53,6 +56,9 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 	failureReason := jobFailureReason(condition, "")
 	r.mu.Lock()
 	recordAttemptResult(tr, outcome.result)
+	tr.AttemptStartedAt = outcome.startedAt
+	tr.AttemptFinishedAt = outcome.finishedAt
+	tr.AttemptPodUID = outcome.podUID
 	r.mu.Unlock()
 	if err != nil {
 		r.cancelStreamReader(tr.ID)
@@ -128,14 +134,34 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 	r.mu.RLock()
 	cached := r.commandStreams[tr.ID]
 	r.mu.RUnlock()
+	outcome := commandOutcome{podUID: string(pod.UID)}
+	if terminated := terminatedCommandContainer(pod); terminated != nil {
+		if !terminated.StartedAt.IsZero() {
+			outcome.startedAt = &terminated.StartedAt.Time
+		}
+		if !terminated.FinishedAt.IsZero() {
+			outcome.finishedAt = &terminated.FinishedAt.Time
+		}
+	}
 	if cached.result != nil && cached.podUID == pod.UID {
-		return commandOutcome{result: cached.result}, nil
+		outcome.result = cached.result
+		return outcome, nil
 	}
 	event, cost, err := reader.ReadCompletedResult(ctx, r.k8sClient, r.namespace, pod.Name, "agent")
 	if err != nil || event == nil {
 		return commandOutcome{}, err
 	}
-	return commandOutcome{result: taskResultFromEvent(event, cost)}, nil
+	outcome.result = taskResultFromEvent(event, cost)
+	return outcome, nil
+}
+
+func terminatedCommandContainer(pod *corev1.Pod) *corev1.ContainerStateTerminated {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "agent" {
+			return status.State.Terminated
+		}
+	}
+	return nil
 }
 
 // completedCommandPod returns nil only when the failed Job did not start the

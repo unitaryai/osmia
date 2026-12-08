@@ -15,6 +15,9 @@ type State string
 const (
 	// StateQueued indicates the task is waiting to be executed.
 	StateQueued State = "Queued"
+	// StateLaunching indicates that a release Job may have been submitted.
+	StateLaunching State = "Launching"
+
 	// StateReserved indicates that shadow intake has reserved the task before launch.
 	StateReserved State = "Reserved"
 	// StateRunning indicates the task is actively being executed.
@@ -33,8 +36,9 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman, StateReserved, StateFailed},
+	StateQueued:     {StateLaunching, StateRunning, StateNeedsHuman, StateReserved, StateFailed},
 	StateReserved:   {StateRunning, StateFailed},
+	StateLaunching:  {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
 	StateNeedsHuman: {StateRunning, StateFailed},
 	StateFailed:     {StateRetrying},
@@ -188,6 +192,29 @@ type TaskRun struct {
 	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
 	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
 
+	// MergeRelease records the merged request that triggered this release.
+	MergeRelease *MergeRelease `json:"merge_release,omitempty"`
+	// MergeReleaseWatch records whether the originating request was registered for release.
+	MergeReleaseWatch MergeReleaseWatch `json:"merge_release_watch,omitempty"`
+	// VerifiedMergeRequest identifies the open SCM request verified at completion.
+	VerifiedMergeRequest *VerifiedMergeRequest `json:"verified_merge_request,omitempty"`
+	// ObservedMerge keeps a verified merge queued while its watch is pending.
+	ObservedMerge *ObservedMerge `json:"observed_merge,omitempty"`
+	// MergeVerificationURL holds the current attempt's request until verification finishes.
+	MergeVerificationURL string `json:"merge_verification_url,omitempty"`
+	// AttemptStartedAt is the start time of the container that produced Result.
+	AttemptStartedAt *time.Time `json:"attempt_started_at,omitempty"`
+	// AttemptFinishedAt is the termination time of that container.
+	AttemptFinishedAt *time.Time `json:"attempt_finished_at,omitempty"`
+	// AttemptPodUID identifies the pod that produced Result.
+	AttemptPodUID string `json:"attempt_pod_uid,omitempty"`
+	// CommentPending is the ticket comment still awaiting delivery.
+	CommentPending        string     `json:"comment_pending,omitempty"`
+	CommentReleaseKey     string     `json:"comment_release_key,omitempty"`
+	CommentOnMergeRequest bool       `json:"comment_on_merge_request,omitempty"`
+	CommentAttempts       int        `json:"comment_attempts,omitempty"`
+	CommentNextAttemptAt  *time.Time `json:"comment_next_attempt_at,omitempty"`
+
 	// TicketTitle, TicketURL, TicketDescription, RepoURL and TicketLabels record the
 	// ticket this run was launched for. The review poller needs them to
 	// follow up on the PR/MR the run opens, and retries, engine fallbacks and
@@ -255,6 +282,36 @@ type TaskRun struct {
 	// fall back to.
 	TenantID string `json:"tenant_id,omitempty"`
 }
+
+// MergeRelease is the SCM identity of a release TaskRun.
+type MergeRelease struct {
+	SHA                 string               `json:"sha"`
+	OriginID            string               `json:"origin_id"`
+	ClaimedAt           time.Time            `json:"claimed_at"`
+	Request             VerifiedMergeRequest `json:"request"`
+	MergedAt            time.Time            `json:"merged_at"`
+	JobFinalizerPending bool                 `json:"job_finalizer_pending"`
+}
+
+// VerifiedMergeRequest is the identity and target of a request watched for release.
+type VerifiedMergeRequest struct {
+	URL          string `json:"url"`
+	Backend      string `json:"backend"`
+	Instance     string `json:"instance"`
+	ProjectID    int64  `json:"project_id"`
+	Number       int    `json:"number"`
+	TargetBranch string `json:"target_branch"`
+}
+
+// MergeReleaseWatch is the persisted registration state of an originating task.
+type MergeReleaseWatch string
+
+const (
+	// MergeReleasePending marks a request registered for release.
+	MergeReleasePending MergeReleaseWatch = "pending"
+	// MergeReleaseClosed marks a request whose watch has ended.
+	MergeReleaseClosed MergeReleaseWatch = "closed"
+)
 
 // Tenant identifiers partition episodic memory per use case. They mirror the
 // registered internal/usecase Definition names, but are declared here rather

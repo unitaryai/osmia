@@ -949,6 +949,28 @@ The tool writes NDJSON to stdout, ending with a result such as `{"type":"result"
 
 A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason. If the running log stream misses the result, Osmia reads the completed pod's logs again. If those logs remain unreadable, the TaskRun fails without relaunching the tool.
 
+#### Merge release
+
+```yaml
+merge_release:
+  enabled: true
+  command: [tool, release]
+  allowed_authors: [publisher-bot]
+  target_branch: main
+```
+
+Set a positive Job deadline with `engines.command.active_deadline_seconds` or `guardrails.max_job_duration_minutes`. The command engine's explicit deadline takes precedence.
+
+The successful command attempt must report an open or merged request in the ticket's repository, from the branch named by `scm.branch_prefix` followed by the ticket ID. Set `allowed_authors` to the tool's SCM publishing usernames and `target_branch` to the release branch. SCM must confirm the author, target and creation time, from container start through two minutes after termination. Osmia retries temporary SCM lookup failures and waits for the container termination time. If it cannot arm a release because verification rejects the request, the SCM backend is missing, or SCM denies access, it completes the task and comments on the ticket with `release not armed: <reason>`. Osmia processes an already merged request as soon as it verifies it.
+
+A merge to the verified target can start one release Job per SCM instance, project, request number and merge SHA. The instance identity includes the API base URL path with trailing slashes removed. A merge to a different target closes the watch and prompts a comment on the original ticket. For a GitLab fast-forward merge, Osmia uses the MR head SHA when GitLab supplies neither a merge commit SHA nor a squash commit SHA. If SCM supplies no usable SHA, Osmia logs the omission and keeps watching. The Job uses the command engine's image and secret references, the release command and the task environment plus `OSMIA_MERGE_REQUEST_URL` and `OSMIA_MERGE_SHA`. It has zero retries and disables service-account token automount.
+
+Job creation times out after four seconds or when the nine-minute submission window ends. After an interrupted launch, Osmia adopts an existing Job. Once an unconfirmed claim is ten minutes old, Osmia can submit under the same name if the Job is absent, no release Pods are active, and the merge is still newest. A rejected Job fails immediately. If a running Job disappears, Osmia holds the destination until its Pods are terminal, then reports that manual investigation is needed. Ticket comments identify the release outcome and use up to five delivery attempts with exponential backoff.
+
+Osmia runs one release at a time per SCM backend, instance, project and target branch. It keeps the newest waiting merge across restarts, ordered by SCM merge time and then request number. Requests with a missing merge time stay under watch. The next Job starts after the active release succeeds or fails. Osmia comments on superseded and late requests with the newer request and SHA, retrying after SCM outages and checking for an existing note before posting. The release command owns versioning and tagging.
+
+Merge release works with `review_response` disabled. It uses the SQLite TaskRun store. Mount persistent storage at `/data` for the default database path, or configure a SQLite path on persistent storage. In Helm, set `persistence.enabled: true`.
+
 ## Engine selection
 
 The controller selects engines in this order:

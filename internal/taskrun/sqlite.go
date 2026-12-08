@@ -32,6 +32,22 @@ const createTaskRunsTicketIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_ticket
 
 const createTaskRunsStateIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_state ON task_runs(state)`
 
+const mergeReleaseWork = `json_extract(content_json, '$.comment_pending') <> ''
+	OR json_extract(content_json, '$.merge_verification_url') <> ''
+	OR (state = 'Launching' AND json_extract(content_json, '$.merge_release') IS NOT NULL)`
+
+const createTaskRunsMergeReleaseWorkIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_merge_release_work ON task_runs(id) WHERE ` + mergeReleaseWork
+
+const recoveringMergeRelease = `(state = 'Running' AND json_extract(content_json, '$.merge_release') IS NOT NULL)
+	OR json_extract(content_json, '$.merge_release.job_finalizer_pending') = 1`
+
+const createTaskRunsRecoveringMergeReleaseIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_recovering_merge_release ON task_runs(id) WHERE ` + recoveringMergeRelease
+
+const queuedMergeRelease = `json_extract(content_json, '$.merge_release_watch') = 'pending'
+	AND json_extract(content_json, '$.observed_merge') IS NOT NULL`
+
+const createTaskRunsQueuedMergeReleaseIdx = `CREATE INDEX IF NOT EXISTS idx_task_runs_queued_merge_release ON task_runs(id) WHERE ` + queuedMergeRelease
+
 // SQLiteStore is a TaskRunStore backed by a SQLite database using the
 // pure-Go modernc.org/sqlite driver (no CGO required). The full TaskRun is
 // marshalled as JSON into the content_json column, which is the source of
@@ -119,6 +135,9 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		createTaskRunsIdempotencyIdx,
 		createTaskRunsTicketIdx,
 		createTaskRunsStateIdx,
+		createTaskRunsMergeReleaseWorkIdx,
+		createTaskRunsRecoveringMergeReleaseIdx,
+		createTaskRunsQueuedMergeReleaseIdx,
 		createReviewNoticesTable,
 		createReviewNoticeClaimsTable,
 		createDeclinedReviewCommentsTable,
@@ -145,6 +164,9 @@ func (s *SQLiteStore) ShadowTicketClaimed(ctx context.Context, id string) (bool,
 	return exists, nil
 }
 
+const insertTaskRun = `INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+	SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE true`
+
 const updateTaskRun = `DO UPDATE SET
 	idempotency_key = excluded.idempotency_key,
 	ticket_id = excluded.ticket_id,
@@ -155,7 +177,7 @@ const updateTaskRun = `DO UPDATE SET
 
 // ReserveShadow claims the ticket atomically and can replace a recorded intake failure.
 func (s *SQLiteStore) ReserveShadow(ctx context.Context, tr *TaskRun) (bool, error) {
-	result, err := writeTaskRun(ctx, s.db, tr, updateTaskRun+`, created_at = excluded.created_at WHERE `+shadowIntakeFailure)
+	result, err := writeTaskRun(ctx, s.db, tr, insertTaskRun+` ON CONFLICT(id) `+updateTaskRun+`, created_at = excluded.created_at WHERE `+shadowIntakeFailure)
 	if err != nil {
 		return false, err
 	}
@@ -171,16 +193,64 @@ func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
 	return saveTaskRun(ctx, s.db, tr)
 }
 
+// SaveIfState compares and writes the persisted state atomically.
+func (s *SQLiteStore) SaveIfState(ctx context.Context, tr *TaskRun, expected State) (bool, error) {
+	return saveTaskRunIfState(ctx, s.db, tr, expected)
+}
+
+func saveTaskRunIfState(ctx context.Context, executor taskRunExecutor, tr *TaskRun, expected State) (bool, error) {
+	query := insertTaskRun + ` ON CONFLICT(id) DO NOTHING`
+	var conditions []any
+	if expected != "" {
+		if tr == nil {
+			return false, fmt.Errorf("cannot save nil task run")
+		}
+		query = insertTaskRun + ` AND EXISTS (SELECT 1 FROM task_runs WHERE id = ?)
+			ON CONFLICT(id) ` + updateTaskRun + ` WHERE task_runs.state = ?`
+		conditions = []any{tr.ID, expected}
+	}
+	result, err := writeTaskRun(ctx, executor, tr, query, conditions...)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected == 1, err
+}
+
+// UpdateIfState serialises the update with writes from other store handles.
+func (s *SQLiteStore) UpdateIfState(ctx context.Context, id string, expected State, update func(*TaskRun) (bool, error)) (*TaskRun, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	run, err := get(ctx, tx, id)
+	if err != nil || run.State != expected {
+		return run, err
+	}
+	changed, err := update(run)
+	if err != nil || !changed {
+		return run, err
+	}
+	if err := saveTaskRun(ctx, tx, run); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
 type taskRunExecutor interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 func saveTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun) error {
-	_, err := writeTaskRun(ctx, executor, tr, updateTaskRun)
+	_, err := writeTaskRun(ctx, executor, tr, insertTaskRun+` ON CONFLICT(id) `+updateTaskRun)
 	return err
 }
 
-func writeTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, onConflict string) (sql.Result, error) {
+func writeTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, query string, conditions ...any) (sql.Result, error) {
 	if tr == nil {
 		return nil, fmt.Errorf("cannot save nil task run")
 	}
@@ -190,10 +260,7 @@ func writeTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, on
 		return nil, fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
 	}
 
-	result, err := executor.ExecContext(ctx,
-		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) `+onConflict,
+	args := []any{
 		tr.ID,
 		tr.IdempotencyKey,
 		tr.TicketID,
@@ -202,7 +269,8 @@ func writeTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, on
 		string(contentJSON),
 		tr.CreatedAt.UTC().Format(time.RFC3339),
 		tr.UpdatedAt.UTC().Format(time.RFC3339),
-	)
+	}
+	result, err := executor.ExecContext(ctx, query, append(args, conditions...)...)
 	if err != nil {
 		return nil, fmt.Errorf("writing task run %q: %w", tr.ID, err)
 	}
@@ -211,8 +279,16 @@ func writeTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, on
 
 // Get retrieves a TaskRun by ID. Returns an error if not found.
 func (s *SQLiteStore) Get(ctx context.Context, id string) (*TaskRun, error) {
+	return get(ctx, s.db, id)
+}
+
+type sqlQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func get(ctx context.Context, db sqlQuerier, id string) (*TaskRun, error) {
 	var contentJSON []byte
-	err := s.db.QueryRowContext(ctx, `SELECT content_json FROM task_runs WHERE id = ?`, id).Scan(&contentJSON)
+	err := db.QueryRowContext(ctx, `SELECT content_json FROM task_runs WHERE id = ?`, id).Scan(&contentJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("task run %q not found: %w", id, err)
 	}
@@ -235,6 +311,16 @@ func (s *SQLiteStore) List(ctx context.Context) ([]*TaskRun, error) {
 	}
 	defer func() { _ = rows.Close() }()
 
+	return s.scanTaskRuns(rows)
+}
+
+// ListMergeReleaseWork returns releases and origins requiring another poll.
+func (s *SQLiteStore) ListMergeReleaseWork(ctx context.Context) ([]*TaskRun, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT content_json FROM task_runs WHERE (`+mergeReleaseWork+`) OR (`+queuedMergeRelease+`) OR (`+recoveringMergeRelease+`)`)
+	if err != nil {
+		return nil, fmt.Errorf("listing pending merge release work: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
 	return s.scanTaskRuns(rows)
 }
 

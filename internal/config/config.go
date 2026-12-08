@@ -48,6 +48,7 @@ type Config struct {
 	CompetitiveExecution CompetitiveExecutionConfig `yaml:"competitive_execution"`
 	Audit                AuditConfig                `yaml:"audit"`
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
+	MergeRelease         MergeReleaseConfig         `yaml:"merge_release"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
 	Callbacks            CallbacksConfig            `yaml:"callbacks"`
 	ReviewTasks          ReviewTasksConfig          `yaml:"review_tasks"`
@@ -86,6 +87,14 @@ type CallbacksConfig struct {
 	// callback's findings; larger output is replaced by null and a reason.
 	// Default: 1048576 (1 MiB).
 	MaxFindingsBytes int `yaml:"max_findings_bytes,omitempty"`
+}
+
+// MergeReleaseConfig runs an installation-configured command after a merge.
+type MergeReleaseConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	Command        []string `yaml:"command"`
+	AllowedAuthors []string `yaml:"allowed_authors"`
+	TargetBranch   string   `yaml:"target_branch"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.

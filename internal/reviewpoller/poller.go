@@ -1,6 +1,7 @@
 package reviewpoller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -24,10 +25,11 @@ type Poller struct {
 	recordDeclined   func(context.Context, string, []string) error
 	cfg              config.ReviewResponseConfig
 	logger           *slog.Logger
+	onMerge          func(context.Context, MergeObservation) error
 
 	pollMu    sync.Mutex
 	mu        sync.Mutex
-	tracked   map[string]*TrackedPR // keyed by PR URL
+	tracked   map[string]*TrackedPR // keyed by PR URL or release origin ID
 	followUps []FollowUpRequest
 
 	// selfUsers caches, per backend, the username Osmia's own credentials
@@ -60,6 +62,18 @@ func (p *Poller) WithSCMBackend(b scm.Backend) *Poller {
 func (p *Poller) WithSCMRouter(r *scmrouter.Router) *Poller {
 	p.scmRouter = r
 	return p
+}
+
+// WithMergeRelease handles a terminal request before the poller unregisters it.
+func (p *Poller) WithMergeRelease(onMerge func(context.Context, MergeObservation) error) {
+	p.onMerge = onMerge
+}
+
+// WatchMerge tracks the request independently of review comments.
+func (p *Poller) WatchMerge(prURL, originID, repoURL string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tracked[originID] = &TrackedPR{PRURL: prURL, RepoURL: repoURL, mergeOriginID: originID}
 }
 
 // WithFollowUpValidator checks a request before it is queued. It can replace
@@ -109,7 +123,6 @@ func (p *Poller) Restore(r RestoredPR) {
 	if _, ok := p.tracked[r.PRURL]; ok {
 		return
 	}
-
 	p.tracked[r.PRURL] = &TrackedPR{
 		PRURL:               r.PRURL,
 		TicketID:            r.TicketID,
@@ -141,8 +154,12 @@ func (p *Poller) Restore(r RestoredPR) {
 func (p *Poller) IsTracked(prURL string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, ok := p.tracked[prURL]
-	return ok
+	for _, pr := range p.tracked {
+		if pr.PRURL == prURL {
+			return true
+		}
+	}
+	return false
 }
 
 // DrainFollowUps returns and clears the accumulated list of follow-up
@@ -220,9 +237,19 @@ func (p *Poller) Start(ctx context.Context) {
 	}
 }
 
+// Poll inspects all tracked requests once.
+func (p *Poller) Poll(ctx context.Context) {
+	p.PollOnce(ctx)
+}
+
 // PollOnce inspects all tracked PRs once, classifying new comments and emitting
 // follow-up requests as needed.
 func (p *Poller) PollOnce(ctx context.Context) {
+	merges := p.pollTrackedRequests(ctx)
+	p.processMerges(ctx, merges)
+}
+
+func (p *Poller) pollTrackedRequests(ctx context.Context) []polledMerge {
 	p.pollMu.Lock()
 	defer p.pollMu.Unlock()
 
@@ -234,48 +261,86 @@ func (p *Poller) PollOnce(ctx context.Context) {
 	}
 	p.mu.Unlock()
 
-	for prURL, pr := range snapshot {
-		p.pollPR(ctx, prURL, pr)
+	var merges []polledMerge
+	for key, pr := range snapshot {
+		if pr.mergeOriginID == "" {
+			p.pollPR(ctx, key, pr)
+			continue
+		}
+		backend, status := p.pullRequestStatus(ctx, pr)
+		if status != nil && (status.State == "merged" || status.State == "closed") {
+			merges = append(merges, polledMerge{key, pr, MergeObservation{
+				OriginID: pr.mergeOriginID, Backend: backend.Name(), Instance: scm.Instance(backend), Request: *status,
+			}})
+		}
 	}
+	return merges
+}
+
+type polledMerge struct {
+	key         string
+	pr          *TrackedPR
+	observation MergeObservation
+}
+
+func (p *Poller) processMerges(ctx context.Context, merges []polledMerge) {
+	slices.SortFunc(merges, func(a, b polledMerge) int {
+		if order := b.observation.Request.MergedAt.Compare(a.observation.Request.MergedAt); order != 0 {
+			return order
+		}
+		return cmp.Compare(b.observation.Request.Number, a.observation.Request.Number)
+	})
+	for _, merge := range merges {
+		observation := merge.observation
+		if err := p.onMerge(ctx, observation); err != nil {
+			p.logger.ErrorContext(ctx, "could not process merge release observation", "pr_url", merge.pr.PRURL, "error", err)
+			continue
+		}
+		p.untrackTerminalRequest(ctx, merge.key, merge.pr, observation.Request.State)
+	}
+}
+
+func (p *Poller) pullRequestStatus(ctx context.Context, pr *TrackedPR) (scm.Backend, *scm.PullRequest) {
+	backend, err := p.scmFor(pr.RepoURL)
+	if err != nil {
+		p.logger.Warn("no SCM backend for PR, skipping", "pr_url", pr.PRURL, "error", err)
+		return nil, nil
+	}
+	status, err := backend.GetPullRequestStatus(ctx, pr.PRURL)
+	if err != nil {
+		p.logger.Warn("failed to get PR status", "pr_url", pr.PRURL, "error", err)
+		return nil, nil
+	}
+	return backend, status
+}
+
+func (p *Poller) untrackTerminalRequest(ctx context.Context, key string, pr *TrackedPR, state string) {
+	p.mu.Lock()
+	if p.tracked[key] == pr {
+		delete(p.tracked, key)
+	}
+	p.mu.Unlock()
+	p.logger.InfoContext(ctx, "PR merged or closed, untracking", "pr_url", pr.PRURL, "state", state)
 }
 
 // pollPR inspects a single tracked PR. Untracked PRs (merged/closed) are
 // removed; new actionable comments are batched into a single follow-up request.
-func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
-	// Skip PRs still in the settling period — give review bots time to
-	// finish posting all their comments before acting.
-	if p.cfg.SettlingMinutes > 0 {
-		settlingDuration := time.Duration(p.cfg.SettlingMinutes) * time.Minute
-		if time.Since(pr.RegisteredAt) < settlingDuration {
-			p.logger.Debug("PR still in settling period, skipping",
-				"pr_url", prURL,
-				"registered_at", pr.RegisteredAt,
-				"settling_minutes", p.cfg.SettlingMinutes,
-			)
-			return
-		}
-	}
-
-	backend, err := p.scmFor(prURL)
-	if err != nil {
-		p.logger.Warn("no SCM backend for PR, skipping",
-			"pr_url", prURL,
-			"error", err,
-		)
+func (p *Poller) pollPR(ctx context.Context, key string, pr *TrackedPR) {
+	prURL := pr.PRURL
+	settling := p.cfg.SettlingMinutes > 0 && time.Since(pr.RegisteredAt) < time.Duration(p.cfg.SettlingMinutes)*time.Minute
+	if settling {
 		return
 	}
 
-	// Check PR status — untrack merged or closed PRs.
-	status, err := backend.GetPullRequestStatus(ctx, prURL)
-	if err != nil {
-		p.logger.Warn("failed to get PR status", "pr_url", prURL, "error", err)
+	backend, status := p.pullRequestStatus(ctx, pr)
+	if status == nil {
 		return
 	}
 	if status.State == "merged" || status.State == "closed" {
-		p.mu.Lock()
-		delete(p.tracked, prURL)
-		p.mu.Unlock()
-		p.logger.Info("PR merged or closed, untracking", "pr_url", prURL, "state", status.State)
+		p.untrackTerminalRequest(ctx, key, pr, status.State)
+		return
+	}
+	if pr.ProcessedIDs == nil {
 		return
 	}
 

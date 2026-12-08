@@ -29,6 +29,7 @@ import (
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/utils/clock"
 
 	"github.com/unitaryai/osmia/internal/agentstream"
 	"github.com/unitaryai/osmia/internal/agentstream/adapters"
@@ -65,7 +66,9 @@ type JobBuilder interface {
 // creating jobs, monitoring progress, and handling completion.
 type Reconciler struct {
 	// lifetime holds Run's context; see backgroundContext.
-	lifetime atomic.Value
+	lifetime                 atomic.Value
+	mergeReleaseClock        clock.PassiveClock
+	mergeReleasePollInterval atomic.Int64
 	// stopEarly cancels the pre-Run context; see backgroundContext.
 	stopEarly       context.CancelFunc
 	onJobsRecovered func()
@@ -495,6 +498,7 @@ func WithRepoURLPoller(p RepoURLPoller) ReconcilerOption {
 func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOption) *Reconciler {
 	r := &Reconciler{
 		config:                 cfg,
+		mergeReleaseClock:      clock.RealClock{},
 		logger:                 logger,
 		engines:                make(map[string]engine.ExecutionEngine),
 		taskRuns:               make(map[string]*taskrun.TaskRun),
@@ -530,6 +534,9 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 	if r.reviewPoller != nil {
 		r.reviewPoller.WithFollowUpValidator(r.validateReviewFollowUp)
 		r.reviewPoller.WithDeclinedCommentRecorder(r.taskRunStore.RecordDeclinedReviewComments)
+		if cfg.MergeRelease.Enabled && !cfg.Shadow {
+			r.reviewPoller.WithMergeRelease(r.observeMergeRelease)
+		}
 	}
 	r.useCases = newUseCaseRegistry(r.callbackHandler)
 
@@ -604,6 +611,7 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 	)
 
 	r.lifetime.Store(lifetimeContext{ctx: ctx})
+	r.mergeReleasePollInterval.Store(int64(pollInterval))
 	// Stop work that started before Run.
 	if r.stopEarly != nil {
 		defer r.stopEarly()
@@ -614,17 +622,16 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 		go r.wd.Start(ctx, r.runWatchdogChecks)
 	}
 
-	// Resume watching the PRs/MRs that were being monitored before this
-	// process started; that list is otherwise held only in memory.
-	r.restoreReviewTracking(ctx)
-	if !r.config.Shadow && r.reviewPoller != nil {
-		go r.reviewPoller.Start(ctx)
-	}
+	reviewsRestored := r.restoreReviewTracking(ctx)
 
 	// Re-adopt agent Jobs that were still running when the previous process
 	// stopped, so their results are collected. Retried on later ticks if a
 	// store or API error stopped it finishing.
 	jobsRecovered := r.recoverJobs(ctx)
+	r.pollMergeReleaseWork(ctx)
+	if !r.config.Shadow && r.reviewPoller != nil {
+		go r.reviewPoller.Start(ctx)
+	}
 
 	r.runCallbacks(ctx)
 
@@ -640,6 +647,9 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 			r.logger.InfoContext(ctx, "reconciliation loop stopped")
 			return ctx.Err()
 		case <-ticker.C:
+			if !reviewsRestored {
+				reviewsRestored = r.restoreReviewTracking(ctx)
+			}
 			jobsRecovered = r.tick(ctx, jobsRecovered)
 		}
 	}
@@ -659,6 +669,7 @@ func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 		r.shadowRecoveryPending.Store(false)
 		jobsRecovered = false
 	}
+	r.pollMergeReleaseWork(ctx)
 	if !jobsRecovered {
 		jobsRecovered = r.recoverJobs(ctx)
 	}
@@ -1105,8 +1116,10 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 	r.mu.RLock()
 	jobName, engineName, state := tr.JobName, tr.CurrentEngine, tr.State
+	verifying := tr.MergeVerificationURL != ""
+	isRelease := tr.MergeRelease != nil
 	r.mu.RUnlock()
-	if r.k8sClient == nil || jobName == "" || state != taskrun.StateRunning {
+	if r.k8sClient == nil || jobName == "" || state != taskrun.StateRunning || verifying {
 		return
 	}
 
@@ -1132,6 +1145,9 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		)
 		return
 	}
+	if isRelease && !releaseOwnsJob(job, tr.ID) {
+		return
+	}
 
 	for _, condition := range job.Status.Conditions {
 		if condition.Status != corev1.ConditionTrue || (condition.Type != batchv1.JobComplete && condition.Type != batchv1.JobFailed) {
@@ -1144,7 +1160,11 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		if condition.Type == batchv1.JobFailed {
 			r.recordJobFailureReason(tr, condition.Reason)
 		}
-		if format, ok := r.streamFormatFor(engineName); ok && format.FinalResult {
+		format, emitsStream := r.streamFormatFor(engineName)
+		if isRelease {
+			format, emitsStream = adapters.For(engine.StreamFormatCommand)
+		}
+		if emitsStream && format.FinalResult {
 			r.completeCommandAttempt(ctx, tr, job, condition, format)
 			return
 		}
@@ -1164,10 +1184,20 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 
 // handleJobComplete processes a successfully completed job.
 func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun) {
+	if err := r.completeJob(ctx, tr); err != nil {
+		r.logger.ErrorContext(ctx, "completing task run", "task_run_id", tr.ID, "error", err)
+	}
+}
+
+func (r *Reconciler) completeJob(ctx context.Context, tr *taskrun.TaskRun) error {
 	if tr.Shadow {
 		r.cancelStreamReader(tr.ID)
 	} else {
 		r.drainStreamReader(ctx, tr.ID)
+	}
+	if tr.MergeRelease != nil {
+		r.finishMergeRelease(ctx, tr, taskrun.StateSucceeded, "")
+		return nil
 	}
 
 	// A job that exits cleanly only means the agent stopped. When the agent
@@ -1176,7 +1206,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// taken, so that diagnosis can still see what the agent did.
 	if reason, failed := r.agentReportedFailure(tr); failed {
 		r.handleJobFailed(ctx, tr, reason)
-		return
+		return nil
 	}
 
 	r.takeRunEvents(tr.ID)
@@ -1187,7 +1217,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// Dispatch review follow-up completions before any other handling.
 	if tr.ParentTicketID != "" {
 		r.handleFollowUpComplete(ctx, tr)
-		return
+		return nil
 	}
 
 	// Dispatch to tournament-specific handler when this is a candidate or judge run.
@@ -1198,17 +1228,17 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	switch role {
 	case "candidate":
 		r.handleCandidateComplete(ctx, tr, tournamentID)
-		return
+		return nil
 	case "judge":
 		r.handleJudgeComplete(ctx, tr, tournamentID)
-		return
+		return nil
 	}
 
 	// A run with no ticket skips every step below that treats it as work on
 	// one; it only succeeds, and reports through its callback.
 	if !r.hasTicketLifecycle(tr) {
 		r.finishSucceededRunWithoutTicket(ctx, tr)
-		return
+		return nil
 	}
 
 	// Check whether to prompt the user for a continuation before treating the
@@ -1216,7 +1246,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 	// K8s job exits cleanly (JobComplete) even when --max-turns is hit.
 	if r.shouldPromptContinuation(tr) {
 		r.promptContinuation(ctx, tr)
-		return
+		return nil
 	}
 
 	// Check pre-merge approval gate: hold the TaskRun in NeedsHuman state
@@ -1229,7 +1259,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 				"task_run_id", tr.ID,
 				"error", err,
 			)
-			return
+			return nil
 		}
 		tr.HumanQuestion = "approve merge of completed task?"
 		tr.ApprovalGateType = "pre_merge"
@@ -1255,7 +1285,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 			"task_run_id", tr.ID,
 			"ticket_id", tr.TicketID,
 		)
-		return
+		return nil
 	}
 
 	// Optional code review gate — only runs when explicitly enabled. When the
@@ -1314,35 +1344,20 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 					reason.ticket = reason.summary + ": " + gateResult.Summary
 				}
 				_ = r.markTicketFailed(ctx, tr.TicketID, tr.NotificationThreadRef, reason)
-				return
+				return nil
 			}
 		}
 	}
 
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateSucceeded); err != nil {
-		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to transition task run to succeeded",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-		return
-	}
-	// Use the result captured by the stream reader processor; fall back to a
-	// generic success result if the stream reader did not capture one yet.
-	// It is set before the save so that a merge request restored from an
-	// earlier attempt is stored, and the review poller finds it after a
-	// restart.
-	result := completedResult(tr)
-	tr.Result = &result
-	r.mu.Unlock()
+	return r.completeSuccessfulJob(ctx, tr)
+}
 
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run to store",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
+func (r *Reconciler) completeSuccessfulJob(ctx context.Context, tr *taskrun.TaskRun) error {
+	completed, err := r.persistSuccessfulTask(ctx, tr)
+	if err != nil || !completed {
+		return err
 	}
+	result := *tr.Result
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -1396,6 +1411,7 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 		"ticket_id", tr.TicketID,
 		"duration", time.Since(tr.CreatedAt),
 	)
+	return nil
 }
 
 // handleFollowUpComplete processes the completion of a review follow-up job.
@@ -1535,6 +1551,10 @@ func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason st
 		// Drain rather than cancel, so the diagnosis below sees the agent's
 		// final events.
 		r.drainStreamReader(ctx, tr.ID)
+	}
+	if tr.MergeRelease != nil {
+		r.finishMergeRelease(ctx, tr, taskrun.StateFailed, reason)
+		return
 	}
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupHintFile(ctx, tr.ID)
@@ -2155,23 +2175,11 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 // resolvePreMergeApproval completes a task run that was held at the pre-merge
 // approval gate.
 func (r *Reconciler) resolvePreMergeApproval(ctx context.Context, tr *taskrun.TaskRun) error {
-	r.mu.Lock()
-	if err := tr.Transition(taskrun.StateSucceeded); err != nil {
-		r.mu.Unlock()
-		return fmt.Errorf("transitioning task run to succeeded: %w", err)
+	completed, err := r.persistSuccessfulTask(ctx, tr)
+	if err != nil || !completed {
+		return err
 	}
-	// Set before the save, as in handleJobComplete, so a restored merge
-	// request is stored.
-	result := completedResult(tr)
-	tr.Result = &result
-	r.mu.Unlock()
-
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after pre-merge approval",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
-	}
+	result := *tr.Result
 
 	metrics.ActiveJobs.Dec()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateSucceeded)).Inc()
@@ -2311,6 +2319,9 @@ func clearPreviousAttemptResult(tr *taskrun.TaskRun) {
 		tr.PriorMergeRequestURL = mrURL
 	}
 	tr.Result = nil
+	tr.AttemptStartedAt = nil
+	tr.AttemptFinishedAt = nil
+	tr.AttemptPodUID = ""
 	tr.DeadlineExceeded = false
 }
 
@@ -3545,7 +3556,12 @@ func (r *Reconciler) runWatchdogChecks(ctx context.Context) {
 	r.mu.RLock()
 	running := make([]*taskrun.TaskRun, 0, len(r.taskRuns))
 	for _, tr := range r.taskRuns {
-		if tr.State == taskrun.StateRunning || tr.State == taskrun.StateNeedsHuman {
+		// Release Jobs use their Kubernetes deadline. A watchdog failure would
+		// free the destination while the command could still be running.
+		if tr.MergeRelease != nil {
+			continue
+		}
+		if tr.MergeVerificationURL == "" && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateNeedsHuman) {
 			running = append(running, tr)
 		}
 	}
@@ -3577,6 +3593,12 @@ func (r *Reconciler) runWatchdogCheck(ctx context.Context, tr *taskrun.TaskRun) 
 			return
 		}
 		defer r.releaseJobAttempt(tr.ID)
+		r.mu.RLock()
+		verifying := tr.MergeVerificationURL != ""
+		r.mu.RUnlock()
+		if verifying {
+			return
+		}
 	}
 
 	// Route on the reason: a late approval may already have moved the run on.

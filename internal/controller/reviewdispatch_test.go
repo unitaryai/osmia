@@ -402,6 +402,7 @@ func (f *reviewFixture) restart(cfg config.ReviewResponseConfig) {
 		f.reconciler.stopEarly()
 	}
 	f.engine = &recordingEngine{name: "codex"}
+	cfg.Enabled = true
 	f.poller = reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(f.scm)
 	controllerCfg := testConfig()
 	controllerCfg.ReviewResponse = cfg

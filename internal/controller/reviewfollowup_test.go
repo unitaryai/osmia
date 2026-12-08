@@ -55,7 +55,9 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			}
 			poller := reviewpoller.New(config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 			client := fake.NewSimpleClientset()
-			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(tt.engine),
+			cfg := testConfig()
+			cfg.ReviewResponse.Enabled = true
+			r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithEngine(tt.engine),
 				WithJobBuilder(jobbuilder.NewJobBuilder("test-ns", jobbuilder.WithPodAnnotations(tt.annotations))),
 				WithK8sClient(client), WithNamespace("test-ns"), WithTicketing(newMockTicketing(nil)), WithReviewPoller(poller), WithSCMBackend(backend))
 			defer r.stopEarly()
@@ -156,7 +158,9 @@ func TestReviewFollowUpValidatesBeforeAcknowledging(t *testing.T) {
 			comment := scm.ReviewComment{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}
 			backend := &commandReviewSCM{status: mr, comments: []scm.ReviewComment{comment}}
 			poller := reviewpoller.New(config.ReviewResponseConfig{ReplyToComments: true}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
-			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()),
+			cfg := testConfig()
+			cfg.ReviewResponse.Enabled = true
+			r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithEngine(commandEngine()),
 				WithEngine(claudecode.New()), WithReviewPoller(poller), WithSCMBackend(backend))
 			defer r.stopEarly()
 
@@ -204,7 +208,9 @@ func TestReviewFollowUpPollUsesVerifiedOriginMetadata(t *testing.T) {
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 	client := fake.NewSimpleClientset()
 	eng := &recordingEngine{name: "claude-code"}
-	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(eng),
+	cfg := testConfig()
+	cfg.ReviewResponse.Enabled = true
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithEngine(eng),
 		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithK8sClient(client), WithNamespace("test-ns"), WithReviewPoller(poller), WithSCMBackend(backend))
 	defer r.stopEarly()
 
@@ -234,9 +240,11 @@ func TestReviewFollowUpRetriesStoreReadFailure(t *testing.T) {
 		comments: []scm.ReviewComment{{ID: "1", Author: "reviewer", Body: "fix the error handling", Created: time.Now()}},
 		pipeline: &scm.Pipeline{ID: "CI-1", Status: scm.PipelineFailed},
 	}
-	cfg := config.ReviewResponseConfig{ReplyToComments: true, MaxFollowUpJobs: 1, FixFailedPipelines: true}
+	cfg := config.ReviewResponseConfig{Enabled: true, ReplyToComments: true, MaxFollowUpJobs: 1, FixFailedPipelines: true}
 	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
-	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithEngine(&mockEngine{name: "claude-code"}),
+	controllerCfg := testConfig()
+	controllerCfg.ReviewResponse = cfg
+	r := NewReconciler(controllerCfg, testLogger(), WithTaskRunStore(store), WithEngine(&mockEngine{name: "claude-code"}),
 		WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")), WithReviewPoller(poller), WithSCMBackend(backend))
 	defer r.stopEarly()
 	r.restoreReviewTracking(ctx)

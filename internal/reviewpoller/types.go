@@ -35,6 +35,7 @@ type ClassifiedComment struct {
 // TrackedPR is a pull or merge request that Osmia is monitoring for
 // incoming review comments.
 type TrackedPR struct {
+	mergeOriginID string
 	// PRURL is the HTML URL of the pull/merge request.
 	PRURL string
 	// TicketID is the originating ticket identifier.
@@ -60,6 +61,14 @@ type TrackedPR struct {
 	// HandledPipelineID is the ID of the last failed pipeline that was acted
 	// on or deliberately passed over, so each failed run is handled once.
 	HandledPipelineID string
+}
+
+// MergeObservation is the terminal SCM state of a request watched for release.
+type MergeObservation struct {
+	OriginID string
+	Backend  string
+	Instance string
+	Request  scm.PullRequest
 }
 
 // RestoredPR describes a pull/merge request to resume monitoring after a

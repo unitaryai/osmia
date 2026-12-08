@@ -484,6 +484,7 @@ func commandAPIResponse(status int, contentType, body string) *http.Response {
 func TestReviewFollowUpUsesEligibleFallback(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig()
+	cfg.ReviewResponse.Enabled = true
 	cfg.Engines.Default = command.Name
 	cfg.Engines.FallbackEngines = []string{"codex", command.Name}
 
@@ -560,6 +561,7 @@ func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
 	}}}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(&backend)
 	cfg := testConfig()
+	cfg.ReviewResponse.Enabled = true
 	cfg.Engines.Default = "codex"
 	cfg.Engines.Command = &command.Config{
 		Image: "tool:v1", Command: []string{"tool"},

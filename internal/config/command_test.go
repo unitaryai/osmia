@@ -27,6 +27,8 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"unknown merged key", validCommand + "    <<: {secret_env: {TOOL_CONFIG: tool-auth}}\n", `engines.command: unknown key "secret_env"`},
 		{"missing secret name", validCommand + "    secret_key_refs: {TOOL_TOKEN: {key: token}}\n", "secret_key_refs.TOOL_TOKEN.secret_name is required"},
 		{"missing secret key", validCommand + "    secret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth}}\n", "secret_key_refs.TOOL_TOKEN.key is required"},
+		{"literal merge URL override", validCommand + "    env: {OSMIA_MERGE_REQUEST_URL: override}\n", "env.OSMIA_MERGE_REQUEST_URL"},
+		{"secret merge SHA override", validCommand + "    secret_key_refs: {OSMIA_MERGE_SHA: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_MERGE_SHA"},
 		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n", "shadow_command"},
 		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
 		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
@@ -39,6 +41,39 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
 			_, err := Load(path)
 			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
+func TestLoadMergeRelease(t *testing.T) {
+	const commandEngine = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n    active_deadline_seconds: 600\n"
+	const enabled = "merge_release:\n  enabled: true\n"
+	const releaseCommand = "  command: [tool, release]\n"
+	const authors = "  allowed_authors: [publisher-bot]\n"
+	const target = "  target_branch: main\n"
+	const release = releaseCommand + authors + target
+	for _, tt := range []struct{ name, yaml, wantError string }{
+		{"independent of review response", commandEngine + enabled + release, ""},
+		{"missing command engine", enabled + releaseCommand, "requires engines.command"},
+		{"empty argv", commandEngine + enabled + "  command: []\n", "must contain an executable"},
+		{"missing authors", commandEngine + enabled + releaseCommand + target, "merge_release.allowed_authors"},
+		{"blank author", commandEngine + enabled + releaseCommand + target + "  allowed_authors: [' ']\n", "merge_release.allowed_authors"},
+		{"missing target", commandEngine + enabled + releaseCommand + authors, "merge_release.target_branch"},
+		{"with a volatile store", commandEngine + enabled + release + "taskrun_store: {backend: memory}\n", "requires a durable taskrun store"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0o600))
+			cfg, err := Load(path)
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, MergeReleaseConfig{
+				Enabled: true, Command: []string{"tool", "release"}, AllowedAuthors: []string{"publisher-bot"}, TargetBranch: "main",
+			}, cfg.MergeRelease)
+			require.False(t, cfg.ReviewResponse.Enabled)
 		})
 	}
 }
@@ -120,6 +155,36 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 			err := cfg.Validate()
 			if tt.wantError {
 				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMergeReleaseRequiresJobDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name                             string
+		commandSeconds, guardRailMinutes int
+	}{
+		{name: "no deadline"},
+		{name: "command deadline", commandSeconds: 60},
+		{name: "guard rail deadline", guardRailMinutes: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Engines: EnginesConfig{
+					Default: command.Name,
+					Command: &command.Config{Image: "tool:v1", Command: []string{"tool"}, ActiveDeadlineSeconds: tt.commandSeconds},
+				},
+				GuardRails: GuardRailsConfig{MaxJobDurationMinutes: tt.guardRailMinutes},
+				MergeRelease: MergeReleaseConfig{
+					Enabled: true, Command: []string{"tool", "release"}, AllowedAuthors: []string{"publisher-bot"}, TargetBranch: "main",
+				},
+			}
+			err := cfg.Validate()
+			if tt.commandSeconds == 0 && tt.guardRailMinutes == 0 {
+				require.ErrorContains(t, err, "merge_release requires a positive job deadline")
 			} else {
 				require.NoError(t, err)
 			}

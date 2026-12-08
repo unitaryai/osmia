@@ -407,6 +407,28 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if c.MergeRelease.Enabled {
+		if c.Engines.Command == nil {
+			return fmt.Errorf("merge_release requires engines.command")
+		}
+		if c.Engines.Command.ActiveDeadlineSeconds <= 0 && c.GuardRails.MaxJobDurationMinutes <= 0 {
+			return fmt.Errorf("merge_release requires a positive job deadline in engines.command.active_deadline_seconds or guardrails.max_job_duration_minutes")
+		}
+		if err := command.ValidateArgv("merge_release.command", c.MergeRelease.Command); err != nil {
+			return err
+		}
+		if len(c.MergeRelease.AllowedAuthors) == 0 {
+			return fmt.Errorf("merge_release.allowed_authors must contain at least one scm username")
+		}
+		for _, author := range c.MergeRelease.AllowedAuthors {
+			if strings.TrimSpace(author) == "" || strings.TrimSpace(author) != author {
+				return fmt.Errorf("merge_release.allowed_authors must contain non-blank scm usernames without surrounding whitespace")
+			}
+		}
+		if strings.TrimSpace(c.MergeRelease.TargetBranch) == "" || strings.TrimSpace(c.MergeRelease.TargetBranch) != c.MergeRelease.TargetBranch {
+			return fmt.Errorf("merge_release.target_branch must be a non-blank branch name without surrounding whitespace")
+		}
+	}
 	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {
 		if _, ok := adapters.ForEngine(c.Engines.configuredPromptEngine(judge)); !ok {
 			return fmt.Errorf("competitive_execution.judge_engine must name a configured prompt engine with a readable decision stream")
@@ -445,7 +467,10 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("taskrun_store.backend %q is not recognised; use \"memory\" or \"sqlite\"", c.TaskRunStore.Backend)
 	}
-	if c.TaskRunStore.Backend == "sqlite" && c.TaskRunStore.SQLite.Path != "" {
+	if c.MergeRelease.Enabled && c.TaskRunStore.Backend == "memory" {
+		return fmt.Errorf("merge_release requires a durable taskrun store")
+	}
+	if (c.TaskRunStore.Backend == "sqlite" || c.MergeRelease.Enabled) && c.TaskRunStore.SQLite.Path != "" {
 		if !filepath.IsAbs(c.TaskRunStore.SQLite.Path) {
 			return fmt.Errorf("taskrun_store.sqlite.path must be an absolute path, got %q", c.TaskRunStore.SQLite.Path)
 		}

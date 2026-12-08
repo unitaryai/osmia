@@ -152,7 +152,7 @@ func TestRestoreReviewTracking_SurvivesRestart(t *testing.T) {
 	require.NoError(t, store.Save(ctx, succeeded("tr-t1", mr256, time.Now().Add(-20*time.Minute))))
 
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(),
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(),
 		WithTaskRunStore(store),
 		WithReviewPoller(poller),
 	)
@@ -177,7 +177,7 @@ func TestRestoreReviewTracking_SkipsRunsWithoutTicket(t *testing.T) {
 	require.NoError(t, store.Save(ctx, reviewRun))
 
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(),
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(),
 		WithTaskRunStore(store),
 		WithReviewPoller(poller),
 	)
@@ -193,7 +193,7 @@ func TestRestoreReviewTracking_SkipsRunsWithoutTicket(t *testing.T) {
 // its MR was then never registered at all.
 func TestRegisterForReview_FallsBackToTaskRun(t *testing.T) {
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(), WithReviewPoller(poller))
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(), WithReviewPoller(poller))
 
 	tr := succeeded("tr-t1", mr256, time.Now())
 	tr.TicketTitle = "UC2: fail a policy"

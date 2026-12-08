@@ -88,14 +88,20 @@ type ghObject struct {
 
 // ghPR is the subset of the GitHub pull request response we parse.
 type ghPR struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	HTMLURL string `json:"html_url"`
-	State   string `json:"state"`
-	Merged  bool   `json:"merged"`
-	Head    ghHead `json:"head"`
-	Base    ghHead `json:"base"`
+	Number   int    `json:"number"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	HTMLURL  string `json:"html_url"`
+	State    string `json:"state"`
+	Merged   bool   `json:"merged"`
+	MergeSHA string `json:"merge_commit_sha"`
+	Head     ghHead `json:"head"`
+	Base     ghHead `json:"base"`
+	User     struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	CreatedAt time.Time `json:"created_at"`
+	MergedAt  time.Time `json:"merged_at"`
 }
 
 // ghHead is the head/base branch info from a PR response.
@@ -103,6 +109,7 @@ type ghHead struct {
 	Ref  string `json:"ref"`
 	SHA  string `json:"sha"`
 	Repo struct {
+		ID      int64  `json:"id"`
 		HTMLURL string `json:"html_url"`
 	} `json:"repo"`
 }
@@ -181,11 +188,11 @@ func (b *GitHubSCMBackend) CreatePullRequest(ctx context.Context, input scm.Crea
 func (b *GitHubSCMBackend) GetPullRequestStatus(ctx context.Context, prURL string) (*scm.PullRequest, error) {
 	owner, repo, number, err := parsePRURL(prURL)
 	if err != nil {
-		return nil, fmt.Errorf("parsing pull request URL: %w", err)
+		return nil, fmt.Errorf("%w: %w", scm.ErrInvalidPullRequestURL, err)
 	}
 
-	url := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", b.baseURL, owner, repo, number)
-	body, err := b.doGet(ctx, url)
+	apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", b.baseURL, owner, repo, number)
+	body, err := b.doGet(ctx, apiURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetching pull request: %w", err)
 	}
@@ -203,6 +210,9 @@ func (b *GitHubSCMBackend) GetPullRequestStatus(ctx context.Context, prURL strin
 func (b *GitHubSCMBackend) Name() string {
 	return backendName
 }
+
+// BaseURL returns the configured API URL.
+func (b *GitHubSCMBackend) BaseURL() string { return b.baseURL }
 
 // InterfaceVersion returns the SCM interface version implemented.
 func (b *GitHubSCMBackend) InterfaceVersion() int {
@@ -424,20 +434,28 @@ func (b *GitHubSCMBackend) GetDiff(ctx context.Context, repoURL string, baseBran
 // prFromGH converts a GitHub PR response to the scm.PullRequest type.
 func prFromGH(pr ghPR) *scm.PullRequest {
 	state := pr.State
+	var mergeSHA string
 	if pr.Merged {
 		state = "merged"
+		mergeSHA = pr.MergeSHA
 	}
 	return &scm.PullRequest{
-		ID:            strconv.Itoa(pr.Number),
-		Number:        pr.Number,
-		Title:         pr.Title,
-		Description:   pr.Body,
-		URL:           pr.HTMLURL,
-		BranchName:    pr.Head.Ref,
-		HeadSHA:       pr.Head.SHA,
-		SourceRepoURL: pr.Head.Repo.HTMLURL,
-		BaseBranch:    pr.Base.Ref,
-		State:         state,
+		ID:              strconv.Itoa(pr.Number),
+		Number:          pr.Number,
+		Title:           pr.Title,
+		Description:     pr.Body,
+		URL:             pr.HTMLURL,
+		BranchName:      pr.Head.Ref,
+		BaseBranch:      pr.Base.Ref,
+		State:           state,
+		MergeSHA:        mergeSHA,
+		ProjectID:       pr.Base.Repo.ID,
+		SourceProjectID: pr.Head.Repo.ID,
+		Author:          pr.User.Login,
+		CreatedAt:       pr.CreatedAt,
+		MergedAt:        pr.MergedAt,
+		HeadSHA:         pr.Head.SHA,
+		SourceRepoURL:   pr.Head.Repo.HTMLURL,
 	}
 }
 
@@ -523,7 +541,7 @@ func (b *GitHubSCMBackend) doGetResponse(ctx context.Context, url string) (*http
 
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, &scm.HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
 	ct := resp.Header.Get("Content-Type")

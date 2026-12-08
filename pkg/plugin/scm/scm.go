@@ -37,15 +37,21 @@ type PullRequest struct {
 	// SourceRepoURL is the SCM-reported repository that owns BranchName.
 	SourceRepoURL string `json:"source_repo_url,omitempty"`
 	// HeadSHA is the current commit on the source branch.
-	HeadSHA     string `json:"head_sha,omitempty"`
-	ID          string `json:"id"`
-	Number      int    `json:"number"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	URL         string `json:"url"`
-	BranchName  string `json:"branch_name"`
-	BaseBranch  string `json:"base_branch"`
-	State       string `json:"state"` // "open", "closed", "merged"
+	HeadSHA         string    `json:"head_sha,omitempty"`
+	ID              string    `json:"id"`
+	Number          int       `json:"number"`
+	Title           string    `json:"title"`
+	Description     string    `json:"description"`
+	URL             string    `json:"url"`
+	BranchName      string    `json:"branch_name"`
+	BaseBranch      string    `json:"base_branch"`
+	State           string    `json:"state"` // "open", "closed", "merged"
+	MergeSHA        string    `json:"merge_sha,omitempty"`
+	ProjectID       int64     `json:"project_id,omitempty"`
+	SourceProjectID int64     `json:"source_project_id,omitempty"`
+	Author          string    `json:"author,omitempty"`
+	CreatedAt       time.Time `json:"created_at,omitempty"`
+	MergedAt        time.Time `json:"merged_at,omitempty"`
 }
 
 // CreatePullRequestInput contains the parameters for creating a new

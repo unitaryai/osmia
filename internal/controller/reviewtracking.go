@@ -25,10 +25,15 @@ const reviewRestoreWindow = 30 * 24 * time.Hour
 // exactly what a controller restart during a running job produces: that job's
 // PR was then never watched.
 func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
-	if tr.Shadow || r.reviewPoller == nil || prURL == "" {
+	if r.config.Shadow || tr.Shadow || r.reviewPoller == nil || prURL == "" || !r.hasTicketLifecycle(tr) {
 		return
 	}
+	if r.config.ReviewResponse.Enabled {
+		r.registerReviewComments(tr, prURL)
+	}
+}
 
+func (r *Reconciler) registerReviewComments(tr *taskrun.TaskRun, prURL string) {
 	title, description, repoURL := tr.TicketTitle, tr.TicketDescription, tr.RepoURL
 
 	cached, ok := r.cachedTicketForRun(tr)
@@ -50,49 +55,70 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 // TaskRun store does persist which PR each task opened, so the list is
 // rebuilt from it. With the in-memory store this finds nothing, which is
 // correct: there is nothing to restore from.
-func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
+func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 	if r.config.Shadow || r.reviewPoller == nil || r.taskRunStore == nil {
-		return
+		return true
 	}
 
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		r.logger.WarnContext(ctx, "could not restore review monitoring; PRs opened before this restart will not be followed up",
+		r.logger.WarnContext(ctx, "could not restore pull request monitoring; will try again",
 			"error", err,
 		)
+		return false
+	}
+
+	restoredAll := true
+	if r.config.ReviewResponse.Enabled {
+		for _, tr := range runs {
+			if !tr.Shadow && tr.State != taskrun.StateQueued {
+				r.queueReviewBudgetNotice(tr)
+			}
+		}
+
+		// Only a run with a ticket lifecycle is watched for review comments. A
+		// review task's run reports whatever its agent writes, which may name
+		// a PR, and following that PR up would act on the request ID as if it
+		// were a ticket.
+		watched := make([]*taskrun.TaskRun, 0, len(runs))
+		for _, tr := range runs {
+			if r.hasTicketLifecycle(tr) {
+				watched = append(watched, tr)
+			}
+		}
+		restored := reviewTrackingFromTaskRuns(watched, time.Now())
+		for _, pr := range restored {
+			ids, err := r.taskRunStore.DeclinedReviewComments(ctx, pr.PRURL)
+			if err != nil {
+				r.logger.WarnContext(ctx, "could not restore declined review comments", "pr_url", pr.PRURL, "error", err)
+				restoredAll = false
+				continue
+			}
+			pr.ProcessedIDs = append(pr.ProcessedIDs, ids...)
+			r.reviewPoller.Restore(pr)
+		}
+		r.logger.InfoContext(ctx, "restored review monitoring from persisted task runs", "prs", len(restored))
+	}
+
+	if r.config.MergeRelease.Enabled {
+		for _, tr := range runs {
+			r.registerForMergeRelease(tr)
+		}
+	}
+	return restoredAll
+}
+
+func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
+	if r.config.Shadow || tr.Shadow || r.reviewPoller == nil || !r.config.MergeRelease.Enabled || tr.MergeReleaseWatch != taskrun.MergeReleasePending ||
+		tr.State != taskrun.StateSucceeded || tr.VerifiedMergeRequest == nil || tr.VerifiedMergeRequest.Instance == "" || tr.ObservedMerge != nil {
 		return
 	}
-
-	for _, tr := range runs {
-		if tr.State != taskrun.StateQueued {
-			r.queueReviewBudgetNotice(tr)
-		}
+	if tr.AttemptFinishedAt == nil || tr.AttemptFinishedAt.IsZero() {
+		r.logger.Warn("merge release watch has no agent termination time", "task_run_id", tr.ID)
+		return
 	}
-
-	// Only a run with a ticket lifecycle is watched for review comments. A
-	// review task's run reports whatever its agent writes, which may name
-	// a PR, and following that PR up would act on the request ID as if it
-	// were a ticket.
-	watched := make([]*taskrun.TaskRun, 0, len(runs))
-	for _, tr := range runs {
-		if r.hasTicketLifecycle(tr) {
-			watched = append(watched, tr)
-		}
-	}
-	restored := reviewTrackingFromTaskRuns(watched, time.Now())
-	for _, pr := range restored {
-		ids, err := r.taskRunStore.DeclinedReviewComments(ctx, pr.PRURL)
-		if err != nil {
-			r.logger.WarnContext(ctx, "could not restore declined review comments", "pr_url", pr.PRURL, "error", err)
-			continue
-		}
-		pr.ProcessedIDs = append(pr.ProcessedIDs, ids...)
-		r.reviewPoller.Restore(pr)
-	}
-
-	r.logger.InfoContext(ctx, "restored review monitoring from persisted task runs",
-		"prs", len(restored),
-	)
+	prURL := tr.VerifiedMergeRequest.URL
+	r.reviewPoller.WatchMerge(prURL, tr.ID, repoURLFromPRURL(prURL))
 }
 
 // reviewTrackingFromTaskRuns works out which PRs to resume watching from the
@@ -123,7 +149,8 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 			}
 			continue
 		}
-		if tr.State != taskrun.StateSucceeded || tr.Result == nil || tr.Result.MergeRequestURL == "" {
+		if tr.State != taskrun.StateSucceeded || tr.Result == nil || tr.Result.MergeRequestURL == "" ||
+			tr.MergeRelease != nil || tr.MergeReleaseWatch == taskrun.MergeReleaseClosed {
 			continue
 		}
 		if now.Sub(tr.UpdatedAt) > reviewRestoreWindow {
@@ -180,9 +207,9 @@ func repoURLFromPRURL(prURL string) string {
 	path := u.Path
 	switch {
 	case strings.Contains(path, "/-/merge_requests/"):
-		path = path[:strings.Index(path, "/-/merge_requests/")]
+		path = path[:strings.LastIndex(path, "/-/merge_requests/")]
 	case strings.Contains(path, "/pull/"):
-		path = path[:strings.Index(path, "/pull/")]
+		path = path[:strings.LastIndex(path, "/pull/")]
 	default:
 		return prURL
 	}

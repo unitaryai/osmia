@@ -47,7 +47,9 @@ func TestReviewFollowUpKeepsOriginalProfileLabelsAfterRecovery(t *testing.T) {
 	}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
 	eng := &recordingEngine{name: "claude-code"}
-	recovered := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
+	cfg := testConfig()
+	cfg.ReviewResponse.Enabled = true
+	recovered := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
 		WithEngine(eng), WithJobBuilder(&mockJobBuilder{}), WithSCMBackend(backend),
 		WithK8sClient(fake.NewSimpleClientset()))
 	defer recovered.stopEarly()

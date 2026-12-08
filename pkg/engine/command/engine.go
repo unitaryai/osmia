@@ -59,18 +59,18 @@ func (c Config) Validate() error {
 	if !validImageReference(c.Image) {
 		return fmt.Errorf("image must be a valid container image reference")
 	}
-	if err := validateArgv("command", c.Command); err != nil {
+	if err := ValidateArgv("command", c.Command); err != nil {
 		return err
 	}
 	if c.ShadowCommand != nil {
-		if err := validateArgv("shadow_command", c.ShadowCommand); err != nil {
+		if err := ValidateArgv("shadow_command", c.ShadowCommand); err != nil {
 			return err
 		}
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	reserved := append(engine.TaskEnvironmentKeys(), ShadowEnv)
+	reserved := append(engine.TaskEnvironmentKeys(), ShadowEnv, MergeRequestURLEnv, MergeSHAEnv)
 	reserved = append(reserved, slices.Sorted(maps.Keys(followUpEnvironment(engine.Task{})))...)
 	for _, name := range reserved {
 		if _, exists := c.Env[name]; exists {
@@ -133,7 +133,7 @@ func validateSidecar(sidecar engine.Sidecar, volumes map[string]struct{}) error 
 		}
 	}
 	if len(sidecar.Command) > 0 {
-		if err := validateArgv("command", sidecar.Command); err != nil {
+		if err := ValidateArgv("command", sidecar.Command); err != nil {
 			return err
 		}
 	}
@@ -148,7 +148,15 @@ func validateSidecar(sidecar engine.Sidecar, volumes map[string]struct{}) error 
 	return nil
 }
 
-func validateArgv(field string, argv []string) error {
+const (
+	// MergeRequestURLEnv identifies the merged request for a release.
+	MergeRequestURLEnv = "OSMIA_MERGE_REQUEST_URL"
+	// MergeSHAEnv identifies the commit to release.
+	MergeSHAEnv = "OSMIA_MERGE_SHA"
+)
+
+// ValidateArgv requires an executable and arguments that can be passed to it.
+func ValidateArgv(field string, argv []string) error {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		return fmt.Errorf("%s must contain an executable", field)
 	}

@@ -68,6 +68,22 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	}
 
 	counts := r.adoptRunningJobs(ctx, runs)
+	for _, run := range runs {
+		if r.config.Shadow || run.Shadow {
+			continue
+		}
+		if run.MergeRelease != nil {
+			if run.IsTerminal() && run.CommentPending == "" && !run.MergeRelease.JobFinalizerPending {
+				continue
+			}
+			if err := r.restoreMergeRelease(ctx, run); err != nil {
+				r.logger.ErrorContext(ctx, "recovering merge release", "task_run_id", run.ID, "error", err)
+				counts.failed++
+			}
+		} else if run.CommentPending != "" {
+			r.deliverMergeReleaseComment(ctx, run)
+		}
+	}
 
 	r.logger.InfoContext(ctx, "restored running jobs from persisted task runs",
 		"restored", counts.restored,
@@ -117,6 +133,9 @@ func (r *Reconciler) liveJobDrained(ctx context.Context, jobName string) bool {
 func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskRun) jobRecoveryCounts {
 	var counts jobRecoveryCounts
 	for _, tr := range runningTaskRunsToRestore(runs) {
+		if tr.MergeRelease != nil || tr.MergeVerificationURL != "" {
+			continue
+		}
 		if r.config.Shadow && !tr.Shadow {
 			continue
 		}
@@ -207,10 +226,6 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		}
 
 		if r.adoptTaskRun(tr) {
-			// The gauge starts at zero in a new process; the adopted Job is
-			// decremented when it finishes, like any other.
-			metrics.ActiveJobs.Inc()
-			r.startStreamReader(ctx, tr)
 			counts.restored++
 		}
 	}
@@ -253,6 +268,10 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if _, tracked := r.taskRuns[tr.IdempotencyKey]; tracked {
 		return false
 	}
+	if tr.MergeRelease != nil || tr.MergeVerificationURL != "" {
+		snapshot := *tr
+		tr = &snapshot
+	}
 	r.trackRun(tr.IdempotencyKey, tr)
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
@@ -269,6 +288,12 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 			RepoURL:     tr.RepoURL,
 			ExternalURL: tr.TicketURL,
 			Labels:      slices.Clone(tr.TicketLabels),
+		}
+	}
+	metrics.ActiveJobs.Inc()
+	if tr.MergeVerificationURL == "" {
+		if format, ok := r.streamFormatFor(tr.CurrentEngine); ok {
+			r.startStreamReaderLocked(tr, format)
 		}
 	}
 	return true
@@ -297,6 +322,9 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 }
 
 func recoveryJobName(tr *taskrun.TaskRun) string {
+	if tr.State == taskrun.StateLaunching && tr.MergeRelease != nil {
+		return tr.JobName
+	}
 	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
 		return tr.PendingJobName
 	}

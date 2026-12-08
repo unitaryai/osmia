@@ -62,6 +62,66 @@ func TestShortcutBackend_ReadyTicketDeadline(t *testing.T) {
 	assert.False(t, deadline.After(finished.Add(10*time.Second)))
 }
 
+func TestShortcutBackend_ReadyTicketRejectsDifferentStory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"id":43,"workflow_state_id":500}`)
+	}))
+	defer server.Close()
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(server.URL))
+
+	ticket, err := backend.ReadyTicket(t.Context(), 42)
+
+	require.Error(t, err)
+	assert.Nil(t, ticket)
+}
+
+func TestVisitReadyTicketsKeepsFirstPageAfterContinuationTimeout(t *testing.T) {
+	var requests int
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		_, bounded := r.Context().Deadline()
+		assert.True(t, bounded, "each search page needs a request deadline")
+		if r.URL.Query().Get("cursor") == "second" {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"data":[{"id":42,"workflow_state_id":500}],"next":"?cursor=second"}`,
+		))}, nil
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithHTTPClient(client))
+	var visited []string
+	require.NoError(t, backend.VisitReadyTickets(t.Context(), func(ticket ticketing.Ticket) bool {
+		visited = append(visited, ticket.ID)
+		return true
+	}))
+	assert.Equal(t, []string{"42"}, visited)
+	assert.Equal(t, 2, requests)
+}
+
+func TestWorkspaceIDRetriesAfterTimeoutAndCachesSuccess(t *testing.T) {
+	var requests int
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		requests++
+		_, bounded := r.Context().Deadline()
+		assert.True(t, bounded, "workspace lookup needs a request deadline")
+		if requests == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"workspace2":{"id":"workspace-42"}}`,
+		))}, nil
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithHTTPClient(client))
+	_, err := backend.WorkspaceID(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	for range 2 {
+		id, err := backend.WorkspaceID(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "workspace-42", id)
+	}
+	assert.Equal(t, 2, requests)
+}
+
 // --- Init: workflow state resolution ---
 
 // workflowsHandler returns an httptest handler that serves a fixed set of
@@ -573,6 +633,18 @@ func TestShortcutBackend_PollReadyTickets_RepoURLFromExternalLinks(t *testing.T)
 		},
 	}
 
+	for i, link := range []string{
+		"https://gitlab.com/org/repo.git%2Egit/-/merge_requests/12",
+		"http://github.com/owner/repo/pull/7",
+		"https://example-user@github.com/owner/repo",
+		"https://github.com/owner/repo/%2e%2E/other",
+		"https://github.com/owner/repo/pull%2f7",
+		"https://github.com/owner/repo/pull%5C7",
+		"https://github.com/owner/repo//pull/7",
+	} {
+		stories = append(stories, scStory{ID: 12 + i, WorkflowStateID: 500, ExternalLinks: []string{link}})
+	}
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(searchResponse{Data: stories})
@@ -587,9 +659,11 @@ func TestShortcutBackend_PollReadyTickets_RepoURLFromExternalLinks(t *testing.T)
 
 	tickets, err := b.PollReadyTickets(context.Background())
 	require.NoError(t, err)
-	require.Len(t, tickets, 2)
+	require.Len(t, tickets, len(stories))
 	assert.Equal(t, "https://gitlab.com/org/repo", tickets[0].RepoURL)
-	assert.Empty(t, tickets[1].RepoURL)
+	for i, ticket := range tickets[1:] {
+		assert.Empty(t, ticket.RepoURL, "story %d", stories[i+1].ID)
+	}
 }
 
 func TestRepoURLFromLinks(t *testing.T) {
@@ -620,7 +694,7 @@ func TestRepoURLFromLinks(t *testing.T) {
 		{name: "query and fragment dropped", links: []string{"https://gitlab.com/org/repo?tab=readme#top"}, want: "https://gitlab.com/org/repo"},
 		{name: "host alone is not a repository", links: []string{"https://github.com/owner"}, want: ""},
 		{name: "gitlab group without project is not a repository", links: []string{"https://gitlab.com/org"}, want: ""},
-		{name: "non-http scheme ignored", links: []string{"ssh://gitlab.com/org/repo"}, want: ""},
+		{name: "non-HTTPS scheme ignored", links: []string{"ssh://gitlab.com/org/repo"}},
 		{
 			name:  "github settings page before repository",
 			links: []string{"https://github.com/settings/apps/new", "https://github.com/owner/repo"},

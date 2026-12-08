@@ -232,10 +232,14 @@ func (e *AiderEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("If an .aider.conf.yml file is present, it will be used for Aider configuration.\n\n")
 
 	b.WriteString("## Instructions\n\n")
+	if task.Shadow {
+		b.WriteString(engine.ShadowInstructions)
+		b.WriteString("\n")
+	}
 	if mode == engine.ModeReadOnly {
 		b.WriteString(engine.ReadOnlyInstructions(task))
 		b.WriteString("\n")
-	} else {
+	} else if !task.Shadow {
 		b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
 		b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
 	}

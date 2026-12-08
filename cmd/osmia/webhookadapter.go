@@ -32,7 +32,7 @@ func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, 
 	)
 	var firstErr error
 	for i := range tickets {
-		err := a.reconciler.AdmitTicket(ctx, tickets[i])
+		err := a.reconciler.AdmitWebhookTicket(ctx, source, tickets[i])
 		if errors.Is(err, webhook.ErrTicketsAtCapacity) || errors.Is(err, webhook.ErrTicketsNotReady) {
 			return err
 		}

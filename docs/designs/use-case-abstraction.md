@@ -387,17 +387,18 @@ a task-profile-level flag can override both for a specific task type.
 Default is off everywhere. This mirrors the existing per-flow override
 pattern already used for `IncidentTriage.Engine` and
 `IncidentTriage.AppendSystemPrompt` (`internal/config/config.go:188-225`).
+The controller refuses to start in shadow mode if `notifications.channels`
+contains any entries.
 
 **Four enforcement layers**, from strongest to weakest:
 
 1. **Controller-enforced result-handler suppression (hard).** When
    `TaskRun.Shadow` is true, the `Definition.Results` dispatch in section 6
-   is bypassed entirely in favour of a shadow-only handler that logs the
-   would-be action and posts to a dedicated shadow-feedback channel
-   instead of calling `ticketing.MarkComplete`/`MarkFailed`, posting a
-   real Slack completion message, or registering an MR with the review
-   poller. This layer also suppresses `recordTaskOutcome` and
-   `extractMemory` (`controller.go:1073`, `controller.go:1093`), because
+   is bypassed in favour of a shadow-only handler that logs the would-be
+   action and records the result on the TaskRun. It skips ticketing writes,
+   notifications and review poller registration. This layer also suppresses
+   `recordTaskOutcome` and `extractMemory` (`controller.go:1073`,
+   `controller.go:1093`), because
    shadow runs should not influence engine calibration or episodic memory
    built from real production outcomes.
 2. **Prompt preamble plus `ProposedActions` (soft).** The prompt gains a
@@ -450,12 +451,10 @@ label `osmia.io/shadow: "true"`, and a new Prometheus counter
 `osmia_shadow_task_runs_total` (labelled by use case and outcome) give
 operators a way to find and count shadow runs distinctly from real ones.
 
-**Feedback loop, v1 scope.** For the first version, feedback from shadow
-runs is a structured post to a dedicated shadow-feedback channel (what the
-agent proposed, whether it succeeded, cost, duration), for a human to read
-and compare against expectations. Automated comparison against a golden
-set, or promotion of a shadow use case to live status, is out of scope for
-v1 and is not designed here.
+**Feedback loop, v1 scope.** Operators can inspect the TaskRun result and
+controller logs to compare shadow runs against expectations. Automated
+comparison against a golden set, or promotion of a shadow use case to live
+status, is out of scope for v1.
 
 ## 8. Migration and sequencing
 

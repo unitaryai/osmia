@@ -6,6 +6,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 
 | Section | Purpose |
 |---|---|
+| `shadow` | Run agents on real tickets without updating the ticketing system (default: `false`) |
 | `ticketing` | Where tasks come from (GitHub Issues, GitLab Issues, Jira via plugin) |
 | `engines` | Which execution engines are available and which is the default |
 | `notifications` | Where status updates are sent (Slack, Microsoft Teams via plugin) |
@@ -40,6 +41,30 @@ For the full set of fields and their defaults, see `charts/osmia/values.yaml` an
 ## Ticketing
 
 The ticketing backend is the primary input source. The controller polls it every reconciliation cycle (default: 30 seconds).
+
+### Shadow mode
+
+```yaml
+shadow: true
+taskrun_store:
+  backend: sqlite
+  sqlite:
+    path: /data/taskruns.db
+```
+
+Shadow mode reads real tickets through polling and webhooks. The controller logs skipped ticketing writes and only recovers shadow Jobs while shadow mode is enabled. Review monitoring and follow-ups are disabled, including for PRs and MRs opened before the switch to shadow mode. Shadow runs skip approval holds, code review, PR/MR monitoring and competitive execution. Shadow mode requires incident triage intake to be disabled.
+
+When switching to shadow mode, the controller waits for live Jobs recorded in its task-run store to finish or be removed before admitting new shadow work.
+
+The controller refuses to start in shadow mode when any notifier is configured. Remove all entries from `notifications.channels` before enabling shadow mode.
+
+The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Prompt-driven engines in shadow mode support public repositories only. Use a public HTTP(S) clone URL. Shadow mode refuses non-model secret references for prompt-driven engines. SSH clone URLs containing a username and scp-style clone URLs fail repository URL validation. Shadow sandbox jobs receive only filtered model secret references.
+
+Keep the SQLite database on a persistent volume so shadow runs are deduplicated across restarts. For Helm, set `config.shadow: true`, configure SQLite under `config.taskrun_store` and enable `persistence.enabled`. Shortcut polling and native webhooks deduplicate stories within the configured token’s workspace. Native webhooks accept a story ID and re-check the current story against the polling filters for excluded labels, owner and trigger state. Tickets rejected before reservation can run once corrected.
+
+The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run.
+
+To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Any `secret_key_refs` must point to read-only credentials in a Secret the controller does not use and must use environment names outside the SCM and Slack credential prefixes. The sandbox backend accepts only model secret references in shadow mode.
 
 ### GitHub Issues
 
@@ -236,18 +261,100 @@ engines:
     command: ["/usr/local/bin/repo-check", "check"]
     env:
       CHECK_MODE: strict
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+      https://gitlab.example.com/team/second-repo: second-repo-auth
     secret_key_refs:
-      TOOL_TOKEN:
-        secret_name: repo-check-auth
+      GITLAB_TOKEN:
+        per_repository: true
         key: token
     active_deadline_seconds: 600
 ```
 
 `image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TASK_RUN_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. Optional `resource_requests` and `resource_limits` take Kubernetes `cpu` and `memory` quantities. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
 
+Set `secret_name` on a reference to use a fixed Secret. For a repository-scoped
+reference, set `per_repository: true`, omit `secret_name`, and configure
+`repository_secrets` with Kubernetes Secret names keyed by HTTPS repository URL.
+Use an ASCII host and omit userinfo, queries, fragments, dot segments and empty
+path segments. Osmia lowercases the host, removes an optional trailing slash and
+`.git` suffix, and preserves explicit ports and path case. It uses the same
+normalised URL for Secret lookup and `OSMIA_REPO_URL`. An invalid or unmapped
+repository fails the TaskRun before a Job is created.
+
+Any `per_repository` reference, including a sidecar reference, requires
+`competitive_execution.enabled: false`.
+
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 
 See the [command result format](../plugins/engines.md#command).
+
+#### Command engine sidecars
+
+Sidecars require `execution.backend: job`, a Kubernetes API server on version
+1.29 or later, and eligible worker nodes on version 1.29 or later with native
+sidecars enabled (the `SidecarContainers` feature gate where available). The
+controller checks the API server version at startup. Installations without
+sidecars still support Kubernetes 1.28.
+
+!!! warning "Worker node version"
+    The start-up check covers the API server only. Version skew allows a 1.28
+    worker node under a 1.29 API server, and such a node ignores
+    `restartPolicy: Always` on init containers: the sidecar then runs as a
+    plain init container, blocks the agent from starting, and the pod hangs
+    until its deadline. Keep every node that can run agent pods on 1.29 or
+    later.
+
+!!! warning "AWS role"
+    Every container in the pod, sidecars included, receives the pod's IRSA
+    role; `automountServiceAccountToken: false` does not stop the EKS webhook
+    injecting it. Either give the pod role nothing a sidecar must not have, or
+    exclude the sidecar with the `eks.amazonaws.com/skip-containers` pod
+    annotation through `execution.pod_annotations`.
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/driver:v1
+    command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
+    secret_key_refs:
+      DRIVER_TOKEN: {secret_name: driver-auth, key: token}
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+    volumes:
+      - {name: session-socket, mount_path: /run/session}
+    sidecars:
+      - name: session
+        image: registry.example.com/tools/session:v1
+        command:
+          - /bin/sh
+          - -ec
+          - |
+            umask 0007
+            exec /usr/local/bin/session --socket /run/session/session.sock
+        run_as_user: 10001
+        run_as_group: 10000
+        secret_key_refs:
+          GITLAB_TOKEN: {per_repository: true, key: token}
+        volume_mounts:
+          - {name: session-socket, mount_path: /run/session}
+```
+
+The driver's UID and the pod's `fsGroup` are both 10000. The session creates
+a group-writable socket owned by GID 10000. The driver should wait until it can connect.
+
+Volumes default to `emptyDir`. Set `configmap_name` for a read-only ConfigMap.
+Omit a volume's `mount_path` to mount it only through sidecar `volume_mounts`.
+Sidecar mounts can set `read_only: true`. The sandbox backend supports only
+mounted `emptyDir` command volumes.
+
+Each sidecar needs a unique name and positive `run_as_user`. It can set
+`run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit `image`
+to use the driver image. Environment variables and `secret_key_refs` apply to
+the declaring container. Sidecar refs with `per_repository: true` use the
+command engine's `repository_secrets` map. Pods with sidecars disable the
+default Kubernetes service account token mount. Containers share the pod network
+and any IAM role available through IRSA or EKS Pod Identity.
 
 ### Engine image updates
 
@@ -309,12 +416,14 @@ Every model is required because Claude Code's own defaults on Bedrock are
 cross-region inference profiles, which would send calls outside the region
 without saying so.
 
-- **AWS identity.** Osmia does not set a service account on agent pods, so
-  they run under the `default` service account of their namespace, and sign
-  their Bedrock calls with the AWS identity bound to that account, for example
-  through IRSA or EKS Pod Identity. That identity must be allowed to invoke the
-  four models in the region. Every pod in the namespace that uses the
-  `default` service account then shares it. Osmia does not create it. IRSA
+- **AWS identity.** Agent pods sign their Bedrock calls with the AWS identity
+  bound to their service account, for example through IRSA or EKS Pod
+  Identity. That identity must be allowed to invoke the four models in the
+  region. By default agent pods run under the `default` service account of
+  their namespace, which every pod there shares; to give agents an identity of
+  their own, set `execution.service_account_name` (see
+  [Giving agents a cloud identity](#giving-agents-a-cloud-identity)). Osmia
+  does not create the account. IRSA
   works with the chart's agent network policy as it is, since it exchanges
   the pod's token with AWS STS over port 443. If you replace the default
   rules with `networkPolicy.agent.egressRules`, that list must still allow
@@ -608,6 +717,7 @@ execution:
     env_stripping: true
   pod_annotations:            # added to every agent pod (job and sandbox backends)
     karpenter.sh/do-not-disrupt: "true"
+  service_account_name: osmia-agent   # every agent pod runs as this account (job and sandbox backends)
 ```
 
 ### Keeping the autoscaler away from running work
@@ -626,6 +736,40 @@ podAnnotations:
 ```
 
 The controller tracks running agent jobs in memory, so moving it while a job is running orphans that job.
+
+### Giving agents a cloud identity
+
+Without a service account named, agent pods run as the `default` account of the namespace their jobs run in. A cloud role is attached to a service account (for example through AWS IRSA, EKS Pod Identity or GKE Workload Identity), so to give agents a role of their own, name an account for them:
+
+```yaml
+execution:
+  service_account_name: osmia-agent
+```
+
+Every agent pod on the `job` and `sandbox` backends then runs as that account. An invalid name is rejected when the config is loaded at startup. With the Helm chart, set it as `config.execution.service_account_name`.
+
+The `job` and `sandbox` backends disable Kubernetes API token automount whether or not an account is named. IRSA projects its own token into the pod, and EKS Pod Identity and GKE Workload Identity serve credentials from an agent on the node.
+
+With GKE Workload Identity and `networkPolicy.enabled: true`, allow TCP egress to the GKE metadata server through `networkPolicy.agent.extraEgressRules`. The example uses standard network policy enforcement (`169.254.169.252/32` on port `988`). For Dataplane V2, use `169.254.169.254/32` on port `80`. See [Google's GKE authentication guidance](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/authentication).
+
+```yaml
+networkPolicy:
+  enabled: true
+  agent:
+    extraEgressRules:
+      - to:
+          - ipBlock:
+              cidr: 169.254.169.252/32
+        ports:
+          - protocol: TCP
+            port: 988
+```
+
+Osmia does not create the account. Create it and attach the cloud role in the namespace where agent jobs run. On the `job` and `sandbox` backends, the controller reads the named account at startup and refuses to start if it is missing or unreadable. When `serviceAccount.create` is `true`, the Helm chart creates a `Role` and `RoleBinding` granting the controller `get` on `serviceaccounts` in the release namespace. If `serviceAccount.create` is `false`, agent jobs run in another namespace, or you deploy without Helm, grant the controller that permission in the agent jobs' namespace.
+
+When deployed with the Helm chart, the controller receives its service account name and namespace through `OSMIA_CONTROLLER_SERVICE_ACCOUNT` and `OSMIA_CONTROLLER_NAMESPACE`. On the `job` and `sandbox` backends, it refuses to start if the named agent account and the agent jobs' namespace match the controller's account and namespace. Other deployments need to set both variables for this check. If the agent account setting is unset, the check is skipped and agents use the namespace's `default` account, which the controller can also use.
+
+The `local` (Docker) backend ignores this setting.
 
 ## Webhook
 

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -112,8 +113,8 @@ func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Tick
 }
 
 // pollRepoURL runs in a background goroutine, polling the RepoURLPoller
-// for a human-provided repository URL. On success it updates the ticket
-// cache and resumes processing; on failure it marks the ticket as failed.
+// for a human-provided repository URL. On success it records the URL and
+// resumes processing; on failure it marks the ticket as failed.
 func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket ticketing.Ticket, threadRef string) {
 	url, err := r.repoURLPoller.AskForRepoURL(ctx, ticket.ID, ticket.Title, threadRef)
 	if err != nil || url == "" {
@@ -123,6 +124,11 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 		}
 		r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
 		r.failRepoURLTaskRun(ctx, taskRunID, reason)
+		return
+	}
+
+	if err := validateRepositoryURLForStorage(url); err != nil {
+		r.failRepoURLTaskRun(ctx, taskRunID, err.Error())
 		return
 	}
 
@@ -144,9 +150,16 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 		return
 	}
 
-	// Update the ticket cache with the resolved URL.
 	r.mu.Lock()
+	// Update the ticket cache with the resolved URL.
 	r.ticketCache[ticket.ID] = ticket
+	// Record the resolved URL on the run before releasing the approval gate.
+	for _, tr := range r.taskRuns {
+		if tr.ID == taskRunID {
+			tr.RepoURL = url
+			break
+		}
+	}
 	r.mu.Unlock()
 
 	// Resume processing by resolving the approval gate.
@@ -156,6 +169,22 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			"error", err,
 		)
 	}
+}
+
+// validateRepositoryURLForStorage refuses URLs whose userinfo would be a
+// credential; SSH and SCP-style addresses keep their user name.
+func validateRepositoryURLForStorage(raw string) error {
+	scheme, _, _ := strings.Cut(strings.TrimSpace(raw), ":")
+	isHTTP := strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
+	parsed, err := url.Parse(raw)
+	if err != nil && !isHTTP {
+		return nil
+	}
+	if err != nil || (parsed.User != nil && !strings.EqualFold(parsed.Scheme, "ssh")) ||
+		(isHTTP && parsed.Host == "" && strings.Contains(raw, "@")) {
+		return fmt.Errorf("repository URL is malformed or contains userinfo")
+	}
+	return nil
 }
 
 // failRepoURLTaskRun marks the ticket and the TaskRun held at the
@@ -183,7 +212,9 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason s
 	r.mu.Unlock()
 
 	if r.taskRunStore != nil {
-		r.saveTaskRunOrLog(ctx, target)
+		if err := r.saveFailedRun(ctx, target); err != nil {
+			r.logger.ErrorContext(ctx, "failed to save task run after repository URL failure", "task_run_id", target.ID, "error", err)
+		}
 	}
 	_ = r.markTicketFailed(ctx, target.TicketID, target.NotificationThreadRef, failureReason{summary: reason})
 }

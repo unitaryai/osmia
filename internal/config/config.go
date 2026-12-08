@@ -21,6 +21,7 @@ import (
 // Config is the top-level configuration for the Osmia controller,
 // loaded from osmia-config.yaml.
 type Config struct {
+	Shadow               bool                       `yaml:"shadow"`
 	Ticketing            TicketingConfig            `yaml:"ticketing"`
 	Notifications        NotificationsConfig        `yaml:"notifications"`
 	Secrets              SecretsConfig              `yaml:"secrets"`
@@ -161,6 +162,11 @@ type ExecutionConfig struct {
 	// `karpenter.sh/do-not-disrupt: "true"`; an evicted agent loses its work
 	// and its cost. Annotations Osmia sets itself take precedence over these.
 	PodAnnotations map[string]string `yaml:"pod_annotations,omitempty"`
+	// ServiceAccountName is the service account every agent job's pod runs
+	// as, so that a cloud role can be bound to agents alone. The account must
+	// already exist in the namespace the jobs run in. Empty leaves the pod on
+	// the namespace's default account.
+	ServiceAccountName string `yaml:"service_account_name,omitempty"`
 }
 
 // SandboxConfig holds settings for gVisor-based sandboxed execution.
@@ -359,6 +365,49 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
+// UnmarshalYAML restricts shadow commands and repository-scoped refs to the command engine.
+func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
+	type fields EnginesConfig
+	if err := value.Decode((*fields)(e)); err != nil {
+		return err
+	}
+
+	var blocks map[string]yaml.Node
+	if err := value.Decode(&blocks); err != nil {
+		return err
+	}
+	if _, exists := blocks["shadow_command"]; exists {
+		return fmt.Errorf("shadow_command is only supported under engines.command")
+	}
+	type secretRefs struct {
+		SecretKeyRefs map[string]engine.SecretKeyRef `yaml:"secret_key_refs"`
+	}
+	for name, block := range blocks {
+		if name == command.Name || (block.Kind != yaml.MappingNode && block.Kind != yaml.AliasNode) {
+			continue
+		}
+		var settings struct {
+			secretRefs `yaml:",inline"`
+			Sidecars   []secretRefs         `yaml:"sidecars"`
+			Other      map[string]yaml.Node `yaml:",inline"`
+		}
+		if err := block.Decode(&settings); err != nil {
+			return fmt.Errorf("engines.%s: %w", name, err)
+		}
+		if _, exists := settings.Other["shadow_command"]; exists {
+			return fmt.Errorf("shadow_command is only supported under engines.command")
+		}
+		for _, container := range append(settings.Sidecars, settings.secretRefs) {
+			for _, ref := range container.SecretKeyRefs {
+				if ref.PerRepository {
+					return fmt.Errorf("engines.%s: per_repository is only supported by the command engine", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // DefaultChain returns the configured engines in their attempt order.
 func (e EnginesConfig) DefaultChain() []string {
 	first := e.Default
@@ -377,10 +426,6 @@ func PromptEngineChain(names []string, available func(string) bool) []string {
 		}
 	}
 	return eligible
-}
-
-func (e EnginesConfig) enablesPromptEngine(name string) bool {
-	return e.configuredPromptEngine(name) != nil
 }
 
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {

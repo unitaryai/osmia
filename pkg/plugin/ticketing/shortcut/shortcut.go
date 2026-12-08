@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
@@ -26,6 +27,7 @@ import (
 const (
 	defaultBaseURL = "https://api.app.shortcut.com/api/v3"
 	backendName    = "shortcut"
+	requestTimeout = 10 * time.Second
 )
 
 // Compile-time check that ShortcutBackend implements ticketing.Backend.
@@ -90,6 +92,8 @@ type WorkflowMapping struct {
 // ShortcutBackend implements ticketing.Backend by talking to the Shortcut
 // REST API.
 type ShortcutBackend struct {
+	workspaceMu             sync.Mutex
+	workspaceID             string
 	token                   string
 	baseURL                 string
 	httpClient              *http.Client
@@ -495,29 +499,7 @@ func memberID(members []scMember, name string, allowID bool) string {
 // searchResponse is the wrapper returned by the Shortcut search API.
 type searchResponse struct {
 	Data []scStory `json:"data"`
-}
-
-// pollQuery executes a single Shortcut search query and returns the raw stories
-// from the response. It is a helper used by PollReadyTickets.
-func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]scStory, error) {
-	query := fmt.Sprintf(`state:"%s"`, stateName)
-	if b.ownerMentionName != "" {
-		query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
-	}
-	for _, l := range b.labels {
-		query += fmt.Sprintf(` label:"%s"`, l)
-	}
-
-	body, err := b.doGet(ctx, b.baseURL+"/search/stories?query="+url.QueryEscape(query))
-	if err != nil {
-		return nil, err
-	}
-
-	var result searchResponse
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("decoding stories response: %w", err)
-	}
-	return result.Data, nil
+	Next string    `json:"next"`
 }
 
 // PollReadyTickets searches for stories matching every configured workflow
@@ -525,83 +507,167 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 // applies label filtering. If some—but not all—queries fail, the
 // failures are logged as warnings and the partial results are returned. An
 // error is returned only when every query fails.
+//
+// PollReadyTickets returns the first page of each configured trigger state.
 func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
-	if len(b.workflowMappings) == 0 && b.workflowStateName == "" && b.workflowStateID == 0 {
-		return nil, fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
+	var tickets []ticketing.Ticket
+	// Execute one query per trigger state. Tolerate individual failures but
+	// return an error if every query fails.
+	err := b.pollTickets(ctx, false, func(ticket ticketing.Ticket) bool {
+		tickets = append(tickets, ticket)
+		return true
+	})
+	return tickets, err
+}
+
+// VisitReadyTickets walks pages until the visitor returns false or results run out.
+func (b *ShortcutBackend) VisitReadyTickets(ctx context.Context, visit func(ticketing.Ticket) bool) error {
+	return b.pollTickets(ctx, true, visit)
+}
+
+func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visit func(ticketing.Ticket) bool) error {
+	states := b.triggerStates()
+	if len(states) == 0 {
+		return fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
 	}
 
+	seen := make(map[int]struct{})
+	var lastErr error
+	readPage := false
+	for _, state := range states {
+		query := fmt.Sprintf(`state:"%s"`, state)
+		if b.ownerMentionName != "" {
+			query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
+		}
+		for _, label := range b.labels {
+			query += fmt.Sprintf(` label:"%s"`, label)
+		}
+		start := b.baseURL + "/search/stories?query=" + url.QueryEscape(query)
+		stop, gotPage, err := b.visitStoryPages(ctx, start, followNext, func(story scStory) bool {
+			if _, duplicate := seen[story.ID]; duplicate {
+				return true
+			}
+			seen[story.ID] = struct{}{}
+			ticket := b.eligibleTicket(story)
+			return ticket == nil || visit(*ticket)
+		})
+		if stop {
+			return nil
+		}
+		readPage = readPage || gotPage
+		if err != nil {
+			b.logger.WarnContext(ctx, "failed to poll trigger state", "state", state, "error", err)
+			lastErr = err
+		}
+	}
+	if !readPage {
+		return fmt.Errorf("polling ready tickets: %w", lastErr)
+	}
+	return nil
+}
+
+func (b *ShortcutBackend) triggerStates() []string {
 	// Collect the state names to query. workflowMappings is always populated
 	// after Init (either directly or synthesised from the legacy fields), but we
 	// also handle the case where Init has not been called and a numeric ID was
 	// provided directly via the constructor.
-	type querySpec struct {
-		stateName string
-	}
-	var queries []querySpec
-	if len(b.workflowMappings) > 0 {
-		for _, m := range b.workflowMappings {
-			// Prefer the human-readable name; fall back to the numeric ID.
-			name := m.TriggerState
-			if name == "" {
-				name = strconv.FormatInt(m.triggerStateID, 10)
-			}
-			queries = append(queries, querySpec{stateName: name})
-		}
-	} else {
+	if len(b.workflowMappings) == 0 {
 		// Pre-Init fallback: use the raw legacy fields.
-		name := b.workflowStateName
+		switch {
+		case b.workflowStateName != "":
+			return []string{b.workflowStateName}
+		case b.workflowStateID != 0:
+			return []string{strconv.FormatInt(b.workflowStateID, 10)}
+		default:
+			return nil
+		}
+	}
+	states := make([]string, 0, len(b.workflowMappings))
+	for _, mapping := range b.workflowMappings {
+		// Prefer the human-readable name; fall back to the numeric ID.
+		name := mapping.TriggerState
 		if name == "" {
-			name = strconv.FormatInt(b.workflowStateID, 10)
+			name = strconv.FormatInt(mapping.triggerStateID, 10)
 		}
-		queries = append(queries, querySpec{stateName: name})
+		states = append(states, name)
 	}
+	return states
+}
 
-	// Execute one query per trigger state. Tolerate individual failures but
-	// return an error if every query fails.
-	seen := make(map[int]struct{})
-	var allStories []scStory
-	var lastErr error
-	failCount := 0
-
-	for _, q := range queries {
-		stories, err := b.pollQuery(ctx, q.stateName)
+func (b *ShortcutBackend) visitStoryPages(ctx context.Context, start string, followNext bool, visit func(scStory) bool) (stop, gotPage bool, err error) {
+	current, err := url.Parse(start)
+	if err != nil {
+		return false, false, err
+	}
+	seen := make(map[string]struct{})
+	for {
+		pageURL := current.String()
+		if _, repeated := seen[pageURL]; repeated {
+			return false, gotPage, fmt.Errorf("shortcut search repeated a page")
+		}
+		seen[pageURL] = struct{}{}
+		pageCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+		body, err := b.doGet(pageCtx, pageURL)
+		cancel()
 		if err != nil {
-			b.logger.Warn("failed to poll trigger state",
-				slog.String("state", q.stateName),
-				slog.String("error", err.Error()),
-			)
-			lastErr = err
-			failCount++
-			continue
+			return false, gotPage, err
 		}
-		for _, story := range stories {
-			if _, dup := seen[story.ID]; dup {
-				continue
+		var page searchResponse
+		if err := json.Unmarshal(body, &page); err != nil {
+			return false, gotPage, fmt.Errorf("decoding stories response: %w", err)
+		}
+		gotPage = true
+		for _, story := range page.Data {
+			if !visit(story) {
+				return true, true, nil
 			}
-			seen[story.ID] = struct{}{}
-			allStories = append(allStories, story)
 		}
-	}
-
-	if failCount == len(queries) {
-		return nil, fmt.Errorf("polling ready tickets: %w", lastErr)
-	}
-
-	var tickets []ticketing.Ticket
-	for _, story := range allStories {
-		if ticket := b.eligibleTicket(story); ticket != nil {
-			tickets = append(tickets, *ticket)
+		if !followNext || page.Next == "" {
+			return false, true, nil
 		}
+		next, err := current.Parse(page.Next)
+		if err != nil || next.Scheme != current.Scheme || next.Host != current.Host || next.EscapedPath() != current.EscapedPath() || next.User != nil || next.Fragment != "" {
+			return false, true, fmt.Errorf("invalid shortcut search pagination link")
+		}
+		current = next
 	}
+}
 
-	b.logger.Info("polled ready tickets", "count", len(tickets))
-	return tickets, nil
+// WorkspaceID returns the workspace of the authenticated Shortcut token.
+func (b *ShortcutBackend) WorkspaceID(ctx context.Context) (string, error) {
+	b.workspaceMu.Lock()
+	defer b.workspaceMu.Unlock()
+	if b.workspaceID != "" {
+		return b.workspaceID, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	body, err := b.doGet(ctx, b.baseURL+"/member")
+	if err != nil {
+		return "", fmt.Errorf("reading shortcut workspace: %w", err)
+	}
+	var member struct {
+		Workspace struct {
+			ID string `json:"id"`
+		} `json:"workspace2"`
+	}
+	if err := json.Unmarshal(body, &member); err != nil {
+		return "", fmt.Errorf("decoding shortcut member: %w", err)
+	}
+	if member.Workspace.ID == "" {
+		return "", fmt.Errorf("authenticated shortcut member has no workspace id")
+	}
+	b.workspaceID = member.Workspace.ID
+	return b.workspaceID, nil
 }
 
 // ReadyTicket fetches a story and returns its ticket if it is eligible for dispatch.
 // A missing or ineligible story returns a nil ticket and a nil error.
 func (b *ShortcutBackend) ReadyTicket(ctx context.Context, storyID int) (*ticketing.Ticket, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if storyID <= 0 {
+		return nil, fmt.Errorf("invalid shortcut story id")
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
 	story, err := b.fetchStory(ctx, strconv.Itoa(storyID))
@@ -611,6 +677,9 @@ func (b *ShortcutBackend) ReadyTicket(ctx context.Context, storyID int) (*ticket
 	}
 	if err != nil {
 		return nil, err
+	}
+	if story.ID != storyID {
+		return nil, fmt.Errorf("shortcut returned a different story id")
 	}
 	return b.eligibleTicket(story), nil
 }
@@ -1068,38 +1137,54 @@ var gitlabReservedRoots = map[string]struct{}{
 // the wrong repository.
 func repoURLFromLink(link string) string {
 	u, err := url.Parse(link)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || u.Scheme != "https" || u.User != nil {
 		return ""
 	}
 
-	path := strings.Trim(u.Path, "/")
+	escapedPath := u.EscapedPath()
+	if strings.Count(escapedPath, "/") != strings.Count(u.Path, "/") || strings.Contains(u.Path, "\\") {
+		return ""
+	}
+	path := strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), "/")
+	parts := strings.Split(path, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return ""
+		}
+	}
+
+	kept := len(parts)
 	switch strings.ToLower(u.Host) {
 	case "github.com":
 		// github.com/{owner}/{repo}[/pull/1, /tree/main, ...]
-		parts := strings.Split(path, "/")
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		if len(parts) < 2 {
 			return ""
 		}
 		if _, reserved := githubReservedOwners[strings.ToLower(parts[0])]; reserved {
 			return ""
 		}
-		path = parts[0] + "/" + parts[1]
+		kept = 2
 	case "gitlab.com":
 		// gitlab.com/{group}[/{subgroup}...]/{project}[/-/merge_requests/1, ...]
-		root, _, _ := strings.Cut(path, "/")
-		if _, reserved := gitlabReservedRoots[strings.ToLower(root)]; reserved {
+		if _, reserved := gitlabReservedRoots[strings.ToLower(parts[0])]; reserved {
 			return ""
 		}
-		if i := strings.Index(path, "/-/"); i >= 0 {
-			path = path[:i]
+		if i := slices.Index(parts, "-"); i >= 0 && i < len(parts)-1 {
+			kept = i
 		}
-		if !strings.Contains(path, "/") {
+		if kept < 2 {
 			return ""
 		}
 	default:
 		return ""
 	}
 
-	path = strings.TrimSuffix(path, ".git")
-	return u.Scheme + "://" + u.Host + "/" + path
+	repoName := strings.TrimSuffix(parts[kept-1], ".git")
+	if repoName == "" || repoName == "." || repoName == ".." || strings.HasSuffix(repoName, ".git") {
+		return ""
+	}
+	escapedParts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(escapedPath, "/"), "/"), "/")
+	escapedParts = escapedParts[:kept]
+	escapedParts[kept-1] = strings.TrimSuffix(escapedParts[kept-1], ".git")
+	return "https://" + u.Host + "/" + strings.Join(escapedParts, "/")
 }

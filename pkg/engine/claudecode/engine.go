@@ -573,6 +573,19 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 	}
 
 	b.WriteString("## Instructions\n\n")
+	if task.Shadow {
+		b.WriteString(engine.ShadowInstructions)
+		if mode == engine.ModeReadOnly {
+			b.WriteString("\n")
+			b.WriteString(engine.ReadOnlyInstructions(task))
+			b.WriteString("\n")
+		} else {
+			b.WriteString("Clone the repository into /workspace/repo and work there. ")
+		}
+		b.WriteString("Return the same result in your final response.\n")
+		return b.String(), nil
+	}
+
 	switch mode {
 	case engine.ModeClonePushMR:
 		writeClonePushMRInstructions(&b, task)

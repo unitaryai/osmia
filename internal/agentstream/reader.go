@@ -15,18 +15,16 @@ import (
 // StreamEvents on a channel. It is tolerant of malformed lines, logging
 // parse errors and continuing to read the stream.
 type Reader struct {
-	logger       *slog.Logger
-	translator   Translator
-	maxLineBytes int
-	finalResult  bool
+	logger           *slog.Logger
+	translator       Translator
+	maxLineBytes     int
+	finalResult      bool
+	retainResultLine bool
 }
 
 // defaultMaxLineBytes caps one stream line. Tool results often pass 64 KiB;
 // a line over the cap is skipped with a warning.
 const defaultMaxLineBytes = 1 << 20
-
-// maxLoggedLineBytes bounds how much of an unparseable line is logged.
-const maxLoggedLineBytes = 512
 
 // ReaderOption configures optional Reader behaviour.
 type ReaderOption func(*Reader)
@@ -44,6 +42,13 @@ func WithTranslator(t Translator) ReaderOption {
 func WithFinalResult() ReaderOption {
 	return func(r *Reader) {
 		r.finalResult = true
+	}
+}
+
+// WithRawResultLine controls whether the reader retains the original result line.
+func WithRawResultLine(retain bool) ReaderOption {
+	return func(r *Reader) {
+		r.retainResultLine = retain
 	}
 }
 
@@ -67,7 +72,7 @@ func NewReader(logger *slog.Logger, opts ...ReaderOption) *Reader {
 // Malformed lines are logged and skipped. The stream is closed when
 // reading completes or the context is cancelled.
 func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh chan<- *StreamEvent) error {
-	return r.readStream(ctx, stream, func(event *StreamEvent) error {
+	return r.VisitStream(ctx, stream, func(event *StreamEvent) error {
 		select {
 		case eventCh <- event:
 			return nil
@@ -77,7 +82,8 @@ func (r *Reader) ReadStream(ctx context.Context, stream io.ReadCloser, eventCh c
 	})
 }
 
-func (r *Reader) readStream(ctx context.Context, stream io.ReadCloser, sink func(*StreamEvent) error) error {
+// VisitStream reads bounded NDJSON events and visits them in stream order.
+func (r *Reader) VisitStream(ctx context.Context, stream io.ReadCloser, sink func(*StreamEvent) error) error {
 	defer func() { _ = stream.Close() }()
 
 	// bufio.Reader lets readLine skip a line over the limit and carry on.
@@ -130,19 +136,16 @@ func (r *Reader) handleLine(ctx context.Context, line []byte, emit func(*StreamE
 			r.logger.Warn("failed to parse command stream line", "line_bytes", len(line))
 			return nil
 		}
-		logged := line
-		if len(logged) > maxLoggedLineBytes {
-			logged = logged[:maxLoggedLineBytes]
-		}
-		r.logger.Warn("failed to parse agent stream line",
-			"error", err,
-			"line", string(logged),
-			"line_bytes", len(line),
-		)
+		r.logger.Warn("failed to parse agent stream line", "error", err, "line_bytes", len(line))
 		return nil
 	}
 
 	for _, ev := range events {
+		if r.retainResultLine {
+			if result, ok := ev.Parsed.(*ResultEvent); ok {
+				result.RawLine = line
+			}
+		}
 		if err := emit(ev); err != nil {
 			return err
 		}
@@ -209,7 +212,7 @@ func (r *Reader) ReadCompletedResult(
 	}
 	var result *ResultEvent
 	var cost CostEvent
-	err = r.readStream(ctx, stream, func(event *StreamEvent) error {
+	err = r.VisitStream(ctx, stream, func(event *StreamEvent) error {
 		switch parsed := event.Parsed.(type) {
 		case *ResultEvent:
 			result = parsed

@@ -3,6 +3,7 @@
 package jobbuilder
 
 import (
+	"cmp"
 	"fmt"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -38,8 +39,9 @@ const (
 
 // JobBuilder constructs Kubernetes Jobs from engine ExecutionSpecs.
 type JobBuilder struct {
-	namespace      string
-	podAnnotations map[string]string
+	namespace          string
+	podAnnotations     map[string]string
+	serviceAccountName string
 }
 
 // Option configures a JobBuilder.
@@ -50,6 +52,14 @@ type Option func(*JobBuilder)
 func WithPodAnnotations(annotations map[string]string) Option {
 	return func(b *JobBuilder) {
 		b.podAnnotations = annotations
+	}
+}
+
+// WithServiceAccountName runs every agent pod the builder creates as the
+// named service account. Empty leaves the namespace's default account.
+func WithServiceAccountName(name string) Option {
+	return func(b *JobBuilder) {
+		b.serviceAccountName = name
 	}
 }
 
@@ -75,24 +85,21 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	envVars := buildEnvVars(spec.Env)
 	envVars = append(envVars, SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
-	volumes, volumeMounts := buildVolumes(spec.Volumes)
+	volumes, volumeMounts, bindings := buildVolumes(spec.Volumes)
+	sidecars, err := buildSidecars(spec, bindings)
+	if err != nil {
+		return nil, err
+	}
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)
 
 	backoffLimit := int32(0)
-	runAsNonRoot := true
-	runAsUser := defaultRunAsUser
-	readOnlyRootFS := true
 	activeDeadline := int64(spec.ActiveDeadlineSeconds)
-
-	seccompProfile := &corev1.SeccompProfile{
-		Type: corev1.SeccompProfileTypeRuntimeDefault,
-	}
 
 	// fsGroup must match runAsUser so that Kubernetes chowns PVC-backed volumes
 	// (including subPath directories) to be group-writable by the container user.
 	// Without this, freshly formatted EBS volumes are owned by root and the
 	// non-root container cannot write to them.
-	fsGroup := runAsUser
+	fsGroup := defaultRunAsUser
 
 	jobName := k8sname.Label("osmia-", taskRunID)
 
@@ -122,7 +129,9 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 					Annotations: MergePodAnnotations(b.podAnnotations, nil),
 				},
 				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
+					ServiceAccountName:           b.serviceAccountName,
+					AutomountServiceAccountToken: ptrBool(false),
+					RestartPolicy:                corev1.RestartPolicyNever,
 					SecurityContext: &corev1.PodSecurityContext{
 						FSGroup: &fsGroup,
 					},
@@ -133,6 +142,7 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 							Effect:   corev1.TaintEffectNoSchedule,
 						},
 					},
+					InitContainers: sidecars,
 					Containers: []corev1.Container{
 						{
 							Name:            containerName,
@@ -143,16 +153,7 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 							EnvFrom:         envFromSources,
 							Resources:       resources,
 							VolumeMounts:    volumeMounts,
-							SecurityContext: &corev1.SecurityContext{
-								RunAsNonRoot:             &runAsNonRoot,
-								RunAsUser:                &runAsUser,
-								ReadOnlyRootFilesystem:   &readOnlyRootFS,
-								AllowPrivilegeEscalation: ptrBool(false),
-								Capabilities: &corev1.Capabilities{
-									Drop: []corev1.Capability{"ALL"},
-								},
-								SeccompProfile: seccompProfile,
-							},
+							SecurityContext: containerSecurityContext(defaultRunAsUser, nil),
 						},
 					},
 					Volumes: volumes,
@@ -164,8 +165,59 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	if spec.ActiveDeadlineSeconds > 0 {
 		job.Spec.ActiveDeadlineSeconds = &activeDeadline
 	}
+	if len(sidecars) > 0 {
+		// Kubernetes would otherwise mount the same service account token into every container.
+		job.Spec.Template.Spec.AutomountServiceAccountToken = ptrBool(false)
+	}
 
 	return job, nil
+}
+
+func containerSecurityContext(user int64, group *int64) *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsNonRoot:             ptrBool(true),
+		RunAsUser:                &user,
+		RunAsGroup:               group,
+		ReadOnlyRootFilesystem:   ptrBool(true),
+		AllowPrivilegeEscalation: ptrBool(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
+func buildSidecars(spec *engine.ExecutionSpec, volumes map[string]volumeBinding) ([]corev1.Container, error) {
+	var containers []corev1.Container
+	restartPolicy := corev1.ContainerRestartPolicyAlways
+	for _, sidecar := range spec.Sidecars {
+		if sidecar.RunAsUser <= 0 {
+			return nil, fmt.Errorf("sidecar %q requires a positive run_as_user", sidecar.Name)
+		}
+		image := cmp.Or(sidecar.Image, spec.Image)
+		var mounts []corev1.VolumeMount
+		for _, mount := range sidecar.VolumeMounts {
+			volume, ok := volumes[mount.Name]
+			if !ok {
+				return nil, fmt.Errorf("sidecar %q references unknown volume %q", sidecar.Name, mount.Name)
+			}
+			mounts = append(mounts, corev1.VolumeMount{
+				Name:      volume.name,
+				MountPath: mount.MountPath,
+				ReadOnly:  mount.ReadOnly || volume.readOnly,
+			})
+		}
+		containers = append(containers, corev1.Container{
+			Name:            sidecar.Name,
+			Image:           image,
+			ImagePullPolicy: PullPolicyFor(image),
+			Command:         sidecar.Command,
+			Env:             append(buildEnvVars(sidecar.Env), SecretKeyRefEnvVars(sidecar.SecretKeyRefs)...),
+			Resources:       buildResourceRequirements(sidecar.ResourceRequests, sidecar.ResourceLimits),
+			VolumeMounts:    mounts,
+			SecurityContext: containerSecurityContext(sidecar.RunAsUser, sidecar.RunAsGroup),
+			RestartPolicy:   &restartPolicy,
+		})
+	}
+	return containers, nil
 }
 
 // SecretKeyRefEnvVars converts a map of secret key references into Kubernetes
@@ -223,6 +275,11 @@ func buildEnvFromSources(secretEnv map[string]string) []corev1.EnvFromSource {
 	return sources
 }
 
+type volumeBinding struct {
+	name     string
+	readOnly bool
+}
+
 // buildVolumes converts engine VolumeMount specs into K8s Volumes and VolumeMounts.
 // The volume source is chosen in priority order: PVCName > ConfigMapName > emptyDir.
 // When ConfigMapKey is also set alongside ConfigMapName, only that key is projected.
@@ -231,23 +288,22 @@ func buildEnvFromSources(secretEnv map[string]string) []corev1.EnvFromSource {
 // emitted for that claim. Subsequent mounts reuse the first volume's name so that the
 // kubelet volume manager sees a single PVC and can call NodePublishVolume once. Without
 // this, the kubelet deadlocks when two Volume specs reference identical claims.
-func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount) {
+func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.VolumeMount, map[string]volumeBinding) {
 	if len(mounts) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// pvcVolumeName maps a PVC claim name to the first Volume name declared for it.
 	pvcVolumeName := make(map[string]string)
+	bindings := make(map[string]volumeBinding, len(mounts))
 	volumes := make([]corev1.Volume, 0, len(mounts))
 	volumeMounts := make([]corev1.VolumeMount, 0, len(mounts))
 	for _, m := range mounts {
-		// volumeName is the name used in the VolumeMount; it may differ from m.Name
-		// when this PVC has already been declared as a Volume.
-		volumeName := m.Name
+		binding := volumeBinding{name: m.Name}
 
 		if m.PVCName != "" {
 			if existing, ok := pvcVolumeName[m.PVCName]; ok {
 				// Reuse the already-declared volume rather than emitting a duplicate.
-				volumeName = existing
+				binding.name = existing
 			} else {
 				pvcVolumeName[m.PVCName] = m.Name
 				volumes = append(volumes, corev1.Volume{
@@ -260,6 +316,7 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 				})
 			}
 		} else if m.ConfigMapName != "" {
+			binding.readOnly = true
 			cmSource := &corev1.ConfigMapVolumeSource{
 				LocalObjectReference: corev1.LocalObjectReference{Name: m.ConfigMapName},
 			}
@@ -279,17 +336,17 @@ func buildVolumes(mounts []engine.VolumeMount) ([]corev1.Volume, []corev1.Volume
 			})
 		}
 
-		vm := corev1.VolumeMount{
-			Name:      volumeName,
-			MountPath: m.MountPath,
-			ReadOnly:  m.ReadOnly,
+		bindings[m.Name] = binding
+		if m.MountPath != "" {
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{
+				Name:      binding.name,
+				MountPath: m.MountPath,
+				ReadOnly:  m.ReadOnly || binding.readOnly,
+				SubPath:   m.SubPath,
+			})
 		}
-		if m.SubPath != "" {
-			vm.SubPath = m.SubPath
-		}
-		volumeMounts = append(volumeMounts, vm)
 	}
-	return volumes, volumeMounts
+	return volumes, volumeMounts, bindings
 }
 
 // buildResourceRequirements converts engine Resources to K8s ResourceRequirements.

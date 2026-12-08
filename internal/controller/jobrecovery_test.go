@@ -16,10 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -30,6 +32,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
+	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/internal/webhook"
@@ -743,7 +746,11 @@ func TestRecoveredTournamentReleasesAdmissionWhenJobCompletes(t *testing.T) {
 		WithNamespace(recoveryNamespace), WithEngine(&mockEngine{name: "codex"}),
 		WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)), WithTicketing(ticketBackend))
 
+	baseline := testutil.ToFloat64(metrics.ActiveJobs)
 	require.True(t, r.restoreRunningJobs(ctx))
+	assert.Equal(t, baseline+1, testutil.ToFloat64(metrics.ActiveJobs))
+	require.True(t, r.restoreRunningJobs(ctx))
+	assert.Equal(t, baseline+1, testutil.ToFloat64(metrics.ActiveJobs))
 	require.NoError(t, r.reconcileOnce(ctx))
 	assert.Empty(t, ticketBackend.markedProgress)
 	jobs := client.BatchV1().Jobs(recoveryNamespace)
@@ -757,6 +764,7 @@ func TestRecoveredTournamentReleasesAdmissionWhenJobCompletes(t *testing.T) {
 	stored, err := store.Get(ctx, run.ID)
 	require.NoError(t, err)
 	assert.True(t, stored.IsTerminal())
+	assert.Equal(t, baseline+1, testutil.ToFloat64(metrics.ActiveJobs), "only the next story counts after the candidate finishes")
 	assert.Equal(t, []string{waiting.ID}, ticketBackend.markedProgress)
 }
 
@@ -1299,9 +1307,11 @@ func TestTournamentSettlesUnusedClaims(t *testing.T) {
 				WithNamespace(recoveryNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)), WithTicketing(newMockTicketing(nil)),
 				WithEngine(first), WithEngine(second), WithEngine(third), WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
 			ticket := keyedStory("tournament", "", time.Now())
+			baseline := testutil.ToFloat64(metrics.ActiveJobs)
 			err := r.ProcessTicket(ctx, ticket)
 			if partial {
 				require.ErrorContains(t, err, "only 1 tournament candidates launched")
+				assert.Equal(t, baseline+1, testutil.ToFloat64(metrics.ActiveJobs))
 			} else {
 				require.NoError(t, err)
 			}
@@ -1325,6 +1335,7 @@ func TestTournamentSettlesUnusedClaims(t *testing.T) {
 					require.NoError(t, err)
 					require.True(t, r.tick(ctx, true))
 					assert.Zero(t, r.activeJobCount())
+					assert.Equal(t, baseline, testutil.ToFloat64(metrics.ActiveJobs))
 					tr, err = store.Get(ctx, tr.ID)
 					require.NoError(t, err)
 				}
@@ -1495,4 +1506,151 @@ func TestRecoveryRetriesTimedOutJobLookup(t *testing.T) {
 	require.True(t, r.restoreRunningJobs(ctx))
 	_, adopted := r.GetTaskRun(tr.IdempotencyKey)
 	assert.True(t, adopted)
+}
+
+func TestTournamentRecoversUnconfirmedSecondCandidate(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig()
+	cfg.Engines.FallbackEngines = []string{"codex"}
+	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2}
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	store := taskrun.NewMemoryStore()
+	client := fake.NewSimpleClientset()
+	var delayed *batchv1.Job
+	var creates int
+	client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		switch creates {
+		case 1:
+			return true, nil, apierrors.NewBadRequest("first candidate rejected")
+		case 2:
+			delayed = action.(k8stesting.CreateAction).GetObject().(*batchv1.Job).DeepCopy()
+			return true, nil, apierrors.NewTimeoutError("second candidate create timed out", 0)
+		default:
+			return false, nil, nil
+		}
+	})
+	restart := func() *Reconciler {
+		r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(client),
+			WithNamespace(recoveryNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)),
+			WithTicketing(newMockTicketing(nil)), WithEngine(&mockEngine{name: "claude-code"}), WithEngine(&mockEngine{name: "codex"}),
+			WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
+		require.True(t, r.recoverJobs(ctx))
+		return r
+	}
+	r := restart()
+	require.ErrorContains(t, r.AdmitTicket(ctx, keyedStory("tournament", "", time.Now())), "only 0 tournament candidates launched")
+	require.NotNil(t, delayed)
+	next := keyedStory("next", "", time.Now())
+	assert.ErrorIs(t, r.AdmitTicket(ctx, next), webhook.ErrTicketsAtCapacity)
+
+	require.NoError(t, client.Tracker().Create(batchv1.SchemeGroupVersion.WithResource("jobs"), delayed, recoveryNamespace))
+	r = restart()
+	assert.ErrorIs(t, r.AdmitTicket(ctx, next), webhook.ErrTicketsAtCapacity)
+	assert.Equal(t, 2, creates)
+}
+
+func TestRecoveredLegacyReviewBlocksStoryWithSameUseCase(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig()
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	store := taskrun.NewMemoryStore()
+	followUp := runningRun("legacy-follow-up", "review-revision", "review-job", time.Now())
+	followUp.State = taskrun.StateQueued
+	followUp.ReviewPRURL = mr256
+	followUp.ParentTicketID = "parent"
+	require.NoError(t, store.Save(ctx, followUp))
+	client := fake.NewSimpleClientset(agentJob(followUp.JobName))
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(client),
+		WithNamespace(recoveryNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)),
+		WithTicketing(fetchingShortcut{newMockTicketing(nil), "shared"}), WithEngine(&mockEngine{name: "claude-code"}))
+
+	require.True(t, r.recoverJobs(ctx))
+	require.NoError(t, r.AdmitTicket(ctx, keyedStory("different-story", "shared", time.Now())))
+	saved, err := store.Get(ctx, followUp.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateRunning, saved.State)
+	assert.Equal(t, "shared", saved.ConcurrencyKey)
+	jobs, err := client.BatchV1().Jobs(recoveryNamespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, jobs.Items, 1)
+}
+
+func TestRecoveryReportsMissingReplacementDespiteNewerReleaseClaim(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	run := runningRun("tr-missing", "missing", "gone", time.Now())
+	run.State = taskrun.StateRetrying
+	run.Claimed = true
+	run.PendingJobName = "replacement"
+	require.NoError(t, store.Save(ctx, run))
+	backend := &missingJobReportBackend{mockTicketing: newMockTicketing(nil), err: errors.New("ticket backend unavailable")}
+	r := NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+	require.True(t, r.restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	require.True(t, saved.PendingMissingJobReport)
+
+	release := taskrun.New("release", "release-key", run.TicketID, "command")
+	release.MergeRelease = &taskrun.MergeRelease{ClaimedAt: time.Now()}
+	release.JobName = "release-job"
+	require.NoError(t, release.Transition(taskrun.StateLaunching))
+	claimed, err := store.Claim(ctx, release, 1)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	backend.err = nil
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	assert.Equal(t, []string{run.TicketID}, backend.markedFailed)
+	saved, err = store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.PendingMissingJobReport)
+}
+
+type recoveringStartComment struct {
+	*mockTicketing
+	commentAttempts int
+}
+
+func (b *recoveringStartComment) MarkRunInProgress(ctx context.Context, ticketID, _ string) error {
+	if err := b.MarkInProgress(ctx, ticketID); err != nil {
+		return err
+	}
+	return ticketing.ErrRunStartCommentPending
+}
+
+func (b *recoveringStartComment) RetryRunStartComment(context.Context, string, string) error {
+	b.commentAttempts++
+	return nil
+}
+
+func TestRecoveredStartCommentSurvivesJobCompletion(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	run := runningRun("unconfirmed", "story", "", time.Now())
+	run.State = taskrun.StateQueued
+	run.Claimed = true
+	run.PendingJobName = "story-job"
+	require.NoError(t, store.Save(ctx, run))
+	job := agentJob(run.PendingJobName)
+	client := fake.NewSimpleClientset(job)
+	backend := &recoveringStartComment{mockTicketing: newMockTicketing(nil)}
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithK8sClient(client),
+		WithNamespace(recoveryNamespace), WithTicketing(backend))
+	require.True(t, r.recoverJobs(ctx))
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	require.True(t, saved.PendingStartComment)
+
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+	_, err = client.BatchV1().Jobs(recoveryNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.True(t, r.tick(ctx, true))
+	saved, err = store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.IsTerminal())
+	assert.False(t, saved.PendingStartComment)
+	assert.Equal(t, 1, backend.commentAttempts)
+	assert.Equal(t, []string{run.TicketID}, backend.markedProgress)
 }

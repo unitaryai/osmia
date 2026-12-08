@@ -23,6 +23,7 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
@@ -715,4 +716,33 @@ func TestRetryAdoptedAfterCreateTimeoutCountsOneJob(t *testing.T) {
 	updateJob(batchv1.JobComplete)
 	require.Equal(t, taskrun.StateSucceeded, tr.State)
 	assert.Zero(t, testutil.ToFloat64(metrics.ActiveJobs))
+}
+
+func TestTerminalSaveRetryDeliversFailureWithoutRestart(t *testing.T) {
+	for _, useCase := range []string{usecase.NameTicketing, usecase.NameReview} {
+		t.Run(useCase, func(t *testing.T) {
+			receiver := newCallbackReceiver(t, http.StatusNoContent)
+			run := runningCallbackRun(receiver.url())
+			run.UseCase = useCase
+			run.MaxRetries = 0
+			store := &terminalSaveFailure{MemoryStore: taskrun.NewMemoryStore(), fail: true}
+			backend := newMockTicketing(nil)
+			r := callbackReconciler(run, finishedJob(batchv1.JobFailed, "", ""),
+				WithTaskRunStore(store), WithTicketing(backend), WithCallbackHandler(testCallbackHandler(callbackSecret)))
+			tickAndWait(r)
+			require.Equal(t, run.ID, store.id)
+			require.Empty(t, backend.markedFailed)
+			require.Empty(t, receiver.received())
+
+			tickAndWait(r)
+			tickAndWait(r)
+			if useCase == usecase.NameTicketing {
+				assert.Equal(t, []string{run.TicketID}, backend.markedFailed)
+			} else {
+				assert.Empty(t, backend.markedFailed)
+			}
+			require.Len(t, receiver.received(), 1)
+			assert.Equal(t, callback.StatusFailed, receiver.onlyCallback().payload.Status)
+		})
+	}
 }

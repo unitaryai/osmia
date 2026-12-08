@@ -38,6 +38,11 @@ func (r *Reconciler) retryTerminalSaves(ctx context.Context) error {
 			continue
 		}
 		delete(r.terminalSaves, id)
+		if tr.PendingMissingJobReport {
+			r.recoverClaims.Store(true)
+		} else if tr.State == taskrun.StateFailed {
+			r.queueFailedCallback(&tr)
+		}
 	}
 	return retryErr
 }

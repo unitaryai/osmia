@@ -243,6 +243,10 @@ func (r *Reconciler) recoverReviewClaims(ctx context.Context) {
 }
 
 func (r *Reconciler) recoverReviewClaim(ctx context.Context, tr *taskrun.TaskRun) error {
+	tr, err := r.backfillStoredConcurrencyKey(ctx, tr)
+	if err != nil || tr.State != taskrun.StateQueued {
+		return err
+	}
 	exists, err := r.jobExists(ctx, tr.JobName)
 	if err != nil {
 		return err

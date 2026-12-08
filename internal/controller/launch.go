@@ -72,29 +72,13 @@ type launchSpec struct {
 	LogFields  []any
 }
 
-// newLaunchTaskRun constructs a new TaskRun for either flow's initial
-// dispatch — wiring CurrentEngine, EngineAttempts, UseCase, and
-// continuation config — and persists it immediately, before any
-// flow-specific gate (for example ticketing's pre-start approval gate) or
-// per-flow EngineConfig override runs. Save failures are logged, not
-// returned, matching both flows' original behaviour: a task run that
-// fails to save here is still launched.
-//
-// useCase is the registered internal/usecase Definition name for this
-// flow (usecase.NameTicketing or usecase.NameIncidentTriage). Tagging
-// happens here, at creation, rather than in launchTaskRun, so that a
-// TaskRun held at a pre-launch gate (for example ticketing's pre-start
-// approval gate) is still tagged even if it never reaches launchTaskRun
-// on this call.
-func (r *Reconciler) newLaunchTaskRun(ctx context.Context, id, idempotencyKey, ticketID, engineName, useCase string) *taskrun.TaskRun {
+// newLaunchTaskRun builds a TaskRun for an incident or standalone review.
+func (r *Reconciler) newLaunchTaskRun(id, idempotencyKey, ticketID, engineName, useCase string) *taskrun.TaskRun {
 	tr := taskrun.New(id, idempotencyKey, ticketID, engineName)
 	tr.CurrentEngine = engineName
 	tr.EngineAttempts = []string{engineName}
 	tagTaskRun(tr, useCase)
 	r.applyContinuationConfig(tr)
-
-	r.saveTaskRunOrLog(ctx, tr)
-
 	return tr
 }
 
@@ -119,10 +103,8 @@ func tagTaskRun(tr *taskrun.TaskRun, useCase string) {
 }
 
 // saveTaskRunOrLog persists tr to the task run store, logging (but not
-// returning) any error. Both the initial save in newLaunchTaskRun and
-// the re-save in launchTaskRun, after the TaskRun transitions to
-// Running, use this so a store failure never aborts a launch that has
-// already created a Kubernetes Job.
+// returning) any error. A store failure after creation cannot abort
+// a launch that already has a Kubernetes Job.
 func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) {
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
 		r.logger.ErrorContext(ctx, "failed to save task run to store",

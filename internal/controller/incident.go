@@ -76,6 +76,10 @@ func eventTypeSuffix(eventType string) string {
 // the incident-triage use case still has usecase.Gates.TicketLifecycle set;
 // clearing it, as the review use case does, is the fix.
 func (r *Reconciler) ProcessIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
+	return r.processIncidentEvent(ctx, evt, false)
+}
+
+func (r *Reconciler) processIncidentEvent(ctx context.Context, evt webhook.IncidentEvent, reserve bool) error {
 	idempotencyKey := incidentIdempotencyKey(evt)
 
 	r.mu.RLock()
@@ -121,7 +125,16 @@ func (r *Reconciler) ProcessIncidentEvent(ctx context.Context, evt webhook.Incid
 		eventTypeSuffix(evt.EventType),
 		time.Now().UnixMilli(),
 	)
-	tr := r.newLaunchTaskRun(ctx, trID, idempotencyKey, task.TicketID, engineName, usecase.NameIncidentTriage)
+	tr := r.newLaunchTaskRun(trID, idempotencyKey, task.TicketID, engineName, usecase.NameIncidentTriage)
+	if reserve {
+		if err := r.reserveWebhookRun(ctx, tr); err != nil {
+			return err
+		}
+		defer r.finishAdmission(tr)
+		defer r.failUnlaunchedTicketClaim(ctx, tr)
+	} else {
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	task.TaskRunID = tr.ID
 

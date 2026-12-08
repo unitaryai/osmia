@@ -195,8 +195,9 @@ type Reconciler struct {
 	// taskRunToTournament maps a candidate or judge task run ID to its tournament ID.
 	taskRunToTournament map[string]string
 
-	// Tournament Jobs without a coordinator still occupy admission capacity.
-	uncoordinatedTournamentJobs map[string]struct{}
+	// Uncoordinated candidates occupy admission capacity, and confirmed
+	// Jobs also count towards ActiveJobs. The map value records confirmation.
+	uncoordinatedTournamentJobs map[string]bool
 
 	// reviewPoller monitors open PRs/MRs for review comments and emits
 	// follow-up task requests. Nil when review response is disabled.
@@ -1835,9 +1836,19 @@ func (r *Reconciler) finishFailedJobRun(ctx context.Context, tr *taskrun.TaskRun
 // A failed save leaves the ticket update for recovery.
 func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
 	defer r.cleanupHeartbeat(tr.ID)
-	if err := r.saveFailedRun(ctx, tr); err != nil {
+	r.terminalMu.Lock()
+	err := r.saveTerminalRunLocked(ctx, tr)
+	if err != nil && !tr.Shadow && r.ticketing != nil && r.hasTicketLifecycle(tr) {
+		pending := r.terminalSaves[tr.ID]
+		pending.PendingMissingJobReport = true
+		r.terminalSaves[tr.ID] = pending
+		r.recoverClaims.Store(true)
+	}
+	r.terminalMu.Unlock()
+	if err != nil {
 		return fmt.Errorf("save failed task run: %w", err)
 	}
+	r.queueFailedCallback(tr)
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
 	if r.hasTicketLifecycle(tr) {
@@ -3958,13 +3969,6 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 			continue
 		}
 
-		if err := r.taskRunStore.Save(ctx, tr); err != nil {
-			r.logger.ErrorContext(ctx, "failed to save tournament candidate task run",
-				"task_run_id", tr.ID,
-				"error", err,
-			)
-		}
-
 		job, err := r.jobBuilder.Build(tr.ID, engineName, spec)
 		if err != nil {
 			r.logger.ErrorContext(ctx, "failed to build tournament candidate k8s job",
@@ -3975,7 +3979,15 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 			continue
 		}
 
+		// The first claim admits the tournament. Persist each candidate's
+		// reservation before its Create so a lost response still holds capacity.
+		tr.Claimed = true
 		if _, err := r.createInitialJob(ctx, tr, job); err != nil {
+			if tr.PendingJobName != "" {
+				r.trackUncoordinatedTournamentJob(tr.ID, false)
+			} else if tr != first {
+				r.failUnlaunchedTicketClaim(ctx, tr)
+			}
 			r.logger.ErrorContext(ctx, "failed to create K8s job for tournament candidate",
 				"task_run_id", tr.ID, "error", err)
 			continue
@@ -3996,7 +4008,9 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	}
 
 	if len(candidateTaskRunIDs) < 2 {
-		r.trackUncoordinatedTournamentJobs(createdTaskRuns...)
+		for _, tr := range createdTaskRuns {
+			r.trackUncoordinatedTournamentJob(tr.ID, true)
+		}
 		return fmt.Errorf("only %d tournament candidates launched (need at least 2)", len(candidateTaskRunIDs))
 	}
 
@@ -4009,7 +4023,9 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 		MaxConcurrentTournaments:  cfg.MaxConcurrentTournaments,
 	}
 	if _, err := r.tournamentCoordinator.StartTournament(ctx, tournamentID, ticket.ID, candidateTaskRunIDs, tournamentCfg); err != nil {
-		r.trackUncoordinatedTournamentJobs(createdTaskRuns...)
+		for _, tr := range createdTaskRuns {
+			r.trackUncoordinatedTournamentJob(tr.ID, true)
+		}
 		return fmt.Errorf("starting tournament: %w", err)
 	}
 

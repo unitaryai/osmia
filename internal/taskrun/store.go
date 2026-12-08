@@ -120,13 +120,21 @@ func (m *MemoryStore) canClaimLocked(tr *TaskRun, maxActive int) bool {
 				!existing.Claimed && (existing.ReviewPRURL == "" || existing.JobName == "")) {
 			continue
 		}
-		if storyID(&existing) == storyID(tr) ||
+		if sameClaimScope(&existing, tr) ||
 			(tr.ConcurrencyKey != "" && existing.ConcurrencyKey == tr.ConcurrencyKey) {
 			return false
 		}
 		active++
 	}
 	return active < maxActive
+}
+
+func sameClaimScope(a, b *TaskRun) bool {
+	if a.UseCase == TenantIncidentTriage || a.UseCase == TenantReview ||
+		b.UseCase == TenantIncidentTriage || b.UseCase == TenantReview {
+		return a.UseCase == b.UseCase && a.IdempotencyKey == b.IdempotencyKey
+	}
+	return storyID(a) == storyID(b)
 }
 
 func storyID(tr *TaskRun) string {

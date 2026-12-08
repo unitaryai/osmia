@@ -81,6 +81,14 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 				r.logger.ErrorContext(ctx, "recovering merge release", "task_run_id", run.ID, "error", err)
 				counts.failed++
 			}
+		} else if run.IsTerminal() && run.PendingStartComment {
+			r.mu.RLock()
+			tracked := r.taskRuns[run.IdempotencyKey]
+			if tracked != nil && tracked.ID == run.ID {
+				run = tracked
+			}
+			r.mu.RUnlock()
+			r.retryMarkInProgress(ctx, run)
 		} else if run.MergeVerificationURL != "" {
 			r.adoptTaskRun(run)
 		} else if run.CommentPending != "" {
@@ -102,31 +110,39 @@ func (r *Reconciler) liveJobsDrained(ctx context.Context, runs []*taskrun.TaskRu
 		if tr.Shadow || recoveryJobName(tr) == "" {
 			continue
 		}
-		if !r.liveJobDrained(ctx, tr.JobName) ||
-			(tr.PendingJobName != tr.JobName && !r.liveJobDrained(ctx, tr.PendingJobName)) {
+		if tr.PendingJobName != "" && !r.liveJobDrained(ctx, tr, tr.PendingJobName) {
+			return false
+		}
+		if tr.JobName != tr.PendingJobName && !r.liveJobDrained(ctx, tr, tr.JobName) {
 			return false
 		}
 	}
 	return true
 }
 
-func (r *Reconciler) liveJobDrained(ctx context.Context, jobName string) bool {
+func (r *Reconciler) liveJobDrained(ctx context.Context, tr *taskrun.TaskRun, jobName string) bool {
 	if jobName == "" {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, jobLookupTimeout)
 	defer cancel()
 	job, err := r.taskRunJob(ctx, jobName)
-	if job == nil && err == nil {
-		return true
-	}
 	if err != nil {
 		r.logger.WarnContext(ctx, "could not check live job before shadow admission; will retry", "job", jobName, "error", err)
 		return false
 	}
-	if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
-		return condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
-	}) {
+	if job == nil {
+		switch {
+		case jobName == tr.PendingJobName:
+			return time.Since(tr.JobCreateDeadline) >= jobCreateSettleWindow
+		case tr.State == taskrun.StateQueued && tr.ReviewSubmissionStarted && tr.ReviewLaunchDeadline != nil:
+			return time.Now().After(tr.ReviewLaunchDeadline.Add(reviewCreateRecoveryGrace))
+		case tr.State == taskrun.StateLaunching && tr.MergeRelease != nil:
+			return !r.mergeReleaseClock.Now().Before(tr.MergeRelease.ClaimedAt.Add(mergeReleaseClaimTimeout))
+		}
+		return true
+	}
+	if !jobFinished(job) {
 		r.logger.InfoContext(ctx, "waiting for live job before admitting shadow work", "job", jobName)
 		return false
 	}
@@ -205,6 +221,9 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 			return err
 		}
 		if waiting {
+			if tr.TournamentID != "" {
+				r.trackUncoordinatedTournamentJob(tr.ID, false)
+			}
 			r.recoverClaims.Store(true)
 			if tr.ConcurrencyKey == "" && r.config.Concurrency.KeyFrom != nil {
 				if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
@@ -251,7 +270,7 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 	}
 	if tr.TournamentID != "" {
 		if !jobFinished(job) {
-			r.trackUncoordinatedTournamentJobs(tr)
+			r.trackUncoordinatedTournamentJob(tr.ID, true)
 			counts.tournament++
 			return nil
 		}
@@ -278,16 +297,15 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 	return nil
 }
 
-func (r *Reconciler) trackUncoordinatedTournamentJobs(runs ...*taskrun.TaskRun) {
-	if len(runs) == 0 {
-		return
-	}
+func (r *Reconciler) trackUncoordinatedTournamentJob(id string, confirmed bool) {
 	r.mu.Lock()
 	if r.uncoordinatedTournamentJobs == nil {
-		r.uncoordinatedTournamentJobs = make(map[string]struct{})
+		r.uncoordinatedTournamentJobs = make(map[string]bool)
 	}
-	for _, tr := range runs {
-		r.uncoordinatedTournamentJobs[tr.ID] = struct{}{}
+	wasConfirmed := r.uncoordinatedTournamentJobs[id]
+	r.uncoordinatedTournamentJobs[id] = wasConfirmed || confirmed
+	if confirmed && !wasConfirmed {
+		metrics.ActiveJobs.Inc()
 	}
 	r.mu.Unlock()
 	r.recoverClaims.Store(true)
@@ -296,6 +314,9 @@ func (r *Reconciler) trackUncoordinatedTournamentJobs(runs ...*taskrun.TaskRun) 
 func (r *Reconciler) releaseUncoordinatedTournamentJob(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.uncoordinatedTournamentJobs[id] {
+		metrics.ActiveJobs.Dec()
+	}
 	delete(r.uncoordinatedTournamentJobs, id)
 }
 
@@ -352,7 +373,8 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 	}
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
-		if tr.Shadow || (!tr.Claimed && !tr.PendingMissingJobReport) {
+		if tr.Shadow || tr.MergeRelease != nil || !r.hasTicketLifecycle(tr) ||
+			(!tr.Claimed && !tr.PendingMissingJobReport) {
 			continue
 		}
 		ticketID := recoveryTicketID(tr)
@@ -493,14 +515,17 @@ func (r *Reconciler) updateRecoveredStoryProgress(ctx context.Context, tr *taskr
 
 func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRun) {
 	r.mu.RLock()
-	retry := tr.PendingMarkInProgress && !tr.IsTerminal()
-	commentOnly := tr.PendingStartComment
+	commentOnly, terminal := tr.PendingStartComment, tr.IsTerminal()
+	retry := tr.PendingMarkInProgress && (commentOnly || !terminal)
 	r.mu.RUnlock()
 	if !retry {
 		return
 	}
 	pending, commentPending := r.updateRecoveredStoryProgress(ctx, tr, commentOnly)
 	if pending && commentPending == commentOnly {
+		if terminal {
+			r.recoverClaims.Store(true)
+		}
 		return
 	}
 
@@ -509,16 +534,29 @@ func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRu
 	r.terminalMu.Lock()
 	defer r.terminalMu.Unlock()
 	r.mu.RLock()
-	if tr.IsTerminal() {
-		r.mu.RUnlock()
+	state := tr.State
+	terminal = tr.IsTerminal()
+	r.mu.RUnlock()
+	if terminal && !commentOnly {
 		return
 	}
-	saved := *tr
-	r.mu.RUnlock()
-	saved.PendingMarkInProgress = pending
-	saved.PendingStartComment = commentPending
-	if err := r.taskRunStore.Save(ctx, &saved); err != nil {
+	if _, unsaved := r.terminalSaves[tr.ID]; unsaved {
+		r.recoverClaims.Store(true)
+		return
+	}
+	saved, err := r.taskRunStore.UpdateIfState(ctx, tr.ID, state, func(run *taskrun.TaskRun) (bool, error) {
+		run.PendingMarkInProgress = pending
+		run.PendingStartComment = commentPending
+		return true, nil
+	})
+	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to save ticket progress update", "task_run_id", tr.ID, "error", err)
+		if terminal {
+			r.recoverClaims.Store(true)
+		}
+		return
+	}
+	if saved.State != state {
 		return
 	}
 	r.mu.Lock()
@@ -577,6 +615,26 @@ func (r *Reconciler) backfillConcurrencyKey(ctx context.Context, tr *taskrun.Tas
 	}
 	tr.ConcurrencyKey, _ = r.concurrencyKey(ctx, ticket)
 	return nil
+}
+
+func (r *Reconciler) backfillStoredConcurrencyKey(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, error) {
+	if tr.ConcurrencyKey != "" {
+		return tr, nil
+	}
+	keyed := *tr
+	if err := r.backfillConcurrencyKey(ctx, &keyed); err != nil {
+		return nil, err
+	}
+	if keyed.ConcurrencyKey == "" {
+		return tr, nil
+	}
+	return r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
+		if run.ConcurrencyKey != "" {
+			return false, nil
+		}
+		run.ConcurrencyKey = keyed.ConcurrencyKey
+		return true, nil
+	})
 }
 
 // taskRunJob returns nil when Kubernetes confirms the Job is gone.

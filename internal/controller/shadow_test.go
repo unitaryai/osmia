@@ -755,3 +755,29 @@ func checkShadowWaitForTerminatingPod(t *testing.T, engineName string) {
 	assert.Empty(t, backend.markedFailed)
 	assert.Empty(t, backend.comments)
 }
+
+func TestShadowStartupWaitsForUnconfirmedLiveCreate(t *testing.T) {
+	ctx := t.Context()
+	store := newShadowTestStore(t)
+	client := fake.NewSimpleClientset()
+	run := runningRun("unconfirmed-live", "live", "", time.Now())
+	run.State = taskrun.StateQueued
+	run.Claimed = true
+	run.PendingJobName = "live-job"
+	run.JobCreateDeadline = time.Now()
+	require.NoError(t, store.Save(ctx, run))
+	r := newShadowTestReconciler(newMockTicketing(nil), store, client)
+	next := keyedStory("43", "", time.Now())
+
+	require.False(t, r.recoverJobs(ctx))
+	require.ErrorIs(t, r.AdmitWebhookTicket(ctx, "github", next), webhook.ErrTicketsNotReady)
+
+	jobs := client.BatchV1().Jobs("test-ns")
+	job := agentJob(run.PendingJobName)
+	job.Namespace = "test-ns"
+	_, err := jobs.Create(ctx, job, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.False(t, r.recoverJobs(ctx))
+	setShadowJobOutcome(t, client, batchv1.JobComplete, "")
+	assert.True(t, r.recoverJobs(ctx))
+}

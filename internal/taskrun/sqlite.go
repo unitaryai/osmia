@@ -167,7 +167,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 	// from the JSON to order legacy rows updated in the same second.
 	result, err := executor.ExecContext(ctx, `
 		WITH active AS (
-			SELECT ticket_id, content_json FROM task_runs AS run
+			SELECT ticket_id, idempotency_key, content_json FROM task_runs AS run
 			WHERE id != ? AND state NOT IN ('Succeeded', 'TimedOut')
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
 			  AND json_extract(content_json, '$.shadow') IS NOT 1
@@ -189,8 +189,14 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 		WHERE (SELECT COUNT(*) FROM active) < ?
 		  AND NOT EXISTS (
 			SELECT 1 FROM active
-			WHERE COALESCE(NULLIF(json_extract(content_json, '$.parent_ticket_id'), ''), ticket_id) = ?
-			   OR (? != '' AND json_extract(content_json, '$.concurrency_key') = ?)
+			WHERE CASE
+				WHEN ? IN ('incident-triage', 'review')
+					THEN json_extract(content_json, '$.use_case') = ? AND idempotency_key = ?
+				WHEN json_extract(content_json, '$.use_case') IN ('incident-triage', 'review')
+					THEN 0
+				ELSE COALESCE(NULLIF(json_extract(content_json, '$.parent_ticket_id'), ''), ticket_id) = ?
+			END
+			OR (? != '' AND json_extract(content_json, '$.concurrency_key') = ?)
 		  )
 		ON CONFLICT(id) DO UPDATE SET
 			job_name = excluded.job_name,
@@ -201,7 +207,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 		  AND task_runs.idempotency_key = excluded.idempotency_key`,
 		tr.ID, tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
 		tr.CreatedAt.UTC().Format(time.RFC3339), tr.UpdatedAt.UTC().Format(time.RFC3339),
-		maxActive, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
+		maxActive, tr.UseCase, tr.UseCase, tr.IdempotencyKey, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
 	if err != nil {
 		return false, fmt.Errorf("claiming task run %q: %w", tr.ID, err)
 	}

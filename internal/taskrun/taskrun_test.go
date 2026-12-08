@@ -68,6 +68,16 @@ func TestTransition(t *testing.T) {
 	}
 }
 
+func TestTransition_PreMergeApprovalSucceeds(t *testing.T) {
+	tr := New("id-1", "idem-1", "ticket-1", "claude-code")
+	require.NoError(t, tr.Transition(StateRunning))
+	require.NoError(t, tr.Transition(StateNeedsHuman))
+	tr.ApprovalGateType = "pre_merge"
+
+	require.NoError(t, tr.Transition(StateSucceeded))
+	assert.Equal(t, StateSucceeded, tr.State)
+}
+
 func TestTransition_UpdatesTimestamp(t *testing.T) {
 	tr := New("id-1", "idem-1", "ticket-1", "claude-code")
 	original := tr.UpdatedAt

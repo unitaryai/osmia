@@ -36,6 +36,69 @@ func TestValidate_PodAnnotations(t *testing.T) {
 	}
 }
 
+// TestValidate_ShortcutLabels checks webhook compatibility and rejects blank labels.
+func TestValidate_ShortcutLabels(t *testing.T) {
+	labels := map[string]any{"labels": []any{"team-a"}}
+	shortcutWebhook := WebhookConfig{Shortcut: &WebhookSourceConfig{Secret: "example-secret"}}
+
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{
+			name: "labels with shortcut webhook",
+			cfg: Config{
+				Ticketing: TicketingConfig{Backend: "shortcut", Config: labels},
+				Webhook:   shortcutWebhook,
+			},
+		},
+		{
+			name: "labels without webhook",
+			cfg:  Config{Ticketing: TicketingConfig{Backend: "shortcut", Config: labels}},
+		},
+		{
+			name: "shortcut webhook without labels",
+			cfg: Config{
+				Ticketing: TicketingConfig{Backend: "shortcut", Config: map[string]any{}},
+				Webhook:   shortcutWebhook,
+			},
+		},
+		{
+			name: "other backend with labels and shortcut webhook",
+			cfg: Config{
+				Ticketing: TicketingConfig{Backend: "github", Config: labels},
+				Webhook:   shortcutWebhook,
+			},
+		},
+		{
+			name:    "blank among labels",
+			cfg:     Config{Ticketing: TicketingConfig{Backend: "shortcut", Config: map[string]any{"labels": []any{"team-a", ""}}}},
+			wantErr: true,
+		},
+		{
+			name:    "whitespace-only label",
+			cfg:     Config{Ticketing: TicketingConfig{Backend: "shortcut", Config: map[string]any{"labels": []any{"  "}}}},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+
+			err := cfg.Validate()
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "ticketing.config.labels")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
 // TestValidate_ClaudeCodeBedrock pins that Bedrock is refused at startup
 // unless it names a region and every model, and has no API key.
 func TestValidate_ClaudeCodeBedrock(t *testing.T) {
@@ -311,7 +374,7 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 					Aider:           &AiderEngineConfig{},
 					Codex:           &CodexEngineConfig{},
 				},
-				CompetitiveExecution: tournament("codex"),
+				CompetitiveExecution: tournament("claude-code"),
 			},
 		},
 		{
@@ -324,7 +387,7 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 					Aider:           &AiderEngineConfig{},
 					Codex:           &CodexEngineConfig{},
 				},
-				CompetitiveExecution: tournament("codex"),
+				CompetitiveExecution: tournament("claude-code"),
 			},
 		},
 	}
@@ -342,6 +405,92 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 				return
 			}
 			assert.NoError(t, err)
+		})
+	}
+}
+
+// TestValidate_Callbacks pins that callback limits cannot be negative, that
+// an allowed host written as a URL or with a port is refused at startup (it
+// would never match a callback URL's host), and that a signing secret and
+// allowed hosts are set together or not at all: with only one, every callback
+// would be refused.
+func TestValidate_Callbacks(t *testing.T) {
+	tests := []struct {
+		name      string
+		callbacks CallbacksConfig
+		wantErr   string
+	}{
+		{name: "not configured"},
+		{
+			name: "fully configured",
+			callbacks: CallbacksConfig{
+				SigningSecret:         "osmia-callbacks",
+				SigningSecretKey:      "hmac_key",
+				AllowedHosts:          []string{"hooks.example.com", "10.0.0.7"},
+				RequestTimeoutSeconds: 5,
+				MaxAttempts:           3,
+				MaxFindingsBytes:      65536,
+			},
+		},
+		{
+			name:      "allowed host with a scheme",
+			callbacks: CallbacksConfig{AllowedHosts: []string{"https://hooks.example.com"}},
+			wantErr:   "callbacks.allowed_hosts entry \"https://hooks.example.com\" must be a bare host name",
+		},
+		{
+			name:      "allowed host with a port",
+			callbacks: CallbacksConfig{AllowedHosts: []string{"hooks.example.com:443"}},
+			wantErr:   "must be a bare host name",
+		},
+		{
+			name:      "empty allowed host",
+			callbacks: CallbacksConfig{AllowedHosts: []string{" "}},
+			wantErr:   "must be a bare host name",
+		},
+		{
+			name:      "negative attempts",
+			callbacks: CallbacksConfig{MaxAttempts: -1},
+			wantErr:   "callbacks.max_attempts must not be negative",
+		},
+		{
+			name:      "negative findings limit",
+			callbacks: CallbacksConfig{MaxFindingsBytes: -1},
+			wantErr:   "callbacks.max_findings_bytes must not be negative",
+		},
+		{
+			name:      "negative timeout",
+			callbacks: CallbacksConfig{RequestTimeoutSeconds: -1},
+			wantErr:   "callbacks.request_timeout_seconds must not be negative",
+		},
+		{
+			name:      "secret key without a secret",
+			callbacks: CallbacksConfig{SigningSecretKey: "hmac_key"},
+			wantErr:   "callbacks.signing_secret_key is set but callbacks.signing_secret is not",
+		},
+		{
+			name:      "allowed hosts without a secret",
+			callbacks: CallbacksConfig{AllowedHosts: []string{"hooks.example.com"}},
+			wantErr:   "callbacks.allowed_hosts is set but callbacks.signing_secret is not",
+		},
+		{
+			name:      "secret without allowed hosts",
+			callbacks: CallbacksConfig{SigningSecret: "osmia-callbacks"},
+			wantErr:   "callbacks.signing_secret is set but callbacks.allowed_hosts is empty",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Callbacks: tt.callbacks}
+
+			err := cfg.Validate()
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
 }

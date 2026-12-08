@@ -5,8 +5,17 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/aider"
+	"github.com/unitaryai/osmia/pkg/engine/claudecode"
+	"github.com/unitaryai/osmia/pkg/engine/cline"
+	"github.com/unitaryai/osmia/pkg/engine/codex"
+	"github.com/unitaryai/osmia/pkg/engine/command"
+	"github.com/unitaryai/osmia/pkg/engine/opencode"
 )
 
 // Config is the top-level configuration for the Osmia controller,
@@ -39,6 +48,43 @@ type Config struct {
 	Audit                AuditConfig                `yaml:"audit"`
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
+	Callbacks            CallbacksConfig            `yaml:"callbacks"`
+	ReviewTasks          ReviewTasksConfig          `yaml:"review_tasks"`
+}
+
+// CallbacksConfig configures the callbacks that send a run's result to the
+// callback URL its task carried, once the run has ended. Callbacks are signed
+// with a shared secret read from a Kubernetes Secret. SigningSecret and
+// AllowedHosts are set together or not at all: with neither, callbacks are
+// off and every callback is refused and logged; with only one, validation
+// fails, and a signing secret that cannot be read or is empty stops the
+// controller at start-up. See docs/api/callbacks.md for the payload and how
+// to verify it.
+type CallbacksConfig struct {
+	// SigningSecret names the Kubernetes Secret holding the HMAC key
+	// callbacks are signed with.
+	SigningSecret string `yaml:"signing_secret,omitempty"`
+	// SigningSecretKey is the key within SigningSecret. Default:
+	// "signing_secret".
+	SigningSecretKey string `yaml:"signing_secret_key,omitempty"`
+	// AllowedHosts are the only hosts callbacks may be sent to, matched
+	// exactly and without regard to case. A callback to any other host is
+	// refused and recorded on the run.
+	AllowedHosts []string `yaml:"allowed_hosts,omitempty"`
+	// AllowInsecureHTTP also allows http callback URLs. Only for local
+	// testing: the result and its signature would cross the network in
+	// clear text.
+	AllowInsecureHTTP bool `yaml:"allow_insecure_http,omitempty"`
+	// RequestTimeoutSeconds bounds each callback request. Default: 10.
+	RequestTimeoutSeconds int `yaml:"request_timeout_seconds,omitempty"`
+	// MaxAttempts is the most requests made for one callback. Network
+	// errors and 5xx answers are retried with exponential backoff; any other
+	// answer is final. Default: 5.
+	MaxAttempts int `yaml:"max_attempts,omitempty"`
+	// MaxFindingsBytes is the largest structured output sent as the
+	// callback's findings; larger output is replaced by null and a reason.
+	// Default: 1048576 (1 MiB).
+	MaxFindingsBytes int `yaml:"max_findings_bytes,omitempty"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.
@@ -312,9 +358,50 @@ type EnginesConfig struct {
 	FallbackEngines []string                `yaml:"fallback_engines"`
 	ClaudeCode      *ClaudeCodeEngineConfig `yaml:"claude-code,omitempty"`
 	Codex           *CodexEngineConfig      `yaml:"codex,omitempty"`
+	Command         *command.Config         `yaml:"command,omitempty"`
 	Aider           *AiderEngineConfig      `yaml:"aider,omitempty"`
 	OpenCode        *OpenCodeEngineConfig   `yaml:"opencode,omitempty"`
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
+}
+
+// DefaultChain returns the configured engines in their attempt order.
+func (e EnginesConfig) DefaultChain() []string {
+	first := e.Default
+	if first == "" {
+		first = claudeCodeEngine
+	}
+	return append([]string{first}, e.FallbackEngines...)
+}
+
+// PromptEngineChain selects available engines that accept role-specific prompts.
+func PromptEngineChain(names []string, available func(string) bool) []string {
+	var eligible []string
+	for _, name := range names {
+		if name != command.Name && available(name) {
+			eligible = append(eligible, name)
+		}
+	}
+	return eligible
+}
+
+func (e EnginesConfig) enablesPromptEngine(name string) bool {
+	return e.configuredPromptEngine(name) != nil
+}
+
+func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {
+	switch {
+	case name == claudeCodeEngine:
+		return claudecode.New()
+	case name == "aider" && e.Aider != nil:
+		return aider.New()
+	case name == "cline" && e.Cline != nil:
+		return cline.New()
+	case name == "codex" && e.Codex != nil:
+		return codex.New()
+	case name == "opencode" && e.OpenCode != nil:
+		return opencode.New()
+	}
+	return nil
 }
 
 // ImageFor returns the configured container image for the named engine, or an
@@ -881,8 +968,7 @@ type TranscriptConfig struct {
 // This allows operators to inject secrets from Kubernetes Secrets (via the
 // chart's env/envFrom values) without baking them into the ArgoCD-tracked
 // configuration. Unset variables expand to empty strings per os.ExpandEnv
-// semantics. The expansion is not escapable — a literal "$" followed by
-// an identifier must be supplied via an env var.
+// semantics. The Kubernetes escape $$(NAME) is preserved.
 //
 // Important: wrap every reference in YAML double quotes. Substitution
 // happens on the raw bytes before YAML parsing, so a substituted value
@@ -902,7 +988,11 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 
-	data = []byte(os.ExpandEnv(string(data)))
+	parts := strings.Split(string(data), "$$(")
+	for i, part := range parts {
+		parts[i] = os.ExpandEnv(part)
+	}
+	data = []byte(strings.Join(parts, "$$("))
 
 	cfg := &Config{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {

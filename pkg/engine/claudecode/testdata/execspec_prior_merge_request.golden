@@ -18,6 +18,7 @@
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "OSMIA_REPO_URL": "https://github.com/org/repo",
     "OSMIA_TASK_ID": "task-priormr-1",
+    "OSMIA_TASK_RUN_ID": "tr-fresh-1",
     "OSMIA_TICKET_ID": "TICKET-100"
   },
   "secret_key_refs": {

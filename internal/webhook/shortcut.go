@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,13 @@ import (
 
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+// ShortcutBackend resolves webhook stories against the polling configuration.
+type ShortcutBackend interface {
+	IsTriggerState(id int64) bool
+	// ReadyTicket returns a nil ticket for a missing or ineligible story.
+	ReadyTicket(ctx context.Context, storyID int) (*ticketing.Ticket, error)
+}
 
 // scWebhookPayload is the subset of a Shortcut webhook delivery we parse.
 type scWebhookPayload struct {
@@ -48,10 +56,17 @@ type scWorkflowStateChange struct {
 	New int `json:"new"`
 }
 
-// handleShortcut processes incoming Shortcut webhook deliveries. It optionally
-// validates the webhook signature if a secret is configured, then parses
-// story update events into tickets.
+// handleShortcut processes incoming Shortcut webhook deliveries. It
+// validates the Payload-Signature header against the configured secret,
+// then parses story update events into tickets.
 func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
+	secret := s.secrets["shortcut"]
+	if secret == "" {
+		s.logger.Error("shortcut webhook secret not configured")
+		http.Error(w, "webhook secret not configured", http.StatusInternalServerError)
+		return
+	}
+
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		s.logger.Error("failed to read request body", slog.String("error", err.Error()))
@@ -59,15 +74,10 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate signature if a secret is configured.
-	secret := s.secrets["shortcut"]
-	if secret != "" {
-		sigHeader := r.Header.Get("X-Shortcut-Signature")
-		if !validateShortcutSignature(body, sigHeader, secret) {
-			s.logger.Warn("invalid shortcut webhook signature")
-			http.Error(w, "invalid signature", http.StatusUnauthorized)
-			return
-		}
+	if !validateShortcutSignature(body, r.Header.Get("Payload-Signature"), secret) {
+		s.logger.Warn("invalid shortcut webhook signature")
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
 	}
 
 	var payload scWebhookPayload
@@ -77,25 +87,28 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extract tickets from story_update actions, optionally filtering to only
-	// those where the workflow state transitioned to the configured target.
 	var tickets []ticketing.Ticket
 	for _, action := range payload.Actions {
 		if action.EntityType != "story" || action.Action != "update" {
 			continue
 		}
 
-		// If a target state ID is configured, only forward events where the
-		// workflow state changed to that specific state. This prevents every
-		// unrelated story edit (description change, comment, etc.) from
-		// reaching the controller.
-		if s.shortcutTargetStateID != 0 {
+		if s.shortcutBackend != nil {
 			if action.Changes.WorkflowState == nil ||
-				action.Changes.WorkflowState.New != int(s.shortcutTargetStateID) {
+				!s.shortcutBackend.IsTriggerState(int64(action.Changes.WorkflowState.New)) {
 				continue
 			}
+			ticket, err := s.shortcutBackend.ReadyTicket(r.Context(), action.ID)
+			if err != nil {
+				s.logger.Error("failed to hydrate shortcut story", slog.String("error", err.Error()))
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if ticket != nil {
+				tickets = append(tickets, *ticket)
+			}
+			continue
 		}
-
 		ticket := ticketing.Ticket{
 			ID:          strconv.Itoa(action.ID),
 			Title:       action.Name,
@@ -111,16 +124,13 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(tickets) == 0 {
-		s.logger.Debug("no relevant story updates in shortcut webhook",
-			slog.Int64("target_state_id", s.shortcutTargetStateID),
-		)
+		s.logger.Debug("no relevant story updates in shortcut webhook")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	if err := s.handler.HandleWebhookEvent(r.Context(), "shortcut", tickets); err != nil {
-		s.logger.Error("failed to handle shortcut webhook event", slog.String("error", err.Error()))
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.writeEventError(w, "shortcut", err)
 		return
 	}
 
@@ -130,7 +140,7 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// validateShortcutSignature checks the X-Shortcut-Signature header against
+// validateShortcutSignature checks the Payload-Signature header against
 // the HMAC-SHA256 of the request body.
 func validateShortcutSignature(body []byte, sigHeader, secret string) bool {
 	if sigHeader == "" {

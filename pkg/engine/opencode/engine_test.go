@@ -25,6 +25,7 @@ func TestInterfaceVersion(t *testing.T) {
 func TestBuildExecutionSpec(t *testing.T) {
 	baseTask := engine.Task{
 		ID:          "task-1",
+		TaskRunID:   "tr-1",
 		TicketID:    "TICKET-42",
 		Title:       "Fix login bug",
 		Description: "The login page returns a 500 error when the password is empty.",
@@ -83,6 +84,7 @@ func TestBuildExecutionSpec(t *testing.T) {
 			},
 			check: func(t *testing.T, spec *engine.ExecutionSpec) {
 				assert.Equal(t, "task-1", spec.Env["OSMIA_TASK_ID"])
+				assert.Equal(t, "tr-1", spec.Env["OSMIA_TASK_RUN_ID"])
 				assert.Equal(t, "TICKET-42", spec.Env["OSMIA_TICKET_ID"])
 				assert.Equal(t, "https://github.com/org/repo", spec.Env["OSMIA_REPO_URL"])
 			},

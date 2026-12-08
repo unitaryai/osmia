@@ -246,10 +246,10 @@ func TestResolvePodName_UsesJobName(t *testing.T) {
 	)
 	r := NewReconciler(&config.Config{}, testLogger(), WithK8sClient(client), WithNamespace(recoveryNamespace))
 
-	got, err := r.resolvePodName(context.Background(), "osmia-tr-1-fb2")
+	got, err := r.resolveAgentPod(context.Background(), "osmia-tr-1-fb2")
 
 	require.NoError(t, err)
-	assert.Equal(t, "fallback-attempt", got)
+	assert.Equal(t, "fallback-attempt", got.Name)
 }
 
 // TestLaunchFallbackJob_PersistsNewJob checks the fallback launch is saved,
@@ -301,11 +301,12 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
 	k8s := fake.NewSimpleClientset()
 	cfg := testConfig()
-	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2, JudgeEngine: "claude-code"}
+	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2}
 	coordinator := tournament.NewCoordinator(testLogger())
+	judge := &capturingEngine{mockEngine: mockEngine{name: "claude-code"}}
 	r := NewReconciler(cfg, testLogger(),
-		WithEngine(&mockEngine{name: "claude-code"}),
-		WithEngine(&mockEngine{name: "codex"}),
+		WithEngine(judge),
+		WithEngine(&mockEngine{name: "aider"}),
 		WithTicketing(newMockTicketing(nil)),
 		WithJobBuilder(&mockJobBuilder{}),
 		WithK8sClient(k8s),
@@ -327,6 +328,10 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	}
 	r.launchJudge(ctx, tournamentID)
 
+	judgeRun := r.taskRuns["TICKET-T-judge"]
+	require.NotNil(t, judgeRun)
+	assert.Equal(t, "claude-code", judgeRun.CurrentEngine)
+	assert.Equal(t, judgeRun.ID, judge.lastTask.TaskRunID)
 	runs, err = store.List(ctx)
 	require.NoError(t, err)
 	require.Len(t, runs, 3, "two candidates and a judge")
@@ -436,9 +441,9 @@ func TestResolvePodName_RetriesListErrors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	got, err := r.resolvePodName(ctx, "osmia-tr-1")
+	got, err := r.resolveAgentPod(ctx, "osmia-tr-1")
 
 	require.NoError(t, err)
-	assert.Equal(t, "agent-pod", got)
+	assert.Equal(t, "agent-pod", got.Name)
 	assert.Zero(t, failures, "both failed lists were retried")
 }

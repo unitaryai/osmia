@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -21,6 +22,7 @@ import (
 	restfake "k8s.io/client-go/rest/fake"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/sessionstore"
 	"github.com/unitaryai/osmia/internal/taskrun"
@@ -406,6 +408,8 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 			defer r.stopEarly()
 
 			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: tt.repo}
+			before := testutil.ToFloat64(metrics.ActiveJobs)
+			t.Cleanup(func() { metrics.ActiveJobs.Set(before) })
 			err := r.ProcessTicket(ctx, ticket)
 			if tt.approved {
 				require.NoError(t, err)
@@ -429,8 +433,44 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 				assert.False(t, action.Matches("create", "jobs"), "refusal created a Job")
 			}
 			assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
+			assert.InDelta(t, before, testutil.ToFloat64(metrics.ActiveJobs), 0, "refused new launch must leave the active-job gauge unchanged")
 		})
 	}
+}
+
+func TestRepositorySecretRefusalReleasesActiveRetryJob(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Engines.Default = command.Name
+	const repo = "https://gitlab.com/team/repo"
+	engineConfig := command.Config{
+		Image: "tool:v1", Command: []string{"tool"},
+		RepositorySecrets: map[string]string{repo: "repo-auth"},
+		SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+	}
+	r := NewReconciler(cfg, testLogger(), WithEngine(command.New(engineConfig)),
+		WithTicketing(newMockTicketing(nil)), WithJobBuilder(&mockJobBuilder{}),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace("test-ns"))
+	defer r.stopEarly()
+
+	before := testutil.ToFloat64(metrics.ActiveJobs)
+	t.Cleanup(func() { metrics.ActiveJobs.Set(before) })
+	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: repo}
+	require.NoError(t, r.ProcessTicket(ctx, ticket))
+	runs, err := r.taskRunStore.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	tr, ok := r.GetTaskRun(runs[0].IdempotencyKey)
+	require.True(t, ok)
+	require.InDelta(t, before+1, testutil.ToFloat64(metrics.ActiveJobs), 0)
+
+	engineConfig.RepositorySecrets = map[string]string{"https://gitlab.com/team/other": "other-auth"}
+	r.engines[command.Name] = command.New(engineConfig)
+	require.NoError(t, r.retryOrFinishFailedRun(ctx, tr, "initial job failed", true))
+
+	assert.True(t, tr.IsTerminal())
+	assert.Contains(t, tr.FailureReason, command.ErrNoRepositorySecret.Error())
+	assert.InDelta(t, before, testutil.ToFloat64(metrics.ActiveJobs), 0, "refused retry must release exactly one active job")
 }
 
 func TestRepositoryUserinfoIsNeverSaved(t *testing.T) {

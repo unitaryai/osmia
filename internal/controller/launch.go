@@ -268,7 +268,8 @@ func (r *Reconciler) failRepositorySecretLaunch(ctx context.Context, tr *taskrun
 
 func (r *Reconciler) failUnstartedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
-	replacingActiveJob := tr.State == taskrun.StateRetrying
+	// A run awaiting its first Job can already be tracked for approval.
+	replacingActiveJob := tr.State == taskrun.StateRetrying && r.taskRuns[tr.IdempotencyKey] == tr
 	if err := tr.Transition(taskrun.StateFailed); err != nil {
 		r.mu.Unlock()
 		r.logger.ErrorContext(ctx, "failed to record launch refusal",
@@ -283,5 +284,8 @@ func (r *Reconciler) failUnstartedRun(ctx context.Context, tr *taskrun.TaskRun, 
 	if replacingActiveJob {
 		metrics.ActiveJobs.Dec()
 	}
-	r.finishFailedRun(ctx, tr, reason)
+	if err := r.finishFailedRun(ctx, tr, reason); err != nil {
+		r.logger.ErrorContext(ctx, "failed to handle launch refusal",
+			"task_run_id", tr.ID, "error", err)
+	}
 }

@@ -1697,7 +1697,7 @@ func (r *Reconciler) retryOrFinishFailedRun(ctx context.Context, tr *taskrun.Tas
 	tr.FailureReason = reason
 	r.mu.Unlock()
 
-	return r.finishFailedRun(ctx, tr, reason)
+	return r.finishFailedJobRun(ctx, tr, reason)
 }
 
 // deleteUnrecordedJob removes a Job whose create call returned an error.
@@ -1742,16 +1742,20 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	tr.DeadlineExceeded = false
 	r.mu.Unlock()
 
+	return r.finishFailedJobRun(ctx, tr, reason)
+}
+
+func (r *Reconciler) finishFailedJobRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
+	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
+	if tracked == tr {
+		metrics.ActiveJobs.Dec()
+	}
 	return r.finishFailedRun(ctx, tr, reason)
 }
 
 // finishFailedRun saves terminal failure before recording its outcome.
 // A failed save leaves the ticket update for recovery.
 func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
-	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
-	if tracked == tr {
-		metrics.ActiveJobs.Dec()
-	}
 	defer r.cleanupHeartbeat(tr.ID)
 	if err := r.saveFailedRun(ctx, tr); err != nil {
 		return fmt.Errorf("save failed task run: %w", err)

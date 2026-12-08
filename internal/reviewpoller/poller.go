@@ -548,7 +548,7 @@ func (req FollowUpRequest) Description() string {
 	if req.FailedPipeline != nil {
 		writeFailedPipeline(&sb, req.FailedPipeline)
 	}
-	if len(req.Comments) > 0 {
+	if len(req.Comments) > 0 || req.FailedPipeline == nil {
 		writeReviewComments(&sb, req.Comments)
 	}
 

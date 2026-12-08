@@ -64,7 +64,7 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	var tracked bool
 	var recordedBranch string
 	for _, tr := range runs {
-		if tr.ReviewPRURL != "" {
+		if tr.ReviewPRURL != "" || !r.hasTicketLifecycle(tr) {
 			continue
 		}
 		matchesResult := validatedMergeRequestURL(tr.Result) == req.PRURL
@@ -147,7 +147,6 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	// The generic retry path cannot recreate the review inputs.
 	tr.MaxRetries = 0
 	tr.EngineAttempts = []string{engineName}
-	tr.TicketLabels = slices.Clone(req.Labels)
 	tagTaskRun(tr, usecase.NameTicketing)
 	tr.ParentTicketID = req.TicketID
 	tr.ReviewPRURL = req.PRURL
@@ -190,6 +189,7 @@ func (r *Reconciler) buildReviewFollowUp(ctx context.Context, req reviewpoller.F
 	parentTicket := r.ticketCache[req.TicketID]
 	r.mu.RUnlock()
 	task.TicketURL = parentTicket.ExternalURL
+	recordTaskOnRun(tr, task)
 
 	spec, err := r.engines[engineName].BuildExecutionSpec(task, r.baseEngineConfig(ctx, engineName))
 	if err != nil {

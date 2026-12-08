@@ -50,9 +50,10 @@ func eventTypeSuffix(eventType string) string {
 }
 
 // ProcessIncidentEvent launches an agent run in response to an
-// incident.io webhook event, bypassing the SCM ticketing pipeline. It is
-// the entry point that webhook.IncidentHandler implementations should
-// call (typically through an adapter in cmd/osmia/main.go).
+// incident.io webhook event, bypassing the SCM ticketing pipeline. It does
+// not check the concurrent job limit: webhook.IncidentHandler
+// implementations should call AdmitIncidentEvent, which does and then
+// calls this (see the adapter in cmd/osmia/main.go).
 //
 // Idempotency: keyed on incident_id:event_type so that "incident_created_v2"
 // and "incident_status_updated_v2" for the same incident produce distinct
@@ -71,11 +72,11 @@ func eventTypeSuffix(eventType string) string {
 // Known limitation: when this TaskRun completes, handleJobComplete will
 // call r.ticketing.MarkComplete with the incident ID as the TicketID,
 // which the configured ticketing backend will not recognise. The
-// resulting "not found" error is logged but non-fatal. The clean fix
-// requires the use-case-aware completion-handler dispatch that the
-// upcoming abstraction will provide.
+// resulting "not found" error is logged but non-fatal. This happens because
+// the incident-triage use case still has usecase.Gates.TicketLifecycle set;
+// clearing it, as the review use case does, is the fix.
 func (r *Reconciler) ProcessIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
-	idempotencyKey := evt.Incident.ID + ":" + evt.EventType
+	idempotencyKey := incidentIdempotencyKey(evt)
 
 	r.mu.RLock()
 	if existing, ok := r.taskRuns[idempotencyKey]; ok {
@@ -180,6 +181,13 @@ func (r *Reconciler) ProcessIncidentEvent(ctx context.Context, evt webhook.Incid
 		LogFields:      []any{"incident_id", evt.Incident.ID, "event_type", evt.EventType},
 	})
 	return err
+}
+
+// incidentIdempotencyKey is the key an incident event's run is tracked
+// under: the incident ID and the event type, so a status update for an
+// incident is not mistaken for its creation.
+func incidentIdempotencyKey(evt webhook.IncidentEvent) string {
+	return evt.Incident.ID + ":" + evt.EventType
 }
 
 // incidentLabels assembles the `osmia:*:*` labels the agent's user prompt

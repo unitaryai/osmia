@@ -82,7 +82,7 @@ func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Tick
 	tr.ApprovalGateType = "missing_repo_url"
 
 	r.mu.Lock()
-	r.taskRuns[idempotencyKey] = tr
+	r.trackRun(idempotencyKey, tr)
 	r.engineChains[idempotencyKey] = engineChain
 	tr.EngineChain = engineChain
 	r.mu.Unlock()

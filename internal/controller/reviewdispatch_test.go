@@ -338,6 +338,7 @@ func (f *reviewFixture) restart(cfg config.ReviewResponseConfig) {
 	f.t.Cleanup(r.stopEarly)
 	f.reconciler = r
 	require.True(f.t, r.restoreRunningJobs(f.ctx))
+	r.jobsRecovered.Store(true)
 	r.restoreReviewTracking(f.ctx)
 }
 

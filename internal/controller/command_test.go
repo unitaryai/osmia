@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -33,28 +34,32 @@ import (
 
 const (
 	commandMRURL      = "https://gitlab.com/team/repo/-/merge_requests/42"
-	commandSummary    = "bob fix (abcdef123456)"
+	commandSummary    = "driver fix (abcdef123456)"
 	commandSuccessLog = `{"type":"result","success":true,"summary":"` + commandSummary + `\n\n` + commandMRURL + `","branch_name":"tool/check","merge_request_url":"` + commandMRURL + `"}`
 	ownedCommandPod   = `{"metadata":{"name":"tool-pod","uid":"tool-pod-uid","ownerReferences":[{"kind":"Job","name":"tool-job","uid":"tool-job-uid","controller":true}]},"status":{"phase":"Succeeded","containerStatuses":[{"name":"agent","state":{"terminated":{"startedAt":"2026-12-05T10:00:00Z"}}}]}}`
 )
 
 func TestCommandJobCompletion(t *testing.T) {
 	const reportedFailure = `{"type": "result", "success": false, "summary": "admission_refused"}`
+	const waiting = `"waiting":{"reason":"ImagePullBackOff"}`
 	tests := []struct {
-		name, log, pods, wantReason                                            string
-		legacy, jobFailed, follow, renamed, wantRetry, wantFailure, noFallback bool
+		name, log, pods, followPods, wantReason                                          string
+		legacy, jobFailed, deadline, follow, renamed, wantRetry, wantFailure, noFallback bool
 	}{
 		{name: "no result", wantFailure: true},
 		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
 		{name: "trailing diagnostic", log: commandSuccessLog + "\ncleanup diagnostic\n", follow: true, renamed: true, wantFailure: true},
 		{name: "reported failure preserves the tool summary", log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
 		{name: "reported failure permits fallback", log: reportedFailure, wantRetry: true},
-		{name: "failed Job cannot succeed on a valid result", jobFailed: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "failed Job cannot succeed on a valid result", jobFailed: true, deadline: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
 		{name: "replacement pod supersedes cached result", log: commandSuccessLog, follow: true, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
 		{name: "another Job cannot supply result", log: commandSuccessLog, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
 		{name: "multiple successful pods make outcome unknown", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantFailure: true},
 		{name: "unknown termination blocks fallback", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), log: reportedFailure, wantFailure: true, wantReason: "job exited"},
 		{name: "pre-start deadline permits fallback", jobFailed: true, pods: neverStartedCommandPod, wantRetry: true},
+		{name: "container cannot run permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"ContainerCannotRun"}`, 1), wantRetry: true},
+		{name: "start error permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"StartError"}`, 1), wantRetry: true},
+		{name: "missing previously started pod blocks fallback", jobFailed: true, followPods: ownedCommandPod, pods: " ", wantFailure: true, wantReason: "job exited"},
 		{name: "legacy engine can succeed without a result", legacy: true},
 		{name: "reported failure with non-zero exit", log: `{"type":"result","success":false,"summary":"check failed"}`, wantFailure: true, wantReason: "check failed", jobFailed: true, noFallback: true},
 		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog},
@@ -79,6 +84,9 @@ func TestCommandJobCompletion(t *testing.T) {
 				switch req.URL.Path {
 				case "/api/v1/namespaces/test-ns/pods":
 					pods := tt.pods
+					if tt.followPods != "" && (pods == "" || strings.HasPrefix(req.URL.Query().Get("labelSelector"), batchv1.JobNameLabel+"=")) {
+						pods = tt.followPods
+					}
 					if pods == "" {
 						pods = ownedCommandPod
 						if tt.jobFailed {
@@ -87,6 +95,9 @@ func TestCommandJobCompletion(t *testing.T) {
 					}
 					body = `{"kind":"PodList","apiVersion":"v1","items":[` + pods + `]}`
 				case "/api/v1/namespaces/test-ns/pods/tool-pod/log":
+					if tt.followPods != "" {
+						return commandAPIResponse(http.StatusBadRequest, "text/plain", "log unavailable"), nil
+					}
 					contentType, body = "text/plain", tt.log
 					if strings.Contains(tt.pods, "replacement-pod") {
 						body = `{"type":"result","success":true,"summary":"earlier pod"}`
@@ -94,11 +105,14 @@ func TestCommandJobCompletion(t *testing.T) {
 				case "/api/v1/namespaces/test-ns/pods/replacement-pod/log":
 					contentType, body = "text/plain", commandSuccessLog
 				case "/apis/batch/v1/namespaces/test-ns/jobs/tool-job":
-					condition := "Complete"
+					condition, reason := "Complete", ""
 					if tt.jobFailed {
 						condition = "Failed"
 					}
-					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","message":"job exited"}]}}`, condition)
+					if tt.deadline {
+						reason = "DeadlineExceeded"
+					}
+					body = fmt.Sprintf(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"tool-job","uid":"tool-job-uid"},"status":{"conditions":[{"type":%q,"status":"True","reason":%q,"message":"job exited"}]}}`, condition, reason)
 				default:
 					if req.Method == http.MethodPost {
 						created++
@@ -120,8 +134,11 @@ func TestCommandJobCompletion(t *testing.T) {
 				r.engineChains[tr.IdempotencyKey] = []string{eng.Name(), "codex"}
 			}
 
-			if tt.follow {
+			if tt.follow || tt.followPods != "" {
 				r.startStreamReader(ctx, tr)
+			}
+			if tt.followPods != "" {
+				r.drainStreamReader(ctx, tr.ID)
 			}
 			r.checkJobStatus(ctx, tr)
 
@@ -135,10 +152,12 @@ func TestCommandJobCompletion(t *testing.T) {
 			if tt.wantFailure {
 				assert.Zero(t, created)
 				assert.Equal(t, taskrun.StateFailed, tr.State)
+				assert.Equal(t, tt.deadline, tr.DeadlineExceeded)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
 				require.Len(t, tb.failReasons, 1)
 				if tt.wantReason != "" {
 					assert.Contains(t, tb.failReasons[0], tt.wantReason)
+					assert.Contains(t, tr.FailureReason, tt.wantReason)
 				}
 				assert.Empty(t, tb.markedComplete)
 				return
@@ -216,15 +235,19 @@ func commandEngine() *command.Engine {
 }
 
 func TestCommandJobLaunchCollectsResult(t *testing.T) {
+	const costLog = "{\"type\":\"cost\",\"input_tokens\":10,\"output_tokens\":5,\"cost_usd\":0.01}\n" +
+		"{\"type\":\"cost\",\"input_tokens\":20,\"output_tokens\":7,\"cost_usd\":0.02}\n"
 	tests := []struct {
 		name          string
 		fallback      bool
 		followError   bool
 		snapshotFails int32
 		wantFailure   bool
+		costLog       string
 	}{
 		{name: "fallback follows command pod logs", fallback: true, snapshotFails: 10},
-		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1},
+		{name: "transport failure recovers result and latest cost from completed logs", followError: true, snapshotFails: 1, costLog: costLog},
+		{name: "completed logs without cost record zero usage", followError: true},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
 	}
 	for _, tt := range tests {
@@ -257,7 +280,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 							return commandAPIResponse(http.StatusOK, "text/plain", commandSuccessLog), nil
 						}
 					} else if reads.Add(1) > tt.snapshotFails {
-						return commandAPIResponse(http.StatusOK, "text/plain", commandSuccessLog), nil
+						return commandAPIResponse(http.StatusOK, "text/plain", tt.costLog+commandSuccessLog), nil
 					}
 					return commandAPIResponse(http.StatusInternalServerError, "text/plain", "log unavailable"), nil
 				default:
@@ -295,6 +318,13 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, command.Name, saved.ResultEngine)
 			assert.Equal(t, "tool/check", saved.Result.BranchName)
+			if tt.costLog != "" {
+				assert.Equal(t, 0.02, tr.Result.CostEstimateUSD)
+				assert.Equal(t, &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}, tr.Result.TokenUsage)
+			} else {
+				assert.Zero(t, tr.Result.CostEstimateUSD)
+				assert.Equal(t, &engine.TokenUsage{}, tr.Result.TokenUsage)
+			}
 		})
 	}
 }
@@ -305,6 +335,50 @@ func commandAPIResponse(status int, contentType, body string) *http.Response {
 		Header:     http.Header{"Content-Type": {contentType}},
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
+}
+
+func TestReviewFollowUpUsesEligibleFallback(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Engines.Default = command.Name
+	cfg.Engines.FallbackEngines = []string{"codex", command.Name}
+
+	const branch = "feature/widget"
+	origin := succeeded("origin", reviewTestMR, time.Now().Add(-time.Minute))
+	origin.Engine, origin.CurrentEngine, origin.ResultEngine = command.Name, "codex", "codex"
+	origin.EngineAttempts = []string{command.Name, "codex"}
+	origin.MergeRequestEngines = map[string]string{reviewTestMR: "codex"}
+	origin.RepoURL, origin.Result.BranchName = reviewTestRepo, branch
+	store := taskrun.NewMemoryStore()
+	require.NoError(t, store.Save(ctx, origin))
+
+	backend := &commandReviewSCM{
+		status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: reviewTestRepo},
+		comments: []scm.ReviewComment{
+			{ID: "1", Author: "reviewer", Body: "Please fix the error handling.", Created: time.Now()},
+		},
+	}
+	poller := reviewpoller.New(cfg.ReviewResponse, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}),
+		WithTaskRunStore(store), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(fake.NewSimpleClientset()),
+		WithNamespace("test-ns"), WithReviewPoller(poller), WithSCMBackend(backend))
+	defer r.stopEarly()
+
+	r.restoreReviewTracking(ctx)
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	require.True(t, r.processFollowUpTask(ctx, requests[0]))
+
+	runs, err := store.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	followUp := runs[0]
+	if followUp.ID == origin.ID {
+		followUp = runs[1]
+	}
+	assert.Equal(t, []string{"codex"}, followUp.EngineChain)
+	assert.Equal(t, "codex", followUp.CurrentEngine)
 }
 
 func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {

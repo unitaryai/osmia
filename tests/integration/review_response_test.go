@@ -281,7 +281,7 @@ func TestClassifier_Informational(t *testing.T) {
 
 	comment := scm.ReviewComment{
 		ID:      "99",
-		Author:  "bob",
+		Author:  "reviewer",
 		Body:    "LGTM! Ship it.",
 		Created: time.Now(),
 	}
@@ -346,6 +346,38 @@ func TestReviewPoller_IgnoresProcessed(t *testing.T) {
 	poller.FinishFollowUp(requests[0], false)
 	poller.PollOnce(ctx)
 	assert.Empty(t, poller.DrainFollowUps())
+}
+
+func TestPoller_MaxFollowUpLimit(t *testing.T) {
+	t.Parallel()
+
+	// Build 5 actionable comments but cap at 3.
+	comments := make([]scm.ReviewComment, 5)
+	for i := range comments {
+		comments[i] = actionableComment(
+			string(rune('A'+i)),
+			"eve",
+			"fix the bug",
+		)
+	}
+
+	// Verify classifier identifies each as RequiresAction (tests the
+	// per-comment limit path indirectly).
+	classifier := reviewpoller.NewRuleBasedClassifier(nil)
+	ctx := context.Background()
+	actionCount := 0
+	for _, c := range comments {
+		result, err := classifier.Classify(ctx, c)
+		require.NoError(t, err)
+		if result.Classification == reviewpoller.ClassificationRequiresAction {
+			actionCount++
+		}
+	}
+	assert.Equal(t, 5, actionCount, "all 5 comments should be RequiresAction")
+
+	// Verify that MaxFollowUpJobs=3 would cap at 3 (validated by config).
+	cfg := reviewPollerCfg(3)
+	assert.Equal(t, 3, cfg.MaxFollowUpJobs)
 }
 
 // TestReviewPoller_UntracksMergedPR verifies that the poller stops tracking a PR

@@ -64,6 +64,23 @@ func TestReviewFollowUpKeepsOriginalProfileLabelsAfterRecovery(t *testing.T) {
 	assert.Equal(t, wantLabels, eng.lastTask.Labels, "dispatch uses the verified profile after the cache changes")
 }
 
+func TestProcessFollowUpTaskCarriesParentLabels(t *testing.T) {
+	fixture := newReviewFixture(t, config.ReviewResponseConfig{})
+	origin, err := fixture.store.Get(fixture.ctx, "origin")
+	require.NoError(t, err)
+	origin.TicketLabels = []string{"osmia-plugins:build", "lang:go"}
+	require.NoError(t, fixture.store.Save(fixture.ctx, origin))
+	fixture.reconciler.ticketCache[origin.TicketID] = ticketing.Ticket{
+		ID: origin.TicketID, Labels: origin.TicketLabels,
+	}
+
+	fixture.feedback("Please fix the error handling.")
+	fixture.pollAndReconcile()
+
+	require.Equal(t, 1, fixture.engine.buildCalled)
+	assert.Equal(t, origin.TicketLabels, fixture.engine.lastTask.Labels)
+}
+
 func TestResultEngineKeepsFirstReporterForEachMR(t *testing.T) {
 	const firstMR = "https://gitlab.com/team/repo/-/merge_requests/7"
 	const secondMR = "https://gitlab.com/team/repo/-/merge_requests/8"
@@ -84,4 +101,49 @@ func TestResultEngineKeepsFirstReporterForEachMR(t *testing.T) {
 	recordAttemptResult(tr, &engine.TaskResult{Success: true})
 	assert.Equal(t, firstMR, completedResult(tr).MergeRequestURL)
 	assert.Equal(t, "claude-code", tr.ResultEngine, "a result without an MR inherits the previous MR's provenance")
+}
+
+// TestProcessFollowUpTaskRecordsTask checks that a review follow-up records
+// its task on the run, so a retry or fallback, which starts from the run,
+// keeps the repository, prompt and labels. The run's synthetic ticket ID has
+// no ticket cache entry to supply them.
+func TestProcessFollowUpTaskRecordsTask(t *testing.T) {
+	ctx := context.Background()
+	backend := &commandReviewSCM{
+		status: scm.PullRequest{State: "open", BranchName: "feature/widget", SourceRepoURL: reviewTestRepo},
+	}
+	r := NewReconciler(&config.Config{}, testLogger(),
+		WithEngine(&recordingEngine{name: "claude-code"}),
+		WithJobBuilder(&mockJobBuilder{}),
+		WithK8sClient(fake.NewSimpleClientset()),
+		WithNamespace("test-ns"),
+		WithSCMBackend(backend),
+	)
+	defer r.stopEarly()
+
+	req := reviewpoller.FollowUpRequest{
+		TicketID:            "sc-1",
+		OriginalTitle:       "Add a widget",
+		OriginalDescription: "Build the widget.",
+		SourceRepoURL:       reviewTestRepo,
+		PRURL:               reviewTestMR,
+		BranchName:          "feature/widget",
+		EngineName:          "claude-code",
+		Labels:              []string{"osmia-plugins:build"},
+		Comments: []reviewpoller.ClassifiedComment{
+			{ReviewComment: scm.ReviewComment{ID: "1", Body: "Address the review comments."}},
+		},
+	}
+	require.True(t, r.processFollowUpTask(ctx, req))
+
+	runs, err := r.taskRunStore.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	followUp := runs[0]
+	delete(r.ticketCache, followUp.TicketID)
+	retry := r.taskForRun(followUp)
+	assert.Equal(t, reviewTestRepo, retry.RepoURL)
+	assert.Equal(t, "Add a widget [review follow-up]", retry.Title)
+	assert.Equal(t, req.Description(), retry.Description)
+	assert.Equal(t, []string{"osmia-plugins:build"}, retry.Labels)
 }

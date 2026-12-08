@@ -455,6 +455,49 @@ func TestPoller_Start_StopsOnContextCancelled(t *testing.T) {
 	}
 }
 
+// TestBuildEnrichedDescription covers the follow-up description's formatting
+// for zero, one (with and without file position), and multiple comments.
+func TestBuildEnrichedDescription(t *testing.T) {
+	t.Run("no comments", func(t *testing.T) {
+		got := (FollowUpRequest{OriginalDescription: "Original description."}).Description()
+		assert.Contains(t, got, "Original description.")
+		assert.Contains(t, got, "# Review Comments")
+		assert.Contains(t, got, "Please address all of the above review comments.")
+	})
+
+	t.Run("single comment with FilePath and Line", func(t *testing.T) {
+		comments := []ClassifiedComment{
+			{
+				ReviewComment: scm.ReviewComment{Author: "alice", Body: "fix this", FilePath: "main.go", Line: 42},
+			},
+		}
+		got := (FollowUpRequest{OriginalDescription: "Original description.", Comments: comments}).Description()
+		assert.Contains(t, got, "Comment from @alice")
+		assert.Contains(t, got, "> fix this")
+		assert.Contains(t, got, "main.go:42")
+	})
+
+	t.Run("single comment without FilePath", func(t *testing.T) {
+		comments := []ClassifiedComment{
+			{ReviewComment: scm.ReviewComment{Author: "reviewer", Body: "please improve this"}},
+		}
+		got := (FollowUpRequest{OriginalDescription: "Original description.", Comments: comments}).Description()
+		assert.Contains(t, got, "Comment from @reviewer")
+		assert.NotContains(t, got, ".go:")
+	})
+
+	t.Run("multiple comments use a separator between entries", func(t *testing.T) {
+		comments := []ClassifiedComment{
+			{ReviewComment: scm.ReviewComment{Author: "alice", Body: "first comment"}},
+			{ReviewComment: scm.ReviewComment{Author: "reviewer", Body: "second comment"}},
+		}
+		got := (FollowUpRequest{OriginalDescription: "Original description.", Comments: comments}).Description()
+		assert.Contains(t, got, "Comment from @alice")
+		assert.Contains(t, got, "Comment from @reviewer")
+		assert.Contains(t, got, "\n---\n")
+	})
+}
+
 // TestMeetsMinSeverity covers all ordered pairs across info/warning/error,
 // plus an unrecognised minSeverity value.
 func TestMeetsMinSeverity(t *testing.T) {

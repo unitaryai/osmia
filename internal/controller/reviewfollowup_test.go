@@ -62,7 +62,7 @@ func TestReviewFollowUpRejectsOversizedTransport(t *testing.T) {
 			r.restoreReviewTracking(ctx)
 			poller.PollOnce(ctx)
 			assert.Empty(t, backend.replies)
-			require.NoError(t, r.reconcileOnce(ctx))
+			require.True(t, r.tick(ctx, false))
 			jobs, err := client.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
 			assert.True(t, len(jobs.Items) == 0, "declined follow-ups must not create a job")

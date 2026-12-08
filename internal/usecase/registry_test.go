@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 func TestRegistry_RegisterAndGet(t *testing.T) {
@@ -15,11 +17,11 @@ func TestRegistry_RegisterAndGet(t *testing.T) {
 	}{
 		{
 			name: "registers and retrieves a definition",
-			def:  &Definition{Name: NameTicketing, ExecutionMode: ModeClonePushMR},
+			def:  &Definition{Name: NameTicketing, ExecutionMode: engine.ModeClonePushMR},
 		},
 		{
 			name: "registers and retrieves a second definition",
-			def:  &Definition{Name: NameIncidentTriage, ExecutionMode: ModeAPIRead},
+			def:  &Definition{Name: NameIncidentTriage, ExecutionMode: engine.ModeAPIRead},
 		},
 		{
 			name:        "rejects a nil definition",
@@ -28,7 +30,7 @@ func TestRegistry_RegisterAndGet(t *testing.T) {
 		},
 		{
 			name:        "rejects a definition with an empty name",
-			def:         &Definition{ExecutionMode: ModeReadOnly},
+			def:         &Definition{ExecutionMode: engine.ModeReadOnly},
 			registerErr: "empty name",
 		},
 	}
@@ -62,10 +64,10 @@ func TestRegistry_GetMissing(t *testing.T) {
 func TestRegistry_RegisterReplacesExisting(t *testing.T) {
 	reg := NewRegistry()
 
-	require.NoError(t, reg.Register(&Definition{Name: NameTicketing, ExecutionMode: ModeClonePushMR}))
-	require.NoError(t, reg.Register(&Definition{Name: NameTicketing, ExecutionMode: ModeReadOnly}))
+	require.NoError(t, reg.Register(&Definition{Name: NameTicketing, ExecutionMode: engine.ModeClonePushMR}))
+	require.NoError(t, reg.Register(&Definition{Name: NameTicketing, ExecutionMode: engine.ModeReadOnly}))
 
 	got, ok := reg.Get(NameTicketing)
 	require.True(t, ok)
-	assert.Equal(t, ModeReadOnly, got.ExecutionMode)
+	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
 }

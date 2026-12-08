@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -439,6 +440,30 @@ func TestBuildExecutionSpec(t *testing.T) {
 			},
 		},
 		{
+			name: "model for the run is passed as --model",
+			task: baseTask,
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+				Model:          "example-model",
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				idx := slices.Index(spec.Command, "--model")
+				require.GreaterOrEqual(t, idx, 0, "--model must be passed")
+				require.Less(t, idx+1, len(spec.Command))
+				assert.Equal(t, "example-model", spec.Command[idx+1])
+			},
+		},
+		{
+			name: "no model for the run omits --model",
+			task: baseTask,
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				assert.NotContains(t, spec.Command, "--model")
+			},
+		},
+		{
 			name: "no fallback model omits flag",
 			task: baseTask,
 			config: engine.EngineConfig{
@@ -653,6 +678,36 @@ func TestBuildExecutionSpec(t *testing.T) {
 			},
 			check: func(t *testing.T, spec *engine.ExecutionSpec) {
 				assert.NotContains(t, spec.Command, "--disallowedTools")
+			},
+		},
+		{
+			name: "read_only mode denies git write commands after the configured blacklist",
+			task: engine.Task{
+				ID:            "task-review",
+				Title:         "Review merge request",
+				RepoURL:       "https://gitlab.com/org/repo",
+				ExecutionMode: engine.ModeReadOnly,
+			},
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+				ToolBlacklist:  []string{"WebFetch"},
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				assert.Contains(t, spec.Command, "WebFetch,Bash(gh pr create:*),Bash(git checkout -B:*),Bash(git checkout -b:*),"+
+					"Bash(git commit:*),Bash(git push:*),Bash(git switch --create:*),"+
+					"Bash(git switch --force-create:*),Bash(git switch -C:*),Bash(git switch -c:*),"+
+					"Bash(glab mr create:*)")
+				assert.Equal(t, "read_only", spec.Env[engine.ExecutionModeEnvVar])
+			},
+		},
+		{
+			name: "unset execution mode adds no mode env var",
+			task: baseTask,
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				assert.NotContains(t, spec.Env, engine.ExecutionModeEnvVar)
 			},
 		},
 		// --- Skill injection tests ---

@@ -358,3 +358,20 @@ var (
 		},
 	)
 )
+
+// Callback metrics.
+var (
+	// CallbackDeliveriesTotal counts the callbacks of runs that have ended,
+	// by how their delivery finished: "delivered", "failed" (every attempt
+	// failed) or "not_sent" (refused before any request, for example
+	// because the URL is not allowed or no signing secret is configured).
+	CallbackDeliveriesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: "callback",
+			Name:      "deliveries_total",
+			Help:      "Total number of run result callbacks by delivery outcome.",
+		},
+		[]string{"outcome"},
+	)
+)

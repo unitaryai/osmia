@@ -53,6 +53,36 @@ type DiagnosisRecord struct {
 	DiagnosedAt     time.Time `json:"diagnosed_at"`
 }
 
+// CallbackOutcome is where the callback for a run has got to.
+type CallbackOutcome string
+
+const (
+	// CallbackPending means the callback has been taken on but its delivery
+	// has not finished. A controller that starts and finds a run in this
+	// state sends the callback again.
+	CallbackPending CallbackOutcome = "pending"
+	// CallbackDelivered means the receiver accepted the callback.
+	CallbackDelivered CallbackOutcome = "delivered"
+	// CallbackFailed means every delivery attempt failed.
+	CallbackFailed CallbackOutcome = "failed"
+	// CallbackNotSent means the callback was refused before any request was
+	// made, for example because the URL is not allowed or no signing secret
+	// is configured.
+	CallbackNotSent CallbackOutcome = "not_sent"
+)
+
+// CallbackDelivery records the callback sent for a run that has ended.
+type CallbackDelivery struct {
+	// Status is the run status the callback reports, such as "succeeded".
+	Status string `json:"status"`
+	// Outcome is where the delivery has got to.
+	Outcome CallbackOutcome `json:"outcome"`
+	// Error explains a failed or unsent callback.
+	Error string `json:"error,omitempty"`
+	// UpdatedAt is when Outcome last changed.
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // TaskRun represents a single execution of a task, tracking its lifecycle
 // from creation through completion.
 type TaskRun struct {
@@ -152,17 +182,50 @@ type TaskRun struct {
 	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
 	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
 
-	// TicketTitle, TicketDescription and RepoURL record the ticket this run
-	// was launched for. The review poller needs them to follow up on the
-	// PR/MR the run opens, and the only other copy is the controller's
-	// in-memory ticket cache, which a restart empties. Persisting them here
-	// lets review monitoring resume after a restart.
-	//
-	// Persist the originating ticket metadata so review follow-ups keep their profile after recovery.
+	// TicketTitle, TicketDescription, RepoURL and TicketLabels record the
+	// ticket this run was launched for. The review poller needs them to
+	// follow up on the PR/MR the run opens, and retries, engine fallbacks and
+	// continuations give them to the engine again. The only other copy is the
+	// controller's in-memory ticket cache, which a restart empties.
+	// Persisting them here lets both carry on after a restart. TaskRuns
+	// persisted before TicketLabels existed load with no labels.
 	TicketTitle       string   `json:"ticket_title,omitempty"`
 	TicketDescription string   `json:"ticket_description,omitempty"`
-	TicketLabels      []string `json:"ticket_labels,omitempty"`
 	RepoURL           string   `json:"repo_url,omitempty"`
+	TicketLabels      []string `json:"ticket_labels,omitempty"`
+
+	// ExecutionMode and CheckoutRef record the engine.Task fields of the
+	// same names that this run was launched with. Retries, engine fallbacks
+	// and continuations rebuild the task from the ticket, which does not
+	// carry them, so they are read back from here; without them a read_only
+	// run would be retried as clone_push_mr. A run held before its first
+	// launch, for example at pre-start approval, must have them set by
+	// whoever creates it. Empty means the mode was not chosen explicitly and
+	// is inferred from the repository URL, which is also how TaskRuns
+	// persisted before these fields existed behave.
+	ExecutionMode engine.ExecutionMode `json:"execution_mode,omitempty"`
+	CheckoutRef   string               `json:"checkout_ref,omitempty"`
+
+	// CallbackURL records the engine.Task field of the same name: where the
+	// run's result is posted once the run has ended. It is recorded with the
+	// execution mode, for the same reason, so that every attempt and a
+	// controller restart keep it. Empty means the run sends no callback,
+	// which is also how TaskRuns persisted before this field existed behave.
+	CallbackURL string `json:"callback_url,omitempty"`
+	// Model records the model the run was launched with when its task chose
+	// one, so that retries and continuations on the same engine run on it
+	// too. Empty means the engine's own default.
+	Model string `json:"model,omitempty"`
+	// Callback records the callback for this run once the controller has
+	// taken it on. It is nil until the run ends, and its presence is what
+	// stops a second callback for the same run.
+	Callback *CallbackDelivery `json:"callback,omitempty"`
+	// FailureReason is why the run failed, recorded when its last attempt
+	// fails. Empty for runs that succeeded, or that failed before a Job ran.
+	FailureReason string `json:"failure_reason,omitempty"`
+	// DeadlineExceeded reports that the latest attempt's Job was stopped at
+	// its active deadline. A new attempt clears it.
+	DeadlineExceeded bool `json:"deadline_exceeded,omitempty"`
 
 	// UseCase records which registered internal/usecase Definition this
 	// TaskRun belongs to (for example "ticketing" or "incident-triage"),
@@ -195,6 +258,9 @@ const (
 	TenantTicketing = "ticketing"
 	// TenantIncidentTriage scopes memory to the incident triage flow.
 	TenantIncidentTriage = "incident-triage"
+	// TenantReview scopes memory to the review task flow, which neither
+	// queries nor feeds memory today.
+	TenantReview = "review"
 )
 
 // New creates a new TaskRun in the Queued state with the given parameters.

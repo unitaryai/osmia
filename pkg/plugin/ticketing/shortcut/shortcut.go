@@ -7,13 +7,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/httpsafe"
@@ -35,6 +38,7 @@ type scStory struct {
 	Description     string    `json:"description"`
 	AppURL          string    `json:"app_url"`
 	Labels          []scLabel `json:"labels"`
+	OwnerIDs        []string  `json:"owner_ids"`
 	ExternalLinks   []string  `json:"external_links"`
 	WorkflowStateID int64     `json:"workflow_state_id"`
 }
@@ -80,27 +84,27 @@ type WorkflowMapping struct {
 	// InProgressState is the human-readable name of the state that the story
 	// should be transitioned to once Osmia begins work, e.g. "In Development".
 	InProgressState string
-	// triggerStateID is the resolved numeric Shortcut state ID. It is
-	// populated by Init and must not be set by callers.
-	triggerStateID int64
+	triggerStateID  int64
 }
 
 // ShortcutBackend implements ticketing.Backend by talking to the Shortcut
 // REST API.
 type ShortcutBackend struct {
-	token               string
-	baseURL             string
-	httpClient          *http.Client
-	logger              *slog.Logger
-	workflowStateID     int64
-	workflowStateName   string            // human-readable name; resolved to workflowStateID by Init
-	inProgressStateName string            // e.g. "In Development"; resolved per-story at runtime
-	workflowMappings    []WorkflowMapping // multi-workflow support; synthesised from legacy fields by Init
-	ownerMentionName    string            // mention name (e.g. "osmia"); resolved to ownerMemberID by Init
-	ownerMemberID       string            // resolved Shortcut member UUID for owner filtering
-	excludeLabels       []string
-	completedStateName  string       // if set, MarkComplete moves stories here instead of the first done-type state
-	workflows           []scWorkflow // cached at Init; used for per-story state lookups
+	token                   string
+	baseURL                 string
+	httpClient              *http.Client
+	logger                  *slog.Logger
+	workflowStateID         int64
+	workflowStateName       string            // human-readable name; resolved to workflowStateID by Init
+	inProgressStateName     string            // e.g. "In Development"; resolved per-story at runtime
+	workflowMappings        []WorkflowMapping // multi-workflow support; synthesised from legacy fields by Init
+	ownerMentionName        string            // mention name (e.g. "osmia"); resolved to ownerMemberID by Init
+	ownerMemberID           string            // resolved Shortcut member UUID for owner filtering
+	labels                  []string
+	excludeLabels           []string
+	completedStateName      string       // if set, MarkComplete moves stories here instead of the first done-type state
+	workflows               []scWorkflow // cached at Init; used for per-story state lookups
+	triggerMappingByStateID map[int64]int
 }
 
 // Option is a functional option for configuring a ShortcutBackend.
@@ -181,6 +185,14 @@ func WithOwnerMentionName(name string) Option {
 	}
 }
 
+// WithLabels sets the labels a story must all carry to be picked up. Each is
+// added to the search query and checked again on every story returned.
+func WithLabels(labels []string) Option {
+	return func(b *ShortcutBackend) {
+		b.labels = labels
+	}
+}
+
 // WithExcludeLabels overrides the default client-side label exclusion list.
 // Stories carrying any of these labels are filtered out after fetching.
 func WithExcludeLabels(labels []string) Option {
@@ -220,10 +232,8 @@ func NewShortcutBackend(token string, workflowStateID int64, logger *slog.Logger
 // the correct target state for each story's actual workflow at runtime.
 // It must be called once before PollReadyTickets.
 //
-// When WorkflowMappings are configured, each mapping's TriggerState name is
-// resolved to a numeric ID. When no mappings are configured but the legacy
-// workflowStateName / inProgressStateName fields are set, Init synthesises a
-// single mapping so that the rest of the code only deals with workflowMappings.
+// Each trigger state name is resolved across all workflows. Init synthesises a
+// mapping when the legacy single-state configuration is used.
 func (b *ShortcutBackend) Init(ctx context.Context) error {
 	// Always fetch and cache workflows — needed both for state name resolution
 	// and for per-story runtime lookups in MarkInProgress/MarkComplete.
@@ -233,18 +243,18 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 		return fmt.Errorf("fetching workflows: %w", err)
 	}
 
+	b.triggerMappingByStateID = make(map[int64]int)
 	if len(b.workflowMappings) > 0 {
-		// Resolve the numeric trigger state ID for every mapping.
 		for i, m := range b.workflowMappings {
-			id, err := findStateID(b.workflows, m.TriggerState)
+			ids, err := findStateIDs(b.workflows, m.TriggerState)
 			if err != nil {
 				return fmt.Errorf("resolving trigger state for mapping %d (%q): %w", i, m.TriggerState, err)
 			}
-			b.workflowMappings[i].triggerStateID = id
-			b.logger.Info("resolved trigger workflow state for mapping",
+			b.registerTriggerStates(i, ids)
+			b.logger.Info("resolved trigger workflow states for mapping",
 				slog.Int("mapping_index", i),
 				slog.String("trigger_state", m.TriggerState),
-				slog.Int64("id", id),
+				slog.Any("ids", ids),
 				slog.String("in_progress_state", m.InProgressState),
 			)
 		}
@@ -252,15 +262,17 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 		// Legacy single-state path: resolve the workflow state name if needed,
 		// then synthesise a single WorkflowMapping so the rest of the code only
 		// needs to deal with workflowMappings.
+		ids := []int64{b.workflowStateID}
 		if b.workflowStateName != "" && b.workflowStateID == 0 {
-			id, err := findStateID(b.workflows, b.workflowStateName)
+			resolved, err := findStateIDs(b.workflows, b.workflowStateName)
 			if err != nil {
 				return fmt.Errorf("resolving trigger state: %w", err)
 			}
-			b.workflowStateID = id
-			b.logger.Info("resolved trigger workflow state",
+			ids = resolved
+			b.workflowStateID = ids[0]
+			b.logger.Info("resolved trigger workflow states",
 				slog.String("name", b.workflowStateName),
-				slog.Int64("id", b.workflowStateID),
+				slog.Any("ids", ids),
 			)
 		}
 
@@ -279,9 +291,9 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 				{
 					TriggerState:    b.workflowStateName,
 					InProgressState: b.inProgressStateName,
-					triggerStateID:  b.workflowStateID,
 				},
 			}
+			b.registerTriggerStates(0, ids)
 		}
 	}
 
@@ -298,22 +310,39 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 	return nil
 }
 
+func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
+	b.workflowMappings[mappingIndex].triggerStateID = ids[0]
+	for _, id := range ids {
+		if _, exists := b.triggerMappingByStateID[id]; !exists {
+			b.triggerMappingByStateID[id] = mappingIndex
+		}
+	}
+}
+
 // InProgressStateID returns zero; state resolution is now done per-story at
 // runtime to support stories across multiple workflows.
 func (b *ShortcutBackend) InProgressStateID() int64 {
 	return 0
 }
 
-// WorkflowStateID returns the resolved numeric workflow state ID for the first
-// configured mapping. This is used by the webhook server to filter incoming
-// story updates to only those transitioning into a trigger state. When multiple
-// mappings are configured, callers that need all trigger state IDs should
-// iterate WorkflowMappings directly.
+// WorkflowStateID returns the first resolved trigger state ID.
 func (b *ShortcutBackend) WorkflowStateID() int64 {
 	if len(b.workflowMappings) > 0 {
 		return b.workflowMappings[0].triggerStateID
 	}
 	return b.workflowStateID
+}
+
+// IsTriggerState reports whether the ID is a configured trigger state.
+func (b *ShortcutBackend) IsTriggerState(id int64) bool {
+	if id == 0 {
+		return false
+	}
+	if len(b.workflowMappings) == 0 {
+		return id == b.workflowStateID
+	}
+	_, ok := b.triggerMappingByStateID[id]
+	return ok
 }
 
 // WorkflowMappings returns the resolved workflow mappings configured on this
@@ -366,21 +395,22 @@ func (b *ShortcutBackend) fetchWorkflows(ctx context.Context) ([]scWorkflow, err
 	return workflows, nil
 }
 
-// findStateID searches workflows for a state matching name (case-insensitive)
-// and returns its numeric ID. When not found, the error message lists all
-// available state names to help with configuration.
-func findStateID(workflows []scWorkflow, name string) (int64, error) {
-	nameLower := strings.ToLower(name)
+// findStateIDs returns the IDs of all states matching name, ignoring case.
+func findStateIDs(workflows []scWorkflow, name string) ([]int64, error) {
+	var ids []int64
 	var available []string
 	for _, wf := range workflows {
 		for _, state := range wf.States {
-			if strings.ToLower(state.Name) == nameLower {
-				return state.ID, nil
+			if strings.EqualFold(state.Name, name) {
+				ids = append(ids, state.ID)
 			}
 			available = append(available, fmt.Sprintf("%q (workflow: %s)", state.Name, wf.Name))
 		}
 	}
-	return 0, fmt.Errorf("no workflow state named %q found; available states: %s",
+	if len(ids) > 0 {
+		return ids, nil
+	}
+	return nil, fmt.Errorf("no workflow state named %q found; available states: %s",
 		name, strings.Join(available, ", "))
 }
 
@@ -420,6 +450,9 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 	if b.ownerMentionName != "" {
 		query += fmt.Sprintf(` owner:%s`, b.ownerMentionName)
 	}
+	for _, l := range b.labels {
+		query += fmt.Sprintf(` label:"%s"`, l)
+	}
 
 	body, err := b.doGet(ctx, b.baseURL+"/search/stories?query="+url.QueryEscape(query))
 	if err != nil {
@@ -435,18 +468,12 @@ func (b *ShortcutBackend) pollQuery(ctx context.Context, stateName string) ([]sc
 
 // PollReadyTickets searches for stories matching every configured workflow
 // mapping's trigger state, merges the results, deduplicates by story ID, and
-// applies exclusion label filtering. If some—but not all—queries fail, the
+// applies label filtering. If some—but not all—queries fail, the
 // failures are logged as warnings and the partial results are returned. An
 // error is returned only when every query fails.
 func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
 	if len(b.workflowMappings) == 0 && b.workflowStateName == "" && b.workflowStateID == 0 {
 		return nil, fmt.Errorf("workflow state is not set; call Init first or provide a numeric ID")
-	}
-
-	// Build exclusion set for client-side filtering.
-	excludeSet := make(map[string]struct{}, len(b.excludeLabels))
-	for _, l := range b.excludeLabels {
-		excludeSet[l] = struct{}{}
 	}
 
 	// Collect the state names to query. workflowMappings is always populated
@@ -508,53 +535,80 @@ func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Tic
 
 	var tickets []ticketing.Ticket
 	for _, story := range allStories {
-		if hasExcludedLabel(story.Labels, excludeSet) {
-			continue
+		if ticket := b.eligibleTicket(story); ticket != nil {
+			tickets = append(tickets, *ticket)
 		}
-
-		labels := make([]string, 0, len(story.Labels))
-		for _, l := range story.Labels {
-			labels = append(labels, l.Name)
-		}
-
-		repoURL := repoURLFromLinks(story.ExternalLinks)
-
-		tickets = append(tickets, ticketing.Ticket{
-			ID:          strconv.Itoa(story.ID),
-			Title:       story.Name,
-			Description: story.Description,
-			TicketType:  "story",
-			Labels:      labels,
-			ExternalURL: story.AppURL,
-			RepoURL:     repoURL,
-		})
 	}
 
 	b.logger.Info("polled ready tickets", "count", len(tickets))
 	return tickets, nil
 }
 
-// hasExcludedLabel returns true if any of the story's labels appear in the
-// exclusion set.
-func hasExcludedLabel(storyLabels []scLabel, excludeSet map[string]struct{}) bool {
-	for _, l := range storyLabels {
-		if _, ok := excludeSet[l.Name]; ok {
+// ReadyTicket fetches a story and returns its ticket if it is eligible for dispatch.
+// A missing or ineligible story returns a nil ticket and a nil error.
+func (b *ShortcutBackend) ReadyTicket(ctx context.Context, storyID int) (*ticketing.Ticket, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	story, err := b.fetchStory(ctx, strconv.Itoa(storyID))
+	if errors.Is(err, httpStatusError(http.StatusNotFound)) {
+		b.logger.WarnContext(ctx, "shortcut story no longer exists", "story_id", storyID)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return b.eligibleTicket(story), nil
+}
+
+func (b *ShortcutBackend) eligibleTicket(story scStory) *ticketing.Ticket {
+	if !b.IsTriggerState(story.WorkflowStateID) ||
+		(b.ownerMemberID != "" && !slices.Contains(story.OwnerIDs, b.ownerMemberID)) ||
+		!hasAllLabels(story.Labels, b.labels) || hasExcludedLabel(story.Labels, b.excludeLabels) {
+		return nil
+	}
+
+	labels := make([]string, 0, len(story.Labels))
+	for _, label := range story.Labels {
+		labels = append(labels, label.Name)
+	}
+	return &ticketing.Ticket{
+		ID:          strconv.Itoa(story.ID),
+		Title:       story.Name,
+		Description: story.Description,
+		TicketType:  "story",
+		Labels:      labels,
+		ExternalURL: story.AppURL,
+		RepoURL:     repoURLFromLinks(story.ExternalLinks),
+	}
+}
+
+func hasExcludedLabel(storyLabels []scLabel, excluded []string) bool {
+	for _, label := range storyLabels {
+		if slices.Contains(excluded, label.Name) {
 			return true
 		}
 	}
 	return false
 }
 
+// hasAllLabels returns true if the story carries every one of the required
+// labels, compared exactly.
+func hasAllLabels(storyLabels []scLabel, required []string) bool {
+	for _, want := range required {
+		if !slices.ContainsFunc(storyLabels, func(l scLabel) bool { return l.Name == want }) {
+			return false
+		}
+	}
+	return true
+}
+
 // storyWorkflow fetches the story and returns the workflow it currently belongs
 // to by matching its workflow_state_id against the cached workflows.
 func (b *ShortcutBackend) storyWorkflow(ctx context.Context, ticketID string) (*scWorkflow, error) {
-	body, err := b.doGet(ctx, fmt.Sprintf("%s/stories/%s", b.baseURL, ticketID))
+	story, err := b.fetchStory(ctx, ticketID)
 	if err != nil {
-		return nil, fmt.Errorf("fetching story %s: %w", ticketID, err)
-	}
-	var story scStory
-	if err := json.Unmarshal(body, &story); err != nil {
-		return nil, fmt.Errorf("decoding story %s: %w", ticketID, err)
+		return nil, err
 	}
 	for i := range b.workflows {
 		for _, s := range b.workflows[i].States {
@@ -564,6 +618,18 @@ func (b *ShortcutBackend) storyWorkflow(ctx context.Context, ticketID string) (*
 		}
 	}
 	return nil, fmt.Errorf("no cached workflow contains state ID %d (story %s)", story.WorkflowStateID, ticketID)
+}
+
+func (b *ShortcutBackend) fetchStory(ctx context.Context, ticketID string) (scStory, error) {
+	var story scStory
+	body, err := b.doGet(ctx, fmt.Sprintf("%s/stories/%s", b.baseURL, ticketID))
+	if err != nil {
+		return story, fmt.Errorf("fetching story %s: %w", ticketID, err)
+	}
+	if err := json.Unmarshal(body, &story); err != nil {
+		return story, fmt.Errorf("decoding story %s: %w", ticketID, err)
+	}
+	return story, nil
 }
 
 // findStateInWorkflow returns the ID of the first state in wf whose name
@@ -613,11 +679,8 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 		return "", fmt.Errorf("decoding story %s: %w", ticketID, err)
 	}
 
-	// Find the mapping whose triggerStateID matches the story's current state.
-	for _, m := range b.workflowMappings {
-		if m.triggerStateID != 0 && m.triggerStateID == story.WorkflowStateID {
-			return m.InProgressState, nil
-		}
+	if index, ok := b.triggerMappingByStateID[story.WorkflowStateID]; ok {
+		return b.workflowMappings[index].InProgressState, nil
 	}
 
 	// No exact match — the story may have already advanced. Fall back to the
@@ -635,7 +698,7 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 // posts a start comment for visibility, then transitions the story to the
 // in-progress state determined by the matching WorkflowMapping. When multiple
 // mappings are configured the correct mapping is selected by comparing the
-// story's current workflow_state_id to each mapping's triggerStateID.
+// story's current workflow_state_id to each mapping's trigger state IDs.
 func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) error {
 	// Post a start comment so humans can see progress on the Shortcut board.
 	startComment := "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
@@ -764,6 +827,12 @@ func (b *ShortcutBackend) addLabel(ctx context.Context, ticketID string, label s
 	return nil
 }
 
+type httpStatusError int
+
+func (s httpStatusError) Error() string {
+	return fmt.Sprintf("unexpected status %d", s)
+}
+
 // doGet performs a GET request and returns the response body.
 func (b *ShortcutBackend) doGet(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -779,7 +848,7 @@ func (b *ShortcutBackend) doGet(ctx context.Context, url string) ([]byte, error)
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, httpStatusError(resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)

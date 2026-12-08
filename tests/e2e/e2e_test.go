@@ -24,7 +24,6 @@ const (
 	serviceName    = "osmia-metrics"
 	configMapName  = "osmia-config"
 	saName         = "osmia"
-	crbName        = "osmia"
 
 	readyTimeout = 120 * time.Second
 )
@@ -126,13 +125,14 @@ func TestServiceAccountCreated(t *testing.T) {
 	require.NoError(t, err, "ServiceAccount %s should exist", saName)
 }
 
-func TestClusterRoleBindingExists(t *testing.T) {
+func TestRoleBindingExists(t *testing.T) {
 	client := newK8sClient(t)
-
-	_, err := client.RbacV1().ClusterRoleBindings().Get(
-		context.Background(), crbName, metav1.GetOptions{},
+	binding, err := client.RbacV1().RoleBindings(testNamespace()).Get(
+		context.Background(), deploymentName, metav1.GetOptions{},
 	)
-	require.NoError(t, err, "ClusterRoleBinding %s should exist", crbName)
+	require.NoError(t, err)
+	assert.Equal(t, "Role", binding.RoleRef.Kind)
+	assert.Equal(t, deploymentName, binding.RoleRef.Name)
 }
 
 func TestCanCreateJob(t *testing.T) {

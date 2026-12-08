@@ -12,12 +12,15 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +30,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/unitaryai/osmia/internal/config"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 	scticket "github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
 
@@ -93,76 +97,100 @@ func TestInitLinearBackend(t *testing.T) {
 	assert.NotNil(t, backend)
 }
 
+type startupWebhookRecorder struct {
+	tickets []ticketing.Ticket
+}
+
+func (r *startupWebhookRecorder) HandleWebhookEvent(_ context.Context, _ string, tickets []ticketing.Ticket) error {
+	r.tickets = append(r.tickets, tickets...)
+	return nil
+}
+
 func TestInitShortcutBackend(t *testing.T) {
-	// Shortcut's Init() resolves workflow state names via the API; use an
-	// httptest server so no real network call is needed.
-	type state struct {
-		ID   int64  `json:"id"`
-		Name string `json:"name"`
-	}
-	type workflow struct {
-		ID     int64   `json:"id"`
-		Name   string  `json:"name"`
-		States []state `json:"states"`
-	}
-	workflows := []workflow{{
-		ID:   1,
-		Name: "Engineering",
-		States: []state{
-			{ID: 500100001, Name: "Ready for Development"},
-			{ID: 500100002, Name: "In Development"},
-		},
-	}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const webhookSecret = "test-shortcut-webhook"
+	const eligibleStory = `{"id":2,"workflow_state_id":202,"owner_ids":["osmia-member"],"labels":[{"name":"ready"}],"external_links":["https://github.com/org/repo"]}`
+	const missingLabel = `{"id":3,"workflow_state_id":202,"owner_ids":["osmia-member"]}`
+	const wrongOwner = `{"id":4,"workflow_state_id":202,"owner_ids":["other-member"],"labels":[{"name":"ready"}]}`
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body string
 		switch r.URL.Path {
-		case "/api/v3/workflows":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(workflows)
-		case "/api/v3/members":
-			// Return empty member list — owner_mention_name not set in this test.
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]struct{}{})
+		case "/workflows":
+			body = `[
+				{"id":1,"name":"Engineering","states":[{"id":201,"name":"Ready for Development"}]},
+				{"id":2,"name":"Platform","states":[{"id":202,"name":"Ready for Development"}]}
+			]`
+		case "/members":
+			body = `[{"id":"osmia-member","profile":{"mention_name":"osmia"}}]`
+		case "/search/stories":
+			body = `{"data":[{"id":1,"workflow_state_id":201,"owner_ids":["osmia-member"],"labels":[{"name":"ready"}]},` + eligibleStory + "," + missingLabel + "," + wrongOwner + "]}"
+		case "/stories/2":
+			body = eligibleStory
+		case "/stories/3":
+			body = missingLabel
+		case "/stories/4":
+			body = wrongOwner
 		default:
 			http.NotFound(w, r)
+			return
 		}
+		_, _ = fmt.Fprint(w, body)
 	}))
-	defer srv.Close()
+	defer api.Close()
 
-	k8s := fakeClient(map[string]map[string]string{
-		"osmia-sc-token": {"token": "sc_fake"},
-	})
-	cfg := &config.Config{
-		Ticketing: config.TicketingConfig{
-			Backend: "shortcut",
-			Config: map[string]any{
-				"token_secret":           "osmia-sc-token",
-				"workflow_state_name":    "Ready for Development",
-				"in_progress_state_name": "In Development",
-			},
-		},
+	k8s := fakeClient(map[string]map[string]string{"osmia-sc-token": {"token": "sc_fake"}})
+	for _, format := range []string{"workflow_state_name", "workflows"} {
+		t.Run(format, func(t *testing.T) {
+			settings := map[string]any{
+				"token_secret":       "osmia-sc-token",
+				"owner_mention_name": "osmia",
+				"labels":             []any{"ready"},
+			}
+			if format == "workflows" {
+				settings[format] = []any{map[string]any{"trigger_state": "Ready for Development"}}
+			} else {
+				settings[format] = "Ready for Development"
+			}
+			cfg := &config.Config{
+				Ticketing: config.TicketingConfig{Backend: "shortcut", Config: settings},
+				Webhook: config.WebhookConfig{
+					Enabled:  true,
+					Shortcut: &config.WebhookSourceConfig{Secret: webhookSecret},
+				},
+			}
+			logger := testLogger()
+			backend, err := initShortcutBackend(cfg, k8s, testNamespace, logger, scticket.WithBaseURL(api.URL))
+			require.NoError(t, err)
+
+			polled, err := backend.PollReadyTickets(t.Context())
+			require.NoError(t, err)
+			var polledIDs []string
+			for _, ticket := range polled {
+				polledIDs = append(polledIDs, ticket.ID)
+			}
+			assert.ElementsMatch(t, []string{"1", "2"}, polledIDs)
+
+			recorder := &startupWebhookRecorder{}
+			server, err := initWebhookServer(cfg.Webhook, logger, recorder, backend)
+			require.NoError(t, err)
+			body := `{"actions":[
+				{"id":2,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":202}}},
+				{"id":3,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":202}}},
+				{"id":4,"entity_type":"story","action":"update","changes":{"workflow_state_id":{"old":100,"new":202}}}
+			]}`
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/shortcut", strings.NewReader(body))
+			mac := hmac.New(sha256.New, []byte(webhookSecret))
+			mac.Write([]byte(body))
+			req.Header.Set("Payload-Signature", hex.EncodeToString(mac.Sum(nil)))
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, req)
+
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Len(t, recorder.tickets, 1)
+			assert.Equal(t, "2", recorder.tickets[0].ID)
+			assert.Equal(t, "https://github.com/org/repo", recorder.tickets[0].RepoURL)
+		})
 	}
-
-	// Inject the httptest base URL via the WithBaseURL option by calling the
-	// shortcut package directly (initShortcutBackend doesn't expose a URL
-	// override, but this verifies that the path exists and the backend
-	// resolves correctly when the API returns proper data).
-	backend := scticket.NewShortcutBackend(
-		"sc_fake", 0, testLogger(),
-		scticket.WithBaseURL(srv.URL+"/api/v3"),
-		scticket.WithWorkflowStateName("Ready for Development"),
-		scticket.WithInProgressStateName("In Development"),
-	)
-	err := backend.Init(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, int64(500100001), backend.WorkflowStateID())
-	// InProgressStateID always returns 0; per-story resolution happens at runtime
-	// in MarkInProgress/MarkComplete to support stories across multiple workflows.
-	assert.Equal(t, int64(0), backend.InProgressStateID())
-
-	// Also verify the config path reaches initShortcutBackend by ensuring
-	// the function signature compiles and accepts the right args.
-	_ = cfg
-	_ = k8s
 }
 
 // ── Notification channels ─────────────────────────────────────────────────────

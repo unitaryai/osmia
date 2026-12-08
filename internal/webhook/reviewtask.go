@@ -69,6 +69,9 @@ type ReviewTaskRequest struct {
 	Engine string
 	// Model is the model asked for. Empty means the engine's default.
 	Model string
+	// ContextRepos are other repositories, or parts of them, to give the
+	// agent to read alongside the one under review.
+	ContextRepos []ReviewContextRepo
 	// CallbackURL is where the run's result is sent.
 	CallbackURL string
 	// Labels are the task's labels.

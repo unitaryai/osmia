@@ -11,6 +11,17 @@ import (
 // review_tasks.replay_window_seconds is not set.
 const DefaultReviewTasksReplayWindowSeconds = 300
 
+// DefaultContextRepoCloneTokenSecretKey is the key within
+// review_tasks.context_repo_clone.token_secret that holds the clone token
+// when token_secret_key is not set.
+const DefaultContextRepoCloneTokenSecretKey = "token"
+
+// DefaultContextRepoCloneUsername is the user name sent with the clone token
+// when review_tasks.context_repo_clone.username is not set. GitHub expects it
+// with an app installation token, and GitHub and GitLab accept any user name
+// with a personal or project access token.
+const DefaultContextRepoCloneUsername = "x-access-token"
+
 // ReviewTasksConfig configures the review task endpoint: an authenticated
 // HTTP endpoint on the webhook server through which an external system asks
 // for a read-only review of a repository at a given ref and has the result
@@ -46,6 +57,48 @@ type ReviewTasksConfig struct {
 	// read tokens, so when empty a review task may not choose one and runs
 	// with the default plugins only.
 	AllowedPluginProfiles []string `yaml:"allowed_plugin_profiles,omitempty"`
+	// AllowedContextRepos are the repositories a review task may ask to
+	// have mounted read-only next to the one under review, as patterns in
+	// the syntax of guardrails.allowed_repos. When empty, a review task may
+	// not ask for any.
+	AllowedContextRepos []string `yaml:"allowed_context_repos,omitempty"`
+	// ContextRepoClone configures the init containers that fetch context
+	// repositories.
+	ContextRepoClone ContextRepoCloneConfig `yaml:"context_repo_clone,omitempty"`
+}
+
+// ContextRepoCloneConfig configures how context repositories are fetched.
+// Each is fetched by an init container before the agent starts; the token,
+// if any, is given to the init containers only, never to the agent.
+type ContextRepoCloneConfig struct {
+	// Image is the image the init containers run. It needs a shell and
+	// git 2.25 or later. Default: the agent's own image.
+	Image string `yaml:"image,omitempty"`
+	// TokenSecret names the Kubernetes Secret, in the agent's namespace,
+	// holding a token with read access to the context repositories. When
+	// empty they are fetched without credentials.
+	TokenSecret string `yaml:"token_secret,omitempty"`
+	// TokenSecretKey is the key within TokenSecret. Default: "token".
+	TokenSecretKey string `yaml:"token_secret_key,omitempty"`
+	// Username is the user name sent with the token. Default:
+	// "x-access-token".
+	Username string `yaml:"username,omitempty"`
+}
+
+// EffectiveTokenSecretKey returns TokenSecretKey, or its default when unset.
+func (c ContextRepoCloneConfig) EffectiveTokenSecretKey() string {
+	if c.TokenSecretKey != "" {
+		return c.TokenSecretKey
+	}
+	return DefaultContextRepoCloneTokenSecretKey
+}
+
+// EffectiveUsername returns Username, or its default when unset.
+func (c ContextRepoCloneConfig) EffectiveUsername() string {
+	if c.Username != "" {
+		return c.Username
+	}
+	return DefaultContextRepoCloneUsername
 }
 
 // EffectiveDefaultEngine returns the engine a review task runs on when it
@@ -84,6 +137,9 @@ func validateReviewTasks(c *Config) error {
 	if rt.SigningSecretKey != "" && rt.SigningSecret == "" {
 		return fmt.Errorf("review_tasks.signing_secret_key is set but review_tasks.signing_secret is not")
 	}
+	if err := validateContextRepoClone(rt.ContextRepoClone); err != nil {
+		return err
+	}
 	if !rt.Enabled {
 		return nil
 	}
@@ -111,7 +167,22 @@ func validateReviewTasks(c *Config) error {
 	if err := validateReviewTaskNames("review_tasks.allowed_models", rt.AllowedModels); err != nil {
 		return err
 	}
+	if err := validateReviewTaskNames("review_tasks.allowed_context_repos", rt.AllowedContextRepos); err != nil {
+		return err
+	}
 	return validateReviewTaskNames("review_tasks.allowed_plugin_profiles", rt.AllowedPluginProfiles)
+}
+
+// validateContextRepoClone refuses a token key without a Secret to read it
+// from, and a user name no server would match.
+func validateContextRepoClone(c ContextRepoCloneConfig) error {
+	if c.TokenSecretKey != "" && c.TokenSecret == "" {
+		return fmt.Errorf("review_tasks.context_repo_clone.token_secret_key is set but review_tasks.context_repo_clone.token_secret is not")
+	}
+	if strings.TrimSpace(c.Username) != c.Username {
+		return fmt.Errorf("review_tasks.context_repo_clone.username must not have surrounding whitespace")
+	}
+	return nil
 }
 
 // validateReviewTaskNames refuses blank or padded entries, which no request

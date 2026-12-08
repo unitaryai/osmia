@@ -147,7 +147,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("preparing session storage: %w", err)
 	}
 
-	execSpec, err := spec.Engine.BuildExecutionSpec(spec.Task, spec.EngineConfig)
+	execSpec, err := r.buildExecutionSpec(spec.Engine, spec.Task, spec.EngineConfig)
 	if err != nil {
 		return nil, fmt.Errorf("building execution spec: %w", err)
 	}

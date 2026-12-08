@@ -1,0 +1,327 @@
+package jobbuilder
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+
+	"github.com/unitaryai/osmia/pkg/engine"
+)
+
+const contextTokenSecret = "context-clone-token"
+
+// contextReposSpec returns a valid spec that asks for two context
+// repositories, fetched with a token.
+func contextReposSpec() *engine.ExecutionSpec {
+	spec := validSpec()
+	spec.ContextRepos = &engine.ContextRepoMounts{
+		Repos: []engine.ContextRepo{
+			{RepoURL: "https://git.example.com/acme/lib.git", Ref: "main", Paths: []string{"docs", "api/schema.proto"}},
+			{RepoURL: "https://git.example.com/acme/consumer", Paths: []string{"internal/client/"}},
+		},
+		Token:    &engine.SecretKeyRef{SecretName: contextTokenSecret, Key: "token"},
+		Username: "x-access-token",
+	}
+	return spec
+}
+
+func buildPod(t *testing.T, spec *engine.ExecutionSpec) corev1.PodSpec {
+	t.Helper()
+	job, err := NewJobBuilder("osmia-agents").Build("tr-1", "claude-code", spec)
+	require.NoError(t, err)
+	return job.Spec.Template.Spec
+}
+
+func TestBuildWithoutContextReposAddsNoInitContainersOrVolume(t *testing.T) {
+	pod := buildPod(t, validSpec())
+
+	assert.Empty(t, pod.InitContainers)
+	for _, v := range pod.Volumes {
+		assert.NotEqual(t, contextReposVolumeName, v.Name)
+	}
+}
+
+func TestBuildMountsContextReposReadOnlyInTheAgentContainer(t *testing.T) {
+	pod := buildPod(t, contextReposSpec())
+
+	agent := pod.Containers[0]
+	assert.Contains(t, agent.VolumeMounts, corev1.VolumeMount{
+		Name:      contextReposVolumeName,
+		MountPath: ContextReposMountPath,
+		ReadOnly:  true,
+	})
+	assert.Contains(t, agent.Env, corev1.EnvVar{Name: ContextReposDirEnv, Value: ContextReposMountPath})
+
+	var volume *corev1.Volume
+	for i := range pod.Volumes {
+		if pod.Volumes[i].Name == contextReposVolumeName {
+			volume = &pod.Volumes[i]
+		}
+	}
+	require.NotNil(t, volume, "the context repositories need a volume")
+	require.NotNil(t, volume.EmptyDir, "the context volume is scratch space for this pod only")
+	require.NotNil(t, volume.EmptyDir.SizeLimit)
+}
+
+func TestBuildFetchesEachContextRepoInAnInitContainer(t *testing.T) {
+	pod := buildPod(t, contextReposSpec())
+
+	require.Len(t, pod.InitContainers, 2)
+	lib, consumer := pod.InitContainers[0], pod.InitContainers[1]
+
+	assert.Equal(t, "context-clone-0", lib.Name)
+	assert.Equal(t, "ghcr.io/osmia/agent:latest", lib.Image, "defaults to the agent's image")
+	require.Greater(t, len(lib.Command), 4)
+	assert.Equal(t, []string{"/bin/sh", "-c", contextCloneScript}, lib.Command[:3])
+	assert.Equal(t, []string{
+		"https://git.example.com/acme/lib.git", "main", "/context/git.example.com/acme/lib",
+		"/docs", "/api/schema.proto",
+	}, lib.Command[4:])
+	assert.Equal(t, []string{
+		"https://git.example.com/acme/consumer", "HEAD", "/context/git.example.com/acme/consumer",
+		"/internal/client/",
+	}, consumer.Command[4:], "no ref means the default branch")
+
+	for _, c := range pod.InitContainers {
+		assert.Contains(t, c.VolumeMounts, corev1.VolumeMount{
+			Name:      contextReposVolumeName,
+			MountPath: ContextReposMountPath,
+		}, "the init container writes the volume")
+	}
+}
+
+func TestBuildUsesTheConfiguredContextCloneImage(t *testing.T) {
+	spec := contextReposSpec()
+	spec.ContextRepos.Image = "git.example.com/tools/git:1"
+
+	pod := buildPod(t, spec)
+
+	for _, c := range pod.InitContainers {
+		assert.Equal(t, "git.example.com/tools/git:1", c.Image)
+	}
+}
+
+func TestBuildGivesTheCloneTokenToInitContainersOnly(t *testing.T) {
+	pod := buildPod(t, contextReposSpec())
+
+	for _, c := range pod.InitContainers {
+		assert.Contains(t, c.Env, corev1.EnvVar{
+			Name: contextCloneTokenEnv,
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: contextTokenSecret},
+				Key:                  "token",
+			}},
+		})
+		assert.Contains(t, c.Env, corev1.EnvVar{Name: contextCloneUsernameEnv, Value: "x-access-token"})
+	}
+
+	require.Len(t, pod.Containers, 1)
+	agent := pod.Containers[0]
+	for _, env := range agent.Env {
+		assert.NotEqual(t, contextCloneTokenEnv, env.Name)
+		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			assert.NotEqual(t, contextTokenSecret, env.ValueFrom.SecretKeyRef.Name, "agent env %q carries the clone token", env.Name)
+		}
+	}
+	for _, src := range agent.EnvFrom {
+		if src.SecretRef != nil {
+			assert.NotEqual(t, contextTokenSecret, src.SecretRef.Name, "the agent must not get the clone Secret")
+		}
+	}
+	for _, v := range pod.Volumes {
+		assert.Nil(t, v.Secret, "volume %q mounts a Secret", v.Name)
+		assert.Nil(t, v.Projected, "volume %q projects a Secret", v.Name)
+	}
+}
+
+func TestBuildFetchesContextReposWithoutATokenWhenNoneIsConfigured(t *testing.T) {
+	spec := contextReposSpec()
+	spec.ContextRepos.Token = nil
+
+	pod := buildPod(t, spec)
+
+	for _, c := range pod.InitContainers {
+		for _, env := range c.Env {
+			assert.NotEqual(t, contextCloneTokenEnv, env.Name)
+			assert.Nil(t, env.ValueFrom)
+		}
+	}
+}
+
+func TestBuildGivesContextCloneContainersARestrictiveSecurityContext(t *testing.T) {
+	pod := buildPod(t, contextReposSpec())
+
+	for _, c := range pod.InitContainers {
+		sc := c.SecurityContext
+		require.NotNil(t, sc, c.Name)
+		assert.True(t, *sc.RunAsNonRoot)
+		assert.Equal(t, defaultRunAsUser, *sc.RunAsUser, "the same user as the agent, so it can read the files")
+		assert.True(t, *sc.ReadOnlyRootFilesystem)
+		assert.False(t, *sc.AllowPrivilegeEscalation)
+		assert.Equal(t, []corev1.Capability{"ALL"}, sc.Capabilities.Drop)
+		assert.Equal(t, corev1.SeccompProfileTypeRuntimeDefault, sc.SeccompProfile.Type)
+	}
+}
+
+func TestBuildRefusesContextReposWhenTheAgentAlsoGetsTheCloneSecret(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*engine.ExecutionSpec)
+	}{
+		{name: "through envFrom", change: func(s *engine.ExecutionSpec) {
+			s.SecretEnv = map[string]string{"ANY": contextTokenSecret}
+		}},
+		{name: "through a secret key reference", change: func(s *engine.ExecutionSpec) {
+			s.SecretKeyRefs = map[string]engine.SecretKeyRef{"GIT_TOKEN": {SecretName: contextTokenSecret, Key: "token"}}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := contextReposSpec()
+			tt.change(spec)
+
+			_, err := NewJobBuilder("osmia-agents").Build("tr-1", "claude-code", spec)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "the agent would also get it")
+		})
+	}
+}
+
+func TestBuildRefusesAContextRepoItCannotPlace(t *testing.T) {
+	tests := []struct {
+		name    string
+		repoURL string
+	}{
+		{name: "not https", repoURL: "ssh://git.example.com/acme/lib.git"},
+		{name: "dot-dot segment", repoURL: "https://git.example.com/acme/../../etc"},
+		{name: "no path", repoURL: "https://git.example.com"},
+		{name: "credentials", repoURL: "https://user:pass@git.example.com/acme/lib.git"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := contextReposSpec()
+			spec.ContextRepos.Repos[0].RepoURL = tt.repoURL
+
+			_, err := NewJobBuilder("osmia-agents").Build("tr-1", "claude-code", spec)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "context repository 0")
+		})
+	}
+}
+
+func TestBuildRefusesTwoContextReposInTheSameDirectory(t *testing.T) {
+	spec := contextReposSpec()
+	spec.ContextRepos.Repos[1].RepoURL = "https://git.example.com/acme/lib"
+
+	_, err := NewJobBuilder("osmia-agents").Build("tr-1", "claude-code", spec)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context repository 1")
+}
+
+// TestContextCloneScriptFetchesOnlyTheAskedForPaths runs the init
+// container's script against a local repository, to check that it leaves
+// only the asked-for paths, at the asked-for ref, and no git metadata.
+func TestContextCloneScriptFetchesOnlyTheAskedForPaths(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGitConfig(t)
+	src := filepath.Join(t.TempDir(), "src")
+	writeFile(t, filepath.Join(src, "docs", "guide.md"), "guide")
+	writeFile(t, filepath.Join(src, "api", "schema.proto"), "schema")
+	writeFile(t, filepath.Join(src, "api", "other.proto"), "other")
+	writeFile(t, filepath.Join(src, "internal", "secret.go"), "not asked for")
+	runGit(t, src, "init", "-q", "-b", "main")
+	runGit(t, src, "add", ".")
+	runGit(t, src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
+	writeFile(t, filepath.Join(src, "docs", "guide.md"), "guide on a branch")
+	runGit(t, src, "checkout", "-q", "-b", "next")
+	runGit(t, src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-am", "second")
+	runGit(t, src, "checkout", "-q", "main")
+
+	// The token variant checks that the credential helper's quoting parses;
+	// git does not ask a helper for a file:// remote.
+	for name, token := range map[string]string{"without a token": "", "with a token": "example-token"} {
+		t.Run(name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "context", "lib")
+			cmd := exec.Command("/bin/sh", "-c", contextCloneScript, "context-clone",
+				"file://"+src, "next", dest, "/docs", "/api/schema.proto")
+			cmd.Env = append(os.Environ(), contextCloneTokenEnv+"="+token, contextCloneUsernameEnv+"=x-access-token")
+
+			out, err := cmd.CombinedOutput()
+
+			require.NoError(t, err, string(out))
+			assertFileContent(t, filepath.Join(dest, "docs", "guide.md"), "guide on a branch")
+			assertFileContent(t, filepath.Join(dest, "api", "schema.proto"), "schema")
+			assert.NoFileExists(t, filepath.Join(dest, "api", "other.proto"))
+			assert.NoDirExists(t, filepath.Join(dest, "internal"))
+			assert.NoDirExists(t, filepath.Join(dest, ".git"), "git metadata, including the remote, must not reach the agent")
+		})
+	}
+}
+
+// TestContextCredentialHelperAnswersWithTheTokenFromTheEnvironment asks the
+// init container's credential helper for credentials, as git would before
+// fetching over https.
+func TestContextCredentialHelperAnswersWithTheTokenFromTheEnvironment(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGitConfig(t)
+	t.Setenv(contextCloneUsernameEnv, "x-access-token")
+	t.Setenv(contextCloneTokenEnv, "example-token")
+	cmd := exec.Command("git", "-c", "credential.helper="+contextCredentialHelper, "credential", "fill")
+	cmd.Stdin = strings.NewReader("protocol=https\nhost=git.example.com\n\n")
+
+	out, err := cmd.CombinedOutput()
+
+	require.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "username=x-access-token\n")
+	assert.Contains(t, string(out), "password=example-token\n")
+}
+
+func TestDockerBuildRefusesContextRepos(t *testing.T) {
+	_, err := NewDockerBuilder("osmia-agents").Build("tr-1", "claude-code", contextReposSpec())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context repositories are not supported")
+}
+
+// isolateGitConfig keeps the user's and the system's git configuration,
+// such as credential helpers, out of a test.
+func isolateGitConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+}
+
+func assertFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(got))
+}

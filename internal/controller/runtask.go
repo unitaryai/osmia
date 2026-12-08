@@ -22,15 +22,17 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 	tr.ExecutionMode = task.ExecutionMode
 	tr.CheckoutRef = task.CheckoutRef
 	tr.CallbackURL = task.CallbackURL
+	tr.ContextRepos = slices.Clone(task.ContextRepos)
 }
 
 // taskForRun starts the engine.Task for another attempt of an existing run:
 // a retry, an engine fallback, a continuation, or the launch of a run held at
 // pre-start approval. It sets the run's identity, the ticket the run works
-// on, and the execution mode, checkout ref and callback URL recorded on the
-// run, so a read_only run stays read_only on every attempt, still has the
-// repository it reads, and still calls back. Callers add per-attempt context
-// and may replace the description, for example with a corrective prompt.
+// on, and the execution mode, checkout ref, callback URL and context
+// repositories recorded on the run, so a read_only run stays read_only on
+// every attempt, still has the repositories it reads, and still calls back.
+// Callers add per-attempt context and may replace the description, for
+// example with a corrective prompt.
 //
 // The ticket's title, description, repository URL and labels come from the
 // ticket cache when it has an entry for the run's ticket, since that holds
@@ -55,6 +57,7 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		ExecutionMode: tr.ExecutionMode,
 		CheckoutRef:   tr.CheckoutRef,
 		CallbackURL:   tr.CallbackURL,
+		ContextRepos:  slices.Clone(tr.ContextRepos),
 	}
 	// A run without a ticket lifecycle gets nothing from the cache, so its
 	// task comes only from what was recorded on it.

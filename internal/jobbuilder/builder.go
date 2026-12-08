@@ -164,6 +164,9 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	if spec.ActiveDeadlineSeconds > 0 {
 		job.Spec.ActiveDeadlineSeconds = &activeDeadline
 	}
+	if err := AddContextRepos(&job.Spec.Template.Spec, spec); err != nil {
+		return nil, err
+	}
 
 	return job, nil
 }

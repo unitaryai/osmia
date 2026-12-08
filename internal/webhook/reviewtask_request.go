@@ -39,19 +39,16 @@ var reviewLabelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/=-]*$`)
 
 // reviewTaskBody is the JSON body of a review task request.
 type reviewTaskBody struct {
-	RequestID   string `json:"request_id"`
-	RepoURL     string `json:"repo_url"`
-	CheckoutRef string `json:"checkout_ref"`
-	Title       string `json:"title"`
-	Prompt      string `json:"prompt"`
-	Engine      string `json:"engine"`
-	Model       string `json:"model"`
-	// ContextRepos is accepted so the schema can grow into it, but must be
-	// empty for now. Its elements are left undecoded because their shape is
-	// not settled.
-	ContextRepos []json.RawMessage `json:"context_repos"`
-	CallbackURL  string            `json:"callback_url"`
-	Labels       []string          `json:"labels"`
+	RequestID    string                  `json:"request_id"`
+	RepoURL      string                  `json:"repo_url"`
+	CheckoutRef  string                  `json:"checkout_ref"`
+	Title        string                  `json:"title"`
+	Prompt       string                  `json:"prompt"`
+	Engine       string                  `json:"engine"`
+	Model        string                  `json:"model"`
+	ContextRepos []reviewContextRepoBody `json:"context_repos"`
+	CallbackURL  string                  `json:"callback_url"`
+	Labels       []string                `json:"labels"`
 }
 
 // parseReviewTaskRequest decodes body, refusing unknown fields and trailing
@@ -71,15 +68,16 @@ func parseReviewTaskRequest(body []byte) (ReviewTaskRequest, error) {
 		return ReviewTaskRequest{}, err
 	}
 	return ReviewTaskRequest{
-		RequestID:   b.RequestID,
-		RepoURL:     b.RepoURL,
-		CheckoutRef: b.CheckoutRef,
-		Title:       b.Title,
-		Prompt:      b.Prompt,
-		Engine:      b.Engine,
-		Model:       b.Model,
-		CallbackURL: b.CallbackURL,
-		Labels:      b.Labels,
+		RequestID:    b.RequestID,
+		RepoURL:      b.RepoURL,
+		CheckoutRef:  b.CheckoutRef,
+		Title:        b.Title,
+		Prompt:       b.Prompt,
+		Engine:       b.Engine,
+		Model:        b.Model,
+		ContextRepos: b.contextRepos(),
+		CallbackURL:  b.CallbackURL,
+		Labels:       b.Labels,
 	}, nil
 }
 
@@ -117,20 +115,27 @@ func (b *reviewTaskBody) validateRequestID() error {
 // fragment are refused: the URL is logged, stored on the run and given to
 // the agent, so it must not carry a secret.
 func (b *reviewTaskBody) validateRepoURL() error {
-	if b.RepoURL == "" {
-		return fmt.Errorf("repo_url is required")
+	_, err := parseRepoURL("repo_url", b.RepoURL)
+	return err
+}
+
+// parseRepoURL checks that value, the field named field, is a plain https
+// URL and returns it parsed.
+func parseRepoURL(field, value string) (*url.URL, error) {
+	if value == "" {
+		return nil, fmt.Errorf("%s is required", field)
 	}
-	if len(b.RepoURL) > maxReviewRepoURLLength {
-		return fmt.Errorf("repo_url must be at most %d characters", maxReviewRepoURLLength)
+	if len(value) > maxReviewRepoURLLength {
+		return nil, fmt.Errorf("%s must be at most %d characters", field, maxReviewRepoURLLength)
 	}
-	u, err := url.Parse(b.RepoURL)
+	u, err := url.Parse(value)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.Opaque != "" {
-		return fmt.Errorf("repo_url must be an https URL")
+		return nil, fmt.Errorf("%s must be an https URL", field)
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(b.RepoURL, " \t\r\n") {
-		return fmt.Errorf("repo_url must not contain credentials, a query, a fragment or whitespace")
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(value, " \t\r\n") {
+		return nil, fmt.Errorf("%s must not contain credentials, a query, a fragment or whitespace", field)
 	}
-	return nil
+	return u, nil
 }
 
 func (b *reviewTaskBody) validateCheckoutRef() error {
@@ -171,13 +176,6 @@ func (b *reviewTaskBody) validateNames() error {
 		if len(n.value) > maxReviewNameLength || strings.ContainsFunc(n.value, unicode.IsSpace) || strings.ContainsFunc(n.value, unicode.IsControl) {
 			return fmt.Errorf("%s must be at most %d characters, without whitespace", n.field, maxReviewNameLength)
 		}
-	}
-	return nil
-}
-
-func (b *reviewTaskBody) validateContextRepos() error {
-	if len(b.ContextRepos) > 0 {
-		return fmt.Errorf("context_repos is not supported yet and must be empty or omitted")
 	}
 	return nil
 }

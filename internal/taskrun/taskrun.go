@@ -194,6 +194,10 @@ type TaskRun struct {
 	// controller restart keep it. Empty means the run sends no callback,
 	// which is also how TaskRuns persisted before this field existed behave.
 	CallbackURL string `json:"callback_url,omitempty"`
+	// ContextRepos records the engine.Task field of the same name: the
+	// repositories mounted read-only for the agent. It is recorded for the
+	// same reason as CallbackURL. Empty means none.
+	ContextRepos []engine.ContextRepo `json:"context_repos,omitempty"`
 	// Model records the model the run was launched with when its task chose
 	// one, so that retries and continuations on the same engine run on it
 	// too. Empty means the engine's own default.

@@ -678,6 +678,12 @@ review_tasks:
   allowed_models:                        # models a task may ask for; empty means none may be chosen
     - "claude-sonnet-4-5"
   allowed_plugin_profiles: []            # plugin profiles a task may choose by label; empty means none
+  allowed_context_repos: []              # repositories a task may mount read-only as context; empty means none
+  context_repo_clone:                    # how context repositories are fetched, by init containers only
+    image: ""                            # image with sh and git (default: the agent's image)
+    token_secret: ""                     # Secret holding a read token (default: fetch without credentials)
+    token_secret_key: "token"            # key within it (default: token)
+    username: "x-access-token"           # user name sent with the token (default: x-access-token)
 ```
 
 Enabling review tasks requires `webhook.enabled` and a complete

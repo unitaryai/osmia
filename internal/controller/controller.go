@@ -1815,7 +1815,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 		return
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to build fallback execution spec",
 			"engine", engineName,
@@ -2058,7 +2058,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 		return fmt.Errorf("preparing session storage: %w", err)
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		return fmt.Errorf("building execution spec: %w", err)
 	}
@@ -2451,7 +2451,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 		return
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to build continuation execution spec",
 			"engine", tr.CurrentEngine,
@@ -3251,7 +3251,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		return
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "failed to build retry execution spec",
 			"engine", tr.CurrentEngine,

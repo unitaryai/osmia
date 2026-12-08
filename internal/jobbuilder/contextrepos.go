@@ -1,0 +1,209 @@
+package jobbuilder
+
+import (
+	"cmp"
+	"fmt"
+	"net/url"
+	"path"
+	"slices"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+
+	"github.com/unitaryai/osmia/pkg/engine"
+)
+
+// ContextReposMountPath is where the agent finds its context repositories,
+// each in a directory named after its URL's host and path, for example
+// /context/git.example.com/acme/lib.
+const ContextReposMountPath = "/context"
+
+// ContextReposDirEnv names the agent's environment variable holding
+// ContextReposMountPath.
+const ContextReposDirEnv = "OSMIA_CONTEXT_REPOS_DIR"
+
+const (
+	contextReposVolumeName      = "context-repos"
+	contextCloneContainerPrefix = "context-clone-"
+	contextCloneTokenEnv        = "OSMIA_CONTEXT_CLONE_TOKEN"
+	contextCloneUsernameEnv     = "OSMIA_CONTEXT_CLONE_USERNAME"
+	// contextDefaultRef fetches the remote's default branch.
+	contextDefaultRef = "HEAD"
+)
+
+// contextReposSizeLimit bounds the scratch volume the context repositories
+// are written to, so a large repository cannot fill the node's disk.
+var contextReposSizeLimit = resource.MustParse("1Gi")
+
+// contextCredentialHelper is a git credential helper that answers with the
+// user name and token from the environment, so the token is never written
+// to disk or put on a command line. It holds no single quote, so it can be
+// single-quoted in contextCloneScript.
+const contextCredentialHelper = `!f() { test "$1" = get && printf "username=%s\npassword=%s\n" "$OSMIA_CONTEXT_CLONE_USERNAME" "$OSMIA_CONTEXT_CLONE_TOKEN"; }; f`
+
+// contextCloneScript fetches one repository, shallow and sparse, into a
+// directory, then deletes its git metadata so that nothing in the directory
+// names the remote or can fetch from it. Its arguments are the repository
+// URL, the ref, the directory and one sparse-checkout pattern per path.
+// They are passed as arguments, never put into the script, so no value
+// from a request is ever parsed by the shell.
+const contextCloneScript = `set -eu
+url=$1 ref=$2 dest=$3
+shift 3
+git init -q "$dest"
+cd "$dest"
+printf '%s\n' "$@" | git sparse-checkout set --no-cone --stdin
+if [ -n "${OSMIA_CONTEXT_CLONE_TOKEN:-}" ]; then
+  git -c 'credential.helper=` + contextCredentialHelper + `' \
+    fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref"
+else
+  git fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref"
+fi
+git checkout -q FETCH_HEAD
+rm -rf .git
+`
+
+// AddContextRepos adds what spec.ContextRepos asks for to pod: a scratch
+// volume, one init container per repository that fetches it into the
+// volume, and a read-only mount of the volume in every container. The
+// clone token, if any, is set on the init containers only; it refuses to
+// add it to a pod whose containers already get the token's Secret, since
+// the agent would then hold it too.
+func AddContextRepos(pod *corev1.PodSpec, spec *engine.ExecutionSpec) error {
+	mounts := spec.ContextRepos
+	if mounts == nil || len(mounts.Repos) == 0 {
+		return nil
+	}
+	if mounts.Token != nil {
+		if err := checkSecretNotGiven(pod, mounts.Token.SecretName); err != nil {
+			return err
+		}
+	}
+
+	initContainers := make([]corev1.Container, 0, len(mounts.Repos))
+	dirs := make(map[string]int, len(mounts.Repos))
+	for i, repo := range mounts.Repos {
+		dir, err := contextRepoDir(repo.RepoURL)
+		if err != nil {
+			return fmt.Errorf("context repository %d: %w", i, err)
+		}
+		if first, ok := dirs[dir]; ok {
+			return fmt.Errorf("context repository %d: same directory as context repository %d", i, first)
+		}
+		dirs[dir] = i
+		initContainers = append(initContainers, contextCloneContainer(i, repo, dir, mounts, spec.Image))
+	}
+
+	pod.InitContainers = append(pod.InitContainers, initContainers...)
+	pod.Volumes = append(pod.Volumes, corev1.Volume{
+		Name: contextReposVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &contextReposSizeLimit},
+		},
+	})
+	for i := range pod.Containers {
+		c := &pod.Containers[i]
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+			Name:      contextReposVolumeName,
+			MountPath: ContextReposMountPath,
+			ReadOnly:  true,
+		})
+		c.Env = append(c.Env, corev1.EnvVar{Name: ContextReposDirEnv, Value: ContextReposMountPath})
+	}
+	return nil
+}
+
+// contextCloneContainer returns the init container that fetches repo into
+// dir, below the context volume.
+func contextCloneContainer(index int, repo engine.ContextRepo, dir string, mounts *engine.ContextRepoMounts, agentImage string) corev1.Container {
+	image := cmp.Or(mounts.Image, agentImage)
+	command := []string{
+		"/bin/sh", "-c", contextCloneScript, "context-clone",
+		repo.RepoURL, cmp.Or(repo.Ref, contextDefaultRef), path.Join(ContextReposMountPath, dir),
+	}
+	for _, p := range repo.Paths {
+		// Anchored at the root, so a path never matches deeper in the tree.
+		command = append(command, "/"+p)
+	}
+
+	env := []corev1.EnvVar{
+		{Name: "GIT_TERMINAL_PROMPT", Value: "0"},
+		{Name: "GIT_CONFIG_NOSYSTEM", Value: "1"},
+	}
+	if mounts.Token != nil {
+		env = append(env,
+			corev1.EnvVar{Name: contextCloneUsernameEnv, Value: mounts.Username},
+			corev1.EnvVar{
+				Name: contextCloneTokenEnv,
+				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: mounts.Token.SecretName},
+					Key:                  mounts.Token.Key,
+				}},
+			},
+		)
+	}
+
+	return corev1.Container{
+		Name:            fmt.Sprintf("%s%d", contextCloneContainerPrefix, index),
+		Image:           image,
+		ImagePullPolicy: PullPolicyFor(image),
+		Command:         command,
+		Env:             env,
+		VolumeMounts: []corev1.VolumeMount{{
+			Name:      contextReposVolumeName,
+			MountPath: ContextReposMountPath,
+		}},
+		SecurityContext: restrictedSecurityContext(),
+	}
+}
+
+// contextRepoDir returns the directory, relative to the context volume, a
+// repository is fetched into: its URL's host and path, without a trailing
+// ".git". The URL is checked again here, although the review task endpoint
+// already has, because the directory is built from it.
+func contextRepoDir(repoURL string) (string, error) {
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("repository URL must be a plain https URL")
+	}
+	repoPath := strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), ".git")
+	if repoPath == "" || slices.Contains(strings.Split(repoPath, "/"), "..") {
+		return "", fmt.Errorf("repository URL must name a repository")
+	}
+	return path.Join(strings.ToLower(u.Host), repoPath), nil
+}
+
+// checkSecretNotGiven refuses a pod whose containers get secretName through
+// their environment.
+func checkSecretNotGiven(pod *corev1.PodSpec, secretName string) error {
+	given := fmt.Errorf("context clone Secret %q cannot be used: the agent would also get it", secretName)
+	for _, c := range pod.Containers {
+		for _, env := range c.Env {
+			if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == secretName {
+				return given
+			}
+		}
+		for _, src := range c.EnvFrom {
+			if src.SecretRef != nil && src.SecretRef.Name == secretName {
+				return given
+			}
+		}
+	}
+	return nil
+}
+
+// restrictedSecurityContext is the security context of every container
+// osmia adds to an agent pod: the agent's user, no privileges and a
+// read-only root filesystem.
+func restrictedSecurityContext() *corev1.SecurityContext {
+	user := defaultRunAsUser
+	return &corev1.SecurityContext{
+		RunAsNonRoot:             ptrBool(true),
+		RunAsUser:                &user,
+		ReadOnlyRootFilesystem:   ptrBool(true),
+		AllowPrivilegeEscalation: ptrBool(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}

@@ -43,6 +43,11 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 	if len(spec.Command) == 0 {
 		return nil, fmt.Errorf("execution spec missing required command")
 	}
+	if spec.ContextRepos != nil && len(spec.ContextRepos.Repos) > 0 {
+		// A local runner starts only the agent container, so the init
+		// containers that fetch context repositories would never run.
+		return nil, fmt.Errorf("context repositories are not supported by the local Docker backend")
+	}
 
 	envVars := buildEnvVars(spec.Env)
 	envVars = append(envVars, buildSecretKeyRefVars(spec.SecretKeyRefs)...)

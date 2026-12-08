@@ -3550,7 +3550,7 @@ differs from it only in case or surrounding whitespace, such as <code>Bedrock</c
 also refuses to start when <code>bedrock_region</code> or any of the four models is
 missing or blank, when <code>api_key_secret</code> or <code>api_key_key</code> is also set, or
 when <code>fallback_model</code> is set to anything but one of the four models, and
-refuses <code>models</code> and <code>auth.allow_other_engines</code> with any other method, where
+refuses <code>models</code> and <code>allow_other_engines</code> with any other method, where
 they would be ignored. Surrounding whitespace in <code>bedrock_region</code> and the
 models is removed before they are checked and passed to the agent.
 Every model is required because Claude Code's own defaults on Bedrock are
@@ -3599,7 +3599,7 @@ without saying so.</p>
   given a task by an <code>osmia:engine:&lt;name&gt;</code> ticket label, by intelligent
   routing, or as a tournament candidate or judge, so refusing the block is
   what keeps those routes in the region. To allow other engines anyway, set
-  <code>engines.claude-code.auth.allow_other_engines: true</code>.
+  <code>engines.claude-code.allow_other_engines: true</code>.
 - <strong>Task-scoped secrets.</strong> A task may not set any variable named <code>ANTHROPIC_*</code>,
   <code>AWS_*</code> or <code>CLAUDE_CODE_*</code> on an agent that calls Bedrock, so a ticket can
   neither bring an API key back nor point the calls elsewhere.</p>
@@ -3943,7 +3943,7 @@ callback URL; a task whose callback URL the callbacks policy would refuse is
 refused when it is submitted. With <code>engines.claude-code.auth.method: bedrock</code>,
 <code>allowed_models</code> must be among <code>engines.claude-code.models</code>, and
 <code>allowed_engines</code> may only name <code>claude-code</code> unless
-<code>engines.claude-code.auth.allow_other_engines</code> is set. Enabling review tasks
+<code>engines.claude-code.allow_other_engines</code> is set. Enabling review tasks
 also requires <code>guardrails.allowed_repos</code>, and a review task's repository must
 match it: a review run gets the deployment's SCM credentials, so the
 <a href="../../api/review-tasks/#what-the-signing-key-grants">signing key grants</a>

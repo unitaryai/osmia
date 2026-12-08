@@ -52,15 +52,6 @@ func TestPoller_Restore(t *testing.T) {
 		assert.Nil(t, p.DrainFollowUps())
 	})
 
-	t.Run("the follow-up budget survives the restart", func(t *testing.T) {
-		backend := &fakeSCMBackend{comments: []scm.ReviewComment{commentAt("new", handled.Add(time.Hour))}}
-		p, pr := restoredPoller(t, backend, RestoredPR{PRURL: restoredURL, FollowUpCount: 3, HandledUntil: handled})
-
-		p.pollPR(context.Background(), restoredURL, pr)
-
-		assert.Nil(t, p.DrainFollowUps(), "budget of 3 was already spent before the restart")
-	})
-
 	t.Run("settling is measured from before the restart, not restarted", func(t *testing.T) {
 		cfg := baseCfg()
 		cfg.SettlingMinutes = 10
@@ -77,11 +68,11 @@ func TestPoller_Restore(t *testing.T) {
 		p := New(baseCfg(), requiresActionClassifier(), testLogger())
 		p.Register(restoredURL, "T-1", "live title", "", "")
 
-		p.Restore(RestoredPR{PRURL: restoredURL, OriginalTitle: "restored title", FollowUpCount: 2, HandledUntil: handled})
+		p.Restore(RestoredPR{PRURL: restoredURL, OriginalTitle: "restored title", ProcessedIDs: []string{"restored"}, HandledUntil: handled})
 
 		pr := p.tracked[restoredURL]
 		assert.Equal(t, "live title", pr.OriginalTitle)
-		assert.Zero(t, pr.FollowUpCount)
+		assert.Empty(t, pr.ProcessedIDs)
 		assert.True(t, pr.IgnoreBefore.IsZero())
 	})
 

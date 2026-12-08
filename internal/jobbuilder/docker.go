@@ -37,6 +37,9 @@ func NewDockerBuilder(namespace string) *DockerBuilder {
 // with the local Docker execution backend. Security contexts, volumes, and
 // resource requirements are preserved to maintain parity with production jobs.
 func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.ExecutionSpec) (*batchv1.Job, error) {
+	if len(spec.Sidecars) > 0 {
+		return nil, fmt.Errorf("docker job builder does not support sidecars")
+	}
 	if spec.Image == "" {
 		return nil, fmt.Errorf("execution spec missing required image")
 	}
@@ -47,7 +50,7 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 	envVars := buildEnvVars(spec.Env)
 	envVars = append(envVars, SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
-	volumes, volumeMounts := buildVolumes(spec.Volumes)
+	volumes, volumeMounts, _ := buildVolumes(spec.Volumes)
 	resources := buildResourceRequirements(spec.ResourceRequests, spec.ResourceLimits)
 
 	backoffLimit := int32(0)
@@ -102,7 +105,7 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 							Name:            containerName,
 							Image:           spec.Image,
 							ImagePullPolicy: PullPolicyFor(spec.Image),
-							Command:         spec.Command,
+							Command:         KubernetesCommand(spec),
 							Env:             envVars,
 							EnvFrom:         envFromSources,
 							Resources:       resources,

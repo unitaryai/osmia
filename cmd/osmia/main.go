@@ -119,12 +119,17 @@ func main() {
 	logger.Info("configuration loaded",
 		"ticketing_backend", cfg.Ticketing.Backend,
 		"default_engine", cfg.Engines.Default,
+		"shadow", cfg.Shadow,
 	)
 
 	// --- Build Kubernetes client ---
 	k8sClient, restCfg, err := buildK8sClient()
 	if err != nil {
 		logger.Error("failed to create kubernetes client", "error", err)
+		os.Exit(1)
+	}
+	if err := checkSidecarAPIServerVersion(cfg.Engines, k8sClient.Discovery()); err != nil {
+		logger.Error("sidecar API server version check failed", "error", err)
 		os.Exit(1)
 	}
 	logger.Info("kubernetes client initialised")
@@ -380,14 +385,27 @@ func main() {
 		logger.Info("using local docker job builder")
 	case "sandbox":
 		jb = sandboxbuilder.New(*namespace, cfg.Execution.Sandbox,
-			sandboxbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations))
+			sandboxbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations),
+			sandboxbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
 		logger.Info("using sandbox job builder",
 			"runtime_class", cfg.Execution.Sandbox.RuntimeClass,
 		)
 	default:
 		jb = jobbuilder.NewJobBuilder(*namespace,
-			jobbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations))
+			jobbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations),
+			jobbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
 		logger.Info("using standard kubernetes job builder")
+	}
+	if name := cfg.Execution.ServiceAccountName; name != "" && cfg.Execution.Backend != "local" {
+		if err := checkNotControllerServiceAccount(name, *namespace,
+			os.Getenv("OSMIA_CONTROLLER_SERVICE_ACCOUNT"), os.Getenv("OSMIA_CONTROLLER_NAMESPACE")); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
+		if err := checkAgentServiceAccountExists(context.Background(), k8sClient, *namespace, name); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
 	}
 	opts = append(opts, controller.WithJobBuilder(jb))
 
@@ -483,6 +501,8 @@ func main() {
 
 	// --- SCM backend(s) ---
 	// Multi-backend router takes precedence over the legacy single-backend config.
+	var scmRouter *scmrouter.Router
+	var scmBackend scmPkg.Backend
 	if len(cfg.SCM.Backends) > 0 {
 		var entries []scmrouter.Entry
 		for _, be := range cfg.SCM.Backends {
@@ -503,11 +523,13 @@ func main() {
 			)
 		}
 		if len(entries) > 0 {
-			opts = append(opts, controller.WithSCMRouter(scmrouter.NewRouter(entries...)))
+			scmRouter = scmrouter.NewRouter(entries...)
+			opts = append(opts, controller.WithSCMRouter(scmRouter))
 			logger.Info("SCM router initialised", "backend_count", len(entries))
 		}
 	} else if cfg.SCM.Backend != "" {
-		scmBackend, scmErr := initSCMBackend(cfg, k8sClient, *namespace, logger)
+		var scmErr error
+		scmBackend, scmErr = initSCMBackend(cfg, k8sClient, *namespace, logger)
 		if scmErr != nil {
 			logger.Warn("failed to initialise SCM backend, continuing without",
 				"backend", cfg.SCM.Backend,
@@ -765,36 +787,15 @@ func main() {
 		)
 	}
 
-	// --- Review response (PR/MR comment monitoring) ---
-	if cfg.ReviewResponse.Enabled {
+	// --- Review response and merge releases ---
+	if !cfg.Shadow && (cfg.ReviewResponse.Enabled || cfg.MergeRelease.Enabled) {
 		classifier := reviewpoller.NewRuleBasedClassifier(cfg.ReviewResponse.IgnoreSummaryAuthors)
 		poller := reviewpoller.New(cfg.ReviewResponse, classifier, logger.With("component", "review-poller"))
-		if len(cfg.SCM.Backends) > 0 {
-			// Re-use the already-constructed router from the SCM section above.
-			// The router has been added to opts via WithSCMRouter; retrieve it
-			// by examining the opts slice is not idiomatic, so we build a second
-			// lightweight router for the poller here. The overhead is negligible
-			// since no HTTP connections are established at construction time.
-			var entries []scmrouter.Entry
-			for _, be := range cfg.SCM.Backends {
-				beCfg := &config.Config{SCM: config.SCMConfig{Backend: be.Backend, Config: be.Config}}
-				backend, beErr := initSCMBackend(beCfg, k8sClient, *namespace, logger)
-				if beErr == nil {
-					entries = append(entries, scmrouter.Entry{Match: be.Match, Backend: backend})
-				}
-			}
-			if len(entries) > 0 {
-				poller.WithSCMRouter(scmrouter.NewRouter(entries...))
-			}
-		} else if cfg.SCM.Backend != "" {
-			scmBackend, scmErr := initSCMBackend(cfg, k8sClient, *namespace, logger)
-			if scmErr == nil {
-				poller.WithSCMBackend(scmBackend)
-			}
-		}
+		poller.WithSCMRouter(scmRouter).WithSCMBackend(scmBackend)
 		opts = append(opts, controller.WithReviewPoller(poller))
-		go poller.Start(ctx)
-		logger.Info("review response poller enabled",
+		logger.Info("pull request poller enabled",
+			"review_response", cfg.ReviewResponse.Enabled,
+			"merge_release", cfg.MergeRelease.Enabled,
 			"poll_interval_minutes", cfg.ReviewResponse.PollIntervalMinutes,
 			"min_severity", cfg.ReviewResponse.MinSeverity,
 			"max_follow_up_jobs", cfg.ReviewResponse.MaxFollowUpJobs,
@@ -1205,6 +1206,18 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 		return nil, err
 	} else if ok {
 		opts = append(opts, scticket.WithCompletedStateName(completedName))
+	}
+
+	if failureOwner, ok, err := configStringOptional(m, "failure_owner"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureOwner(failureOwner))
+	}
+
+	if failureStateName, ok, err := configStringOptional(m, "failure_state_name"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureStateName(failureStateName))
 	}
 
 	if ownerName, ok, err := configStringOptional(m, "owner_mention_name"); err != nil {
@@ -1631,15 +1644,16 @@ func taskRunStorePath(cfg *config.Config) string {
 }
 
 // buildTaskRunStore constructs the TaskRun store selected by
-// cfg.TaskRunStore.Backend. For the default "" or "memory" backend it
-// returns a nil store so the caller leaves controller.WithTaskRunStore
-// unset, matching the pre-existing behaviour where the reconciler
-// constructs its own taskrun.NewMemoryStore(). The returned close function
-// is always safe to call and never nil.
+// cfg.TaskRunStore.Backend. Merge releases default to SQLite. For a memory
+// backend, the reconciler creates its own store. The close function is always callable.
 func buildTaskRunStore(ctx context.Context, cfg *config.Config, logger *slog.Logger) (taskrun.TaskRunStore, func() error, error) {
 	noopClose := func() error { return nil }
 
-	switch cfg.TaskRunStore.Backend {
+	backend := cfg.TaskRunStore.Backend
+	if backend == "" && cfg.MergeRelease.Enabled {
+		backend = "sqlite"
+	}
+	switch backend {
 	case "", "memory":
 		return nil, noopClose, nil
 	case "sqlite":

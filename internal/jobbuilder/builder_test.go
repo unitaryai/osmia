@@ -1,6 +1,7 @@
 package jobbuilder
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/claudecode"
 )
 
 func validSpec() *engine.ExecutionSpec {
@@ -456,4 +458,19 @@ func TestBuild_MixedVolumes(t *testing.T) {
 	require.Len(t, job.Spec.Template.Spec.Volumes, 2)
 	assert.NotNil(t, job.Spec.Template.Spec.Volumes[0].VolumeSource.EmptyDir)
 	assert.NotNil(t, job.Spec.Template.Spec.Volumes[1].VolumeSource.ConfigMap)
+}
+
+func TestBuildPreservesLiteralTaskPrompt(t *testing.T) {
+	spec, err := claudecode.New().BuildExecutionSpec(engine.Task{
+		ID: "TASK-1", Title: "Address feedback", RepoURL: "https://github.com/example/repo",
+		PriorBranchName: "review/$(HOME)", Description: "Address the literal $(COMMENT).",
+	}, engine.EngineConfig{})
+	require.NoError(t, err)
+	prompt := spec.Command[2]
+	require.True(t, strings.Contains(prompt, "review/$(HOME)"), "test prompt must carry the literal branch")
+	job, err := NewJobBuilder("default").Build("run", "claude-code", spec)
+	require.NoError(t, err)
+	require.True(t, job.Spec.Template.Spec.Containers[0].Command[2] == strings.ReplaceAll(prompt, "$", "$$"),
+		"the Kubernetes prompt argument must preserve every dollar literally")
+	require.True(t, spec.Command[2] == prompt, "building a Job must preserve the engine spec")
 }

@@ -11,7 +11,6 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -27,6 +26,16 @@ type jobRecoveryCounts struct {
 	jobGone    int
 	tournament int
 	failed     int
+}
+
+func (r *Reconciler) recoverJobs(ctx context.Context) bool {
+	recovered := r.restoreRunningJobs(ctx)
+	r.jobsRecovered.Store(recovered)
+	if !recovered {
+		return false
+	}
+
+	return true
 }
 
 // restoreRunningJobs re-adopts existing Jobs and settles abandoned claims.
@@ -47,6 +56,9 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		return false
 	}
 
+	r.shadowDispatchMu.Lock()
+	defer r.shadowDispatchMu.Unlock()
+
 	// A stored claim may still belong to a launch in this process.
 	r.claimMu.Lock()
 	runs, err := r.taskRunStore.List(ctx)
@@ -61,6 +73,24 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 
 	counts := r.adoptRunningJobs(ctx, runs, launching)
 	r.retryMissingJobReports(ctx, runs)
+	for _, run := range runs {
+		if r.config.Shadow || run.Shadow {
+			continue
+		}
+		if run.MergeRelease != nil {
+			if run.IsTerminal() && run.CommentPending == "" && !run.MergeRelease.JobFinalizerPending {
+				continue
+			}
+			if err := r.restoreMergeRelease(ctx, run); err != nil {
+				r.logger.ErrorContext(ctx, "recovering merge release", "task_run_id", run.ID, "error", err)
+				counts.failed++
+			}
+		} else if run.MergeVerificationURL != "" {
+			r.adoptTaskRun(run)
+		} else if run.CommentPending != "" {
+			r.deliverMergeReleaseComment(ctx, run)
+		}
+	}
 
 	r.logger.InfoContext(ctx, "restored running jobs from persisted task runs",
 		"restored", counts.restored,
@@ -68,7 +98,43 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		"skipped_tournament", counts.tournament,
 		"recovery_failed", counts.failed,
 	)
-	return counts.failed == 0
+	return counts.failed == 0 && (!r.config.Shadow || r.liveJobsDrained(ctx, runs))
+}
+
+func (r *Reconciler) liveJobsDrained(ctx context.Context, runs []*taskrun.TaskRun) bool {
+	for _, tr := range runs {
+		if tr.Shadow || recoveryJobName(tr) == "" {
+			continue
+		}
+		if !r.liveJobDrained(ctx, tr.JobName) ||
+			(tr.PendingJobName != tr.JobName && !r.liveJobDrained(ctx, tr.PendingJobName)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Reconciler) liveJobDrained(ctx context.Context, jobName string) bool {
+	if jobName == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, jobLookupTimeout)
+	defer cancel()
+	job, err := r.taskRunJob(ctx, jobName)
+	if job == nil && err == nil {
+		return true
+	}
+	if err != nil {
+		r.logger.WarnContext(ctx, "could not check live job before shadow admission; will retry", "job", jobName, "error", err)
+		return false
+	}
+	if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
+		return condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
+	}) {
+		r.logger.InfoContext(ctx, "waiting for live job before admitting shadow work", "job", jobName)
+		return false
+	}
+	return true
 }
 
 // adoptRunningJobs re-adopts each restorable run whose Job still exists and
@@ -77,6 +143,9 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 	var counts jobRecoveryCounts
 	var approvals []*taskrun.TaskRun
 	for _, tr := range runningTaskRunsToRestore(runs) {
+		if tr.MergeRelease != nil || tr.MergeVerificationURL != "" || (r.config.Shadow && !tr.Shadow) {
+			continue
+		}
 		if _, inFlight := launching[tr.ID]; inFlight {
 			r.recoverClaims.Store(true)
 			continue
@@ -85,6 +154,26 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		blocked := recoveryBlocked(r.taskRuns[tr.IdempotencyKey], tr)
 		r.mu.RUnlock()
 		if blocked {
+			continue
+		}
+		if tr.Shadow {
+			restored, gone, err := r.restoreShadowJob(ctx, tr)
+			switch {
+			case err != nil:
+				r.logger.WarnContext(ctx, "could not recover shadow job", "task_run_id", tr.ID, "error", err)
+				counts.failed++
+			case gone:
+				counts.jobGone++
+			case restored:
+				counts.restored++
+			}
+			continue
+		}
+		if tr.State == taskrun.StateQueued && tr.ReviewPRURL != "" && tr.JobName != "" {
+			if err := r.recoverReviewClaim(ctx, tr); err != nil {
+				r.logger.WarnContext(ctx, "could not recover review claim", "task_run_id", tr.ID, "error", err)
+				counts.failed++
+			}
 			continue
 		}
 		if tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType != "missing_repo_url" && recoveryJobName(tr) == "" {
@@ -135,12 +224,14 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		if tr.State == taskrun.StateRetrying {
 			return r.settleMissingRelaunch(ctx, tr)
 		}
+		if tr.State == taskrun.StateRunning && tr.ReviewPRURL != "" {
+			return r.retireMissingReviewJob(ctx, tr)
+		}
 		if tr.WatchdogTerminationReason != "" {
 			if err := r.backfillConcurrencyKey(ctx, tr); err != nil {
 				return err
 			}
 			if r.adoptTaskRun(tr) {
-				metrics.ActiveJobs.Inc()
 				r.finishWatchdogTermination(ctx, tr, tr.WatchdogTerminationReason)
 			}
 			return nil
@@ -186,10 +277,6 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		return err
 	}
 	if r.adoptTaskRun(tr) {
-		// The gauge starts at zero in a new process; the adopted Job is
-		// decremented when it finishes, like any other.
-		metrics.ActiveJobs.Inc()
-		r.startStreamReader(ctx, tr)
 		counts.restored++
 	}
 	return nil
@@ -264,12 +351,12 @@ func (r *Reconciler) recordMissingJob(ctx context.Context, tr *taskrun.TaskRun, 
 }
 
 func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun.TaskRun) {
-	if r.ticketing == nil {
+	if r.config.Shadow || r.ticketing == nil {
 		return
 	}
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
-		if !tr.Claimed && !tr.PendingMissingJobReport {
+		if tr.Shadow || (!tr.Claimed && !tr.PendingMissingJobReport) {
 			continue
 		}
 		ticketID := recoveryTicketID(tr)
@@ -280,7 +367,7 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 		}
 	}
 	for _, tr := range runs {
-		if !tr.PendingMissingJobReport {
+		if tr.Shadow || !tr.PendingMissingJobReport {
 			continue
 		}
 		ticketID := recoveryTicketID(tr)
@@ -297,7 +384,9 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 		if err := r.taskRunStore.Save(ctx, &saved); err != nil {
 			r.logger.WarnContext(ctx, "will retry saving missing job report", "task_run_id", tr.ID, "error", err)
 			r.recoverClaims.Store(true)
+			continue
 		}
+		r.queueFailedCallback(&saved)
 	}
 }
 
@@ -458,9 +547,7 @@ func (r *Reconciler) recoverApproval(ctx context.Context, tr *taskrun.TaskRun) e
 		r.recoverClaims.Store(true)
 		return r.taskRunStore.Save(ctx, tr)
 	}
-	if r.adoptTaskRun(tr) && tr.ApprovalGateType == "pre_merge" {
-		metrics.ActiveJobs.Inc()
-	}
+	r.adoptTaskRun(tr)
 	return nil
 }
 
@@ -513,6 +600,10 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if recoveryBlocked(r.taskRuns[tr.IdempotencyKey], tr) {
 		return false
 	}
+	if tr.MergeRelease != nil || tr.MergeVerificationURL != "" {
+		snapshot := *tr
+		tr = &snapshot
+	}
 	r.trackRun(tr.IdempotencyKey, tr)
 	delete(r.engineChains, tr.IdempotencyKey)
 	if len(tr.EngineChain) > 0 {
@@ -521,18 +612,33 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	}
 
-	// Only a run that works on a ticket stands in for one in the ticket
-	// cache; any other run's TicketID is an ID of its own.
-	if _, cached := r.ticketCache[tr.TicketID]; !cached && r.hasTicketLifecycle(tr) {
-		r.ticketCache[tr.TicketID] = ticketing.Ticket{
+	cacheKey := ticketCacheKey(tr)
+	if _, cached := r.ticketCache[cacheKey]; !cached && r.hasTicketLifecycle(tr) {
+		r.ticketCache[cacheKey] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			ExternalURL: tr.TicketURL,
 			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}
+	if tr.State == taskrun.StateRunning || (tr.State == taskrun.StateNeedsHuman && tr.ApprovalGateType == "pre_merge") {
+		metrics.ActiveJobs.Inc()
+	}
+	if tr.State == taskrun.StateRunning && tr.MergeVerificationURL == "" && tr.WatchdogTerminationReason == "" {
+		if format, ok := r.streamFormatFor(tr.CurrentEngine); ok {
+			r.startStreamReaderLocked(tr, format)
+		}
+	}
 	return true
+}
+
+func (r *Reconciler) jobExists(ctx context.Context, jobName string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, jobLookupTimeout)
+	defer cancel()
+	job, err := r.taskRunJob(ctx, jobName)
+	return job != nil, err
 }
 
 func recoveryBlocked(tracked, recovered *taskrun.TaskRun) bool {
@@ -557,7 +663,7 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 		if tr != latest[tr.IdempotencyKey] && tr.TournamentID == "" {
 			continue
 		}
-		if !tr.IsTerminal() && (tr.Claimed || tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying || tr.State == taskrun.StateNeedsHuman) {
+		if !tr.IsTerminal() && (tr.Claimed || recoveryJobName(tr) != "" || tr.State == taskrun.StateReserved || tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying || tr.State == taskrun.StateNeedsHuman) {
 			out = append(out, tr)
 		}
 	}
@@ -570,7 +676,7 @@ func recoveryJobName(tr *taskrun.TaskRun) string {
 		return tr.PendingJobName
 	}
 	switch tr.State {
-	case taskrun.StateRunning, taskrun.StateQueued, taskrun.StateRetrying:
+	case taskrun.StateLaunching, taskrun.StateRunning, taskrun.StateQueued, taskrun.StateRetrying:
 		return tr.JobName
 	case taskrun.StateNeedsHuman:
 		if tr.ApprovalGateType == "pre_start" {

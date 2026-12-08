@@ -20,6 +20,7 @@ import (
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/plugin/scm"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -131,15 +132,20 @@ func TestReviewFollowUpWaitsForParentStory(t *testing.T) {
 	story := keyedStory("1", "one", time.Now())
 	tb := newMockTicketing(nil)
 	k8s := fake.NewSimpleClientset()
+	scmBackend := &commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: "feature/fix", SourceRepoURL: story.RepoURL}}
 	poller := reviewpoller.New(config.ReviewResponseConfig{}, nil, testLogger())
 	cfg := testConfig()
 	cfg.Engines.Default = "codex"
 	r := NewReconciler(cfg, testLogger(), WithTicketing(tb), WithK8sClient(k8s),
-		WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}), WithReviewPoller(poller),
+		WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}), WithReviewPoller(poller), WithSCMBackend(scmBackend),
 		WithEngine(&mockEngine{name: "codex"}))
 	r.jobsRecovered.Store(true)
 	require.NoError(t, r.ProcessTicket(ctx, story))
-	poller.RequeueFollowUps([]reviewpoller.FollowUpRequest{{TicketID: story.ID, RepoURL: story.RepoURL}})
+	poller.RequeueFollowUps([]reviewpoller.FollowUpRequest{{
+		TicketID: story.ID, SourceRepoURL: story.RepoURL, PRURL: story.RepoURL + "/pull/1",
+		EngineName: "codex", BranchName: "feature/fix",
+		Comments: []reviewpoller.ClassifiedComment{{ReviewComment: scm.ReviewComment{ID: "1", Body: "Fix the bug"}}},
+	}})
 
 	require.NoError(t, r.reconcileOnce(ctx))
 	jobs := k8s.BatchV1().Jobs("test-ns")

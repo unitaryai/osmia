@@ -26,6 +26,7 @@ var restoreNow = time.Date(2026, 10, 27, 11, 16, 0, 0, time.UTC)
 // succeeded builds a persisted, succeeded originating TaskRun that opened prURL.
 func succeeded(id, prURL string, finished time.Time) *taskrun.TaskRun {
 	tr := taskrun.New(id, id, "T-1", "claude-code")
+	tr.CurrentEngine = tr.Engine
 	tr.State = taskrun.StateSucceeded
 	tr.CreatedAt = finished.Add(-10 * time.Minute)
 	tr.UpdatedAt = finished
@@ -62,12 +63,11 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 			OriginalTitle:       "UC2: fail a policy",
 			OriginalDescription: "## Problem",
 			RepoURL:             repo,
-			FollowUpCount:       0,
 			HandledUntil:        finished,
 		}, got[0])
 	})
 
-	t.Run("follow-ups carry over the budget and move the handled point forward", func(t *testing.T) {
+	t.Run("legacy follow-ups move the handled point forward", func(t *testing.T) {
 		second := finished.Add(40 * time.Minute)
 		runs := []*taskrun.TaskRun{
 			succeeded("tr-1", mr256, finished),
@@ -78,7 +78,6 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		got, _ := reviewTrackingFromTaskRuns(runs, restoreNow, nil)
 
 		require.Len(t, got, 1)
-		assert.Equal(t, 2, got[0].FollowUpCount)
 		assert.Equal(t, second, got[0].HandledUntil)
 		assert.Equal(t, second, got[0].LastFollowUpAt, "failed pipelines are judged against the last real follow-up")
 	})
@@ -99,6 +98,14 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		noResult.Result = nil
 
 		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{failed, noPR, noResult}, restoreNow, nil)
+		assert.Empty(t, got)
+	})
+
+	t.Run("shadow runs are excluded from review monitoring", func(t *testing.T) {
+		run := succeeded("shadow-1", mr256, finished)
+		run.Shadow = true
+
+		got, _ := reviewTrackingFromTaskRuns([]*taskrun.TaskRun{run}, restoreNow, nil)
 		assert.Empty(t, got)
 	})
 
@@ -151,7 +158,7 @@ func TestRestoreReviewTracking_SurvivesRestart(t *testing.T) {
 	require.NoError(t, store.Save(ctx, succeeded("tr-t1", mr256, time.Now().Add(-20*time.Minute))))
 
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(),
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(),
 		WithTaskRunStore(store),
 		WithReviewPoller(poller),
 	)
@@ -176,7 +183,7 @@ func TestRestoreReviewTracking_SkipsRunsWithoutTicket(t *testing.T) {
 	require.NoError(t, store.Save(ctx, reviewRun))
 
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(),
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(),
 		WithTaskRunStore(store),
 		WithReviewPoller(poller),
 	)
@@ -192,7 +199,7 @@ func TestRestoreReviewTracking_SkipsRunsWithoutTicket(t *testing.T) {
 // its MR was then never registered at all.
 func TestRegisterForReview_FallsBackToTaskRun(t *testing.T) {
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := NewReconciler(&config.Config{}, testLogger(), WithReviewPoller(poller))
+	r := NewReconciler(&config.Config{ReviewResponse: config.ReviewResponseConfig{Enabled: true}}, testLogger(), WithReviewPoller(poller))
 
 	tr := succeeded("tr-t1", mr256, time.Now())
 	tr.TicketTitle = "UC2: fail a policy"
@@ -225,8 +232,10 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 			require.NoError(t, store.Save(ctx, pending))
 
 			client := fake.NewSimpleClientset()
-			poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
+			cfg := testConfig()
+			cfg.ReviewResponse.Enabled = true
+			poller := reviewpoller.New(cfg.ReviewResponse, nil, testLogger())
+			r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithReviewPoller(poller),
 				WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(newMockTicketing(nil)))
 			require.True(t, r.restoreRunningJobs(ctx))
 			r.restoreReviewTracking(ctx)
@@ -236,10 +245,10 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 			require.NoError(t, store.Save(ctx, succeeded("unrelated", unrelatedPR, time.Now())))
 
 			wantCutoff := origin.UpdatedAt
-			wantCount := 0
+			var wantLastFollowUp time.Time
 			if adopts {
 				require.NoError(t, client.Tracker().Add(agentJob(pending.PendingJobName)))
-				wantCutoff, wantCount = pending.CreatedAt, 1
+				wantCutoff, wantLastFollowUp = pending.CreatedAt, pending.CreatedAt
 			} else {
 				pending.JobCreateDeadline = started.Add(-jobCreateSettleWindow)
 				require.NoError(t, store.Save(ctx, pending))
@@ -253,7 +262,7 @@ func TestReviewRestorationWaitsForUnconfirmedFollowUp(t *testing.T) {
 			restored, _ := reviewTrackingFromTaskRuns(runs, time.Now(), map[string]struct{}{mr256: {}})
 			require.Len(t, restored, 1)
 			assert.Equal(t, wantCutoff, restored[0].HandledUntil)
-			assert.Equal(t, wantCount, restored[0].FollowUpCount)
+			assert.Equal(t, wantLastFollowUp, restored[0].LastFollowUpAt)
 		})
 	}
 }

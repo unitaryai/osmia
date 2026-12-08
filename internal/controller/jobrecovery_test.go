@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	batchclient "k8s.io/client-go/kubernetes/typed/batch/v1"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -101,6 +102,7 @@ func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
 	store, err := taskrun.NewSQLiteStore(ctx, path, testLogger())
 	require.NoError(t, err)
 	live := runningRun("tr-live", "k-live", "job-live", time.Now())
+	live.TicketURL = "https://example.org/tickets/k-live"
 	live.State = taskrun.StateQueued
 	live.ConcurrencyKey = "shared"
 	claimed, err := store.Claim(ctx, live, 5)
@@ -122,6 +124,14 @@ func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
 	assert.Equal(t, "tr-live", got.ID)
 	assert.Equal(t, taskrun.StateRunning, got.State)
 	assert.Equal(t, 1, r.activeJobCount())
+	assert.Equal(t, ticketing.Ticket{
+		ID:          "ticket-k-live",
+		Title:       "Title of k-live",
+		Description: "Description of k-live",
+		RepoURL:     "https://github.com/acme/widgets",
+		ExternalURL: live.TicketURL,
+	}, r.ticketCache["ticket-k-live"])
+	assert.Equal(t, live.TicketURL, r.taskForRun(got).TicketURL)
 	assert.Equal(t, live.RepoURL, r.ticketCache[live.TicketID].RepoURL)
 	var lookups int
 	for _, action := range client.Actions() {
@@ -190,6 +200,68 @@ func TestRestoreRunningJobs_ReprocessesFailedJobWhenRetryHasNoPendingJob(t *test
 	require.NoError(t, err)
 	assert.Equal(t, taskrun.StateFailed, stored.State)
 	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+}
+
+func TestRunSettlesRetryingRunAfterRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		pendingJob string
+	}{
+		{name: "replacement missing", pendingJob: "job-1-r1"},
+		{name: "no replacement recorded"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := taskrun.NewMemoryStore()
+			tr := runningRun("tr-1", "k1", "job-1", time.Now())
+			tr.State = taskrun.StateRetrying
+			tr.PendingJobName = tt.pendingJob
+			tr.MaxRetries = 2
+
+			job := agentJob(tr.JobName)
+			if tt.pendingJob == "" {
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+				tr.RetryCount = tr.MaxRetries
+			}
+			require.NoError(t, store.Save(ctx, tr))
+			backend := newMockTicketing(nil)
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store),
+				WithK8sClient(fake.NewSimpleClientset(job)),
+				WithNamespace(recoveryNamespace),
+				WithTicketing(backend),
+			)
+			runThroughRecovery(t, r)
+
+			stored, err := store.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			assert.Equal(t, taskrun.StateFailed, stored.State)
+			assert.True(t, stored.IsTerminal())
+			assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+		})
+	}
+}
+
+func runThroughRecovery(t *testing.T, r *Reconciler) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r.ticketing = &stopAfterRecoveryPoll{Backend: r.ticketing, cancel: cancel}
+	require.ErrorIs(t, r.Run(ctx, time.Millisecond), context.Canceled)
+}
+
+type stopAfterRecoveryPoll struct {
+	ticketing.Backend
+	cancel context.CancelFunc
+	polled bool
+}
+
+func (b *stopAfterRecoveryPoll) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
+	if b.polled {
+		b.cancel()
+	}
+	b.polled = true
+	return b.Backend.PollReadyTickets(ctx)
 }
 
 func TestAdoptRunningJobs(t *testing.T) {
@@ -449,13 +521,94 @@ func TestTick_HoldsNewWorkUntilRecovered(t *testing.T) {
 	assert.True(t, adopted)
 }
 
+func TestWebhookStartWaitsForRetrySettlement(t *testing.T) {
+	ctx := context.Background()
+	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Fix the bug", RepoURL: "https://github.com/org/repo"}
+	store := taskrun.NewMemoryStore()
+	old := runningRun("tr-old", ticket.ID+"-1", "job-old", time.Now().Add(-time.Minute))
+	old.TicketID = ticket.ID
+	old.State = taskrun.StateRetrying
+	old.PendingJobName = "job-old-r1"
+	require.NoError(t, store.Save(ctx, old))
+
+	backend := newMockTicketing([]ticketing.Ticket{ticket})
+	var r *Reconciler
+	var deliverWebhook func()
+	starts, lookups := 0, 0
+	client := recoveryLookupClient{
+		Interface: fake.NewSimpleClientset(),
+		beforeGet: func(name string) error {
+			if name != old.PendingJobName {
+				return nil
+			}
+			lookups++
+			if deliverWebhook != nil {
+				deliverWebhook()
+			}
+			assert.Empty(t, backend.markedProgress, "a webhook must not launch work during recovery")
+			if lookups == 1 {
+				return errors.New("api server unavailable")
+			}
+			return nil
+		},
+	}
+	r = NewReconciler(testConfig(), testLogger(),
+		WithTaskRunStore(store), WithK8sClient(client), WithNamespace("test-ns"),
+		WithEngine(&mockEngine{name: "claude-code"}), WithJobBuilder(&mockJobBuilder{}), WithTicketing(backend),
+		WithJobsRecovered(func() {
+			starts++
+			stored, err := store.Get(ctx, old.ID)
+			require.NoError(t, err)
+			assert.Equal(t, taskrun.StateFailed, stored.State)
+			assert.Equal(t, []string{ticket.ID}, backend.markedFailed)
+			deliverWebhook = func() { require.NoError(t, r.ProcessTicket(ctx, ticket)) }
+		}),
+	)
+
+	runThroughRecovery(t, r)
+
+	assert.Equal(t, 2, lookups)
+	assert.Equal(t, 1, starts)
+	assert.Equal(t, []string{ticket.ID}, backend.markedProgress, "polling picks up the ticket")
+}
+
+type recoveryLookupClient struct {
+	kubernetes.Interface
+	beforeGet func(string) error
+}
+
+func (c recoveryLookupClient) BatchV1() batchclient.BatchV1Interface {
+	return recoveryLookupBatch{BatchV1Interface: c.Interface.BatchV1(), beforeGet: c.beforeGet}
+}
+
+type recoveryLookupBatch struct {
+	batchclient.BatchV1Interface
+	beforeGet func(string) error
+}
+
+func (c recoveryLookupBatch) Jobs(namespace string) batchclient.JobInterface {
+	return recoveryLookupJobs{JobInterface: c.BatchV1Interface.Jobs(namespace), beforeGet: c.beforeGet}
+}
+
+type recoveryLookupJobs struct {
+	batchclient.JobInterface
+	beforeGet func(string) error
+}
+
+func (c recoveryLookupJobs) Get(ctx context.Context, name string, opts metav1.GetOptions) (*batchv1.Job, error) {
+	if err := c.beforeGet(name); err != nil {
+		return nil, err
+	}
+	return c.JobInterface.Get(ctx, name, opts)
+}
+
 // TestResolvePreStartApproval_RecordsTicket checks a run launched after an
 // approval carries its ticket, so re-adopting it after a restart does not
 // rebuild an empty ticket.
 func TestResolvePreStartApproval_RecordsTicket(t *testing.T) {
 	ctx := context.Background()
 	store := taskrun.NewMemoryStore()
-	ticket := ticketing.Ticket{ID: "TICKET-A", Title: "Gated work", Description: "Needs approval", RepoURL: "https://github.com/org/repo"}
+	ticket := ticketing.Ticket{ID: "TICKET-A", Title: "Gated work", Description: "Needs approval", RepoURL: "https://github.com/org/repo", Labels: []string{"osmia-plugins:build"}}
 	r := NewReconciler(testConfig(), testLogger(),
 		WithEngine(&mockEngine{name: "claude-code"}),
 		WithTicketing(newMockTicketing(nil)),
@@ -465,6 +618,7 @@ func TestResolvePreStartApproval_RecordsTicket(t *testing.T) {
 		WithTaskRunStore(store),
 	)
 	tr := taskrun.New("tr-a", "TICKET-A-1", "TICKET-A", "claude-code")
+	tr.RepoURL = ticket.RepoURL
 	require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
 	r.taskRuns[tr.IdempotencyKey] = tr
 	r.ticketCache[ticket.ID] = ticket
@@ -475,6 +629,7 @@ func TestResolvePreStartApproval_RecordsTicket(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Gated work", stored.TicketTitle)
 	assert.Equal(t, "Needs approval", stored.TicketDescription)
+	assert.Equal(t, ticket.Labels, stored.TicketLabels)
 	assert.Equal(t, "https://github.com/org/repo", stored.RepoURL)
 }
 

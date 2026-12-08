@@ -20,22 +20,16 @@ const defaultApprovalCleanupTimeout = 30 * time.Second
 // It uses up the retry budget so there is no retry, and frees the concurrency slot.
 func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
-	if _, resolving := r.approvalsInFlight[tr.ID]; resolving || tr.State != taskrun.StateNeedsHuman {
+	if _, resolving := r.approvalsInFlight[tr.ID]; resolving || !r.failWaitingTaskRunLocked(ctx, tr) {
 		// The approval was resolved after the watchdog check; keep that result.
 		r.mu.Unlock()
 		return
 	}
-	if err := tr.Transition(taskrun.StateFailed); err != nil {
-		r.mu.Unlock()
-		r.logger.ErrorContext(ctx, "failed to fail unanswered approval", "task_run_id", tr.ID, "error", err)
-		return
-	}
-	tr.RetryCount = tr.MaxRetries
 	gateType := tr.ApprovalGateType
 	threadRef := tr.NotificationThreadRef
 	r.mu.Unlock()
 
-	_ = r.saveTerminalRun(ctx, tr)
+	_ = r.saveFailedRun(ctx, tr)
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 	// Only a pre_merge run still counts as an active job.
 	if gateType == "pre_merge" {
@@ -44,16 +38,30 @@ func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.Tas
 	r.cleanupHeartbeat(tr.ID)
 
 	r.cancelPendingApproval(ctx, tr.ID)
-	r.markTicketFailed(ctx, tr.TicketID, "approval not given: "+reason)
-	notifyCtx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
-	defer cancel()
-	r.updateNotificationStatus(notifyCtx, threadRef,
-		fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+	if err := r.markTicketFailed(ctx, tr.TicketID, threadRef, failureReason{summary: "approval not given: " + reason}); err == nil {
+		notifyCtx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
+		defer cancel()
+		r.updateNotificationStatus(notifyCtx, threadRef,
+			fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+	}
 
 	r.logger.WarnContext(ctx, "approval not answered in time; task run failed without retry",
 		"task_run_id", tr.ID,
 		"gate_type", gateType,
 	)
+}
+
+// failWaitingTaskRunLocked lets only the first caller report the failure.
+func (r *Reconciler) failWaitingTaskRunLocked(ctx context.Context, tr *taskrun.TaskRun) bool {
+	if tr.State != taskrun.StateNeedsHuman {
+		return false
+	}
+	if err := tr.Transition(taskrun.StateFailed); err != nil {
+		r.logger.ErrorContext(ctx, "failed to fail waiting task run", "task_run_id", tr.ID, "error", err)
+		return false
+	}
+	tr.RetryCount = tr.MaxRetries
+	return true
 }
 
 // cancelPendingApproval withdraws the approval request, giving up after the
@@ -66,19 +74,6 @@ func (r *Reconciler) cancelPendingApproval(ctx context.Context, taskRunID string
 	defer cancel()
 	if err := r.approvalBackend.CancelPending(ctx, taskRunID); err != nil {
 		r.logger.WarnContext(ctx, "failed to cancel pending approval", "task_run_id", taskRunID, "error", err)
-	}
-}
-
-// markTicketFailed marks the ticket failed, giving up after the cleanup
-// timeout.
-func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, reason string) {
-	if r.ticketing == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
-	defer cancel()
-	if err := r.ticketing.MarkFailed(ctx, ticketID, reason); err != nil {
-		r.logger.ErrorContext(ctx, "failed to mark ticket failed", "ticket_id", ticketID, "error", err)
 	}
 }
 

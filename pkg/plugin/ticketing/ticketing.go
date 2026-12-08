@@ -87,3 +87,8 @@ type Backend interface {
 	// that this backend implements.
 	InterfaceVersion() int
 }
+
+// ReadyTicketVisitor lets a controller stop paged polling as soon as its slots are full.
+type ReadyTicketVisitor interface {
+	VisitReadyTickets(ctx context.Context, visit func(Ticket) bool) error
+}

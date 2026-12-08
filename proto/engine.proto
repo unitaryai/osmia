@@ -132,6 +132,9 @@ message ExecutionSpec {
   // active_deadline_seconds is the maximum time the job can run before
   // being terminated by Kubernetes.
   int32 active_deadline_seconds = 8;
+
+  // literal_command preserves dollar expressions in Kubernetes arguments.
+  bool literal_command = 9;
 }
 
 // BuildExecutionSpecRequest carries the task and engine configuration.

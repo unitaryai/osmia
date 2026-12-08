@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,15 +232,10 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 		assert.Equal(t, "/repos/acme/widgets/pulls/42", r.URL.Path)
 
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ghPR{
-			Number:  42,
-			Title:   "Feature PR",
-			HTMLURL: "https://github.com/acme/widgets/pull/42",
-			State:   "closed",
-			Merged:  true,
-			Head:    ghHead{Ref: "feature/x"},
-			Base:    ghHead{Ref: "main"},
-		})
+		_, _ = w.Write([]byte(`{"number":42,"html_url":"https://github.com/acme/widgets/pull/42",
+			"state":"closed","merged":true,"merge_commit_sha":"abc123",
+			"head":{"ref":"feature/x","sha":"source-sha","repo":{"id":106,"html_url":"https://github.com/fork/widgets"}},"base":{"ref":"main","repo":{"id":105}},
+			"user":{"login":"publisher-bot"},"created_at":"2026-01-02T03:04:05Z","merged_at":"2026-01-02T04:04:05Z"}`))
 	}))
 	defer srv.Close()
 
@@ -249,6 +245,15 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 
 	assert.Equal(t, 42, pr.Number)
 	assert.Equal(t, "merged", pr.State)
+	assert.Equal(t, "abc123", pr.MergeSHA)
+	assert.EqualValues(t, 105, pr.ProjectID)
+	assert.EqualValues(t, 106, pr.SourceProjectID)
+	assert.Equal(t, "publisher-bot", pr.Author)
+	assert.Equal(t, "2026-01-02T03:04:05Z", pr.CreatedAt.Format(time.RFC3339))
+	assert.Equal(t, "2026-01-02T04:04:05Z", pr.MergedAt.Format(time.RFC3339))
+	assert.Equal(t, "feature/x", pr.BranchName)
+	assert.Equal(t, "https://github.com/fork/widgets", pr.SourceRepoURL)
+	assert.Equal(t, "source-sha", pr.HeadSHA)
 }
 
 func TestGitHubSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

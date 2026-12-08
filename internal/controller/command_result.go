@@ -35,16 +35,30 @@ type commandStreamState struct {
 type commandOutcome struct {
 	result       *engine.TaskResult
 	neverStarted bool
+	startedAt    *time.Time
+	finishedAt   *time.Time
+	podUID       string
 }
 
 func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobCondition, format *adapters.Format) {
 	outcome, err := r.collectFinalResult(ctx, tr, job, condition.Type, format)
-	jobFailureReason := condition.Message
-	if jobFailureReason == "" {
-		jobFailureReason = condition.Reason
+	if errors.Is(err, errShadowPodTerminating) {
+		if time.Since(condition.LastTransitionTime.Time) < shadowPodTerminationWait {
+			return
+		}
+		reason := shadowPodTerminationFailure
+		if condition.Type == batchv1.JobFailed {
+			reason = jobFailureReason(condition, reason)
+		}
+		r.failJob(ctx, tr, reason, false)
+		return
 	}
+	failureReason := jobFailureReason(condition, "")
 	r.mu.Lock()
-	tr.Result = outcome.result
+	recordAttemptResult(tr, outcome.result)
+	tr.AttemptStartedAt = outcome.startedAt
+	tr.AttemptFinishedAt = outcome.finishedAt
+	tr.AttemptPodUID = outcome.podUID
 	r.mu.Unlock()
 	if err != nil {
 		r.cancelStreamReader(tr.ID)
@@ -53,33 +67,33 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 			reason = errCommandPodUnknown.Error()
 		}
 		r.logger.WarnContext(ctx, reason, "task_run_id", tr.ID, "error", err)
-		if condition.Type == batchv1.JobFailed && jobFailureReason != "" {
-			reason = jobFailureReason
+		if condition.Type == batchv1.JobFailed && failureReason != "" {
+			reason = failureReason
 		}
 		r.failJob(ctx, tr, reason, false)
 		return
 	}
 	if outcome.neverStarted {
-		r.handleJobFailed(ctx, tr, jobFailureReason)
+		r.handleJobFailed(ctx, tr, failureReason)
 		return
 	}
 	if outcome.result == nil {
 		r.failJob(ctx, tr, "command did not emit a valid final result", false)
 		return
 	}
-	if !outcome.result.Success {
-		r.handleJobFailed(ctx, tr, reportedFailureReason(outcome.result))
+	if condition.Type == batchv1.JobFailed && (tr.Shadow || outcome.result.Success) {
+		r.failJob(ctx, tr, failureReason, false)
 		return
 	}
-	if condition.Type == batchv1.JobFailed {
-		r.failJob(ctx, tr, jobFailureReason, false)
+	if !outcome.result.Success {
+		r.handleJobFailed(ctx, tr, reportedFailureReason(outcome.result))
 		return
 	}
 	r.handleJobComplete(ctx, tr)
 }
 
 func (r *Reconciler) collectFinalResult(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobConditionType, format *adapters.Format) (commandOutcome, error) {
-	reader := format.NewReader(r.logger.With("task_run_id", tr.ID))
+	reader := format.NewReader(r.logger.With("task_run_id", tr.ID), agentstream.WithRawResultLine(tr.Shadow))
 	var err error
 	for attempt := range finalResultAttempts {
 		if attempt > 0 {
@@ -91,8 +105,8 @@ func (r *Reconciler) collectFinalResult(ctx context.Context, tr *taskrun.TaskRun
 		}
 		var outcome commandOutcome
 		outcome, err = r.readCompletedResult(ctx, tr, job, condition, reader)
-		if err == nil {
-			return outcome, nil
+		if err == nil || errors.Is(err, errShadowPodTerminating) {
+			return outcome, err
 		}
 	}
 	return commandOutcome{}, err
@@ -101,7 +115,7 @@ func (r *Reconciler) collectFinalResult(ctx context.Context, tr *taskrun.TaskRun
 func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job, condition batchv1.JobConditionType, reader *agentstream.Reader) (commandOutcome, error) {
 	ctx, cancel := context.WithTimeout(ctx, finalResultTimeout)
 	defer cancel()
-	pod, err := r.completedCommandPod(ctx, job, condition)
+	pod, err := r.completedCommandPod(ctx, job, condition, tr.Shadow)
 	if err != nil {
 		return commandOutcome{}, err
 	}
@@ -120,19 +134,39 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 	r.mu.RLock()
 	cached := r.commandStreams[tr.ID]
 	r.mu.RUnlock()
+	outcome := commandOutcome{podUID: string(pod.UID)}
+	if terminated := terminatedCommandContainer(pod); terminated != nil {
+		if !terminated.StartedAt.IsZero() {
+			outcome.startedAt = &terminated.StartedAt.Time
+		}
+		if !terminated.FinishedAt.IsZero() {
+			outcome.finishedAt = &terminated.FinishedAt.Time
+		}
+	}
 	if cached.result != nil && cached.podUID == pod.UID {
-		return commandOutcome{result: cached.result}, nil
+		outcome.result = cached.result
+		return outcome, nil
 	}
 	event, cost, err := reader.ReadCompletedResult(ctx, r.k8sClient, r.namespace, pod.Name, "agent")
 	if err != nil || event == nil {
 		return commandOutcome{}, err
 	}
-	return commandOutcome{result: taskResultFromEvent(event, cost)}, nil
+	outcome.result = taskResultFromEvent(event, cost)
+	return outcome, nil
+}
+
+func terminatedCommandContainer(pod *corev1.Pod) *corev1.ContainerStateTerminated {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "agent" {
+			return status.State.Terminated
+		}
+	}
+	return nil
 }
 
 // completedCommandPod returns nil only when the failed Job did not start the
 // command. Missing or conflicting evidence is an unknown outcome.
-func (r *Reconciler) completedCommandPod(ctx context.Context, job *batchv1.Job, condition batchv1.JobConditionType) (*corev1.Pod, error) {
+func (r *Reconciler) completedCommandPod(ctx context.Context, job *batchv1.Job, condition batchv1.JobConditionType, shadow bool) (*corev1.Pod, error) {
 	if job.UID == "" {
 		return nil, fmt.Errorf("%w: job %s has no uid", errCommandPodUnknown, job.Name)
 	}
@@ -140,6 +174,11 @@ func (r *Reconciler) completedCommandPod(ctx context.Context, job *batchv1.Job, 
 	pods, err := r.k8sClient.CoreV1().Pods(r.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return nil, err
+	}
+	if shadow {
+		if _, _, terminating := shadowResultPod(pods.Items, job, condition); terminating {
+			return nil, errShadowPodTerminating
+		}
 	}
 
 	phase := corev1.PodSucceeded
@@ -221,6 +260,7 @@ func taskResultFromEvent(result *agentstream.ResultEvent, cost agentstream.CostE
 		MergeRequestURL: result.MergeRequestURL,
 		BranchName:      result.BranchName,
 		RawStructured:   result.RawStructured,
+		RawResult:       result.RawLine,
 		CostEstimateUSD: cost.CostUSD,
 		TokenUsage: &engine.TokenUsage{
 			InputTokens:  cost.InputTokens,

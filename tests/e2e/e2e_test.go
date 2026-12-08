@@ -125,6 +125,16 @@ func TestServiceAccountCreated(t *testing.T) {
 	require.NoError(t, err, "ServiceAccount %s should exist", saName)
 }
 
+func TestRoleBindingExists(t *testing.T) {
+	client := newK8sClient(t)
+	binding, err := client.RbacV1().RoleBindings(testNamespace()).Get(
+		context.Background(), deploymentName, metav1.GetOptions{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "Role", binding.RoleRef.Kind)
+	assert.Equal(t, deploymentName, binding.RoleRef.Name)
+}
+
 func TestCanCreateJob(t *testing.T) {
 	client := newK8sClient(t)
 	ns := testNamespace()

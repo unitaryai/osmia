@@ -360,27 +360,47 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
-// UnmarshalYAML restricts shadow_command to the command engine block.
+// UnmarshalYAML restricts shadow commands and repository-scoped refs to the command engine.
 func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
-	var blocks map[string]any
+	type fields EnginesConfig
+	if err := value.Decode((*fields)(e)); err != nil {
+		return err
+	}
+
+	var blocks map[string]yaml.Node
 	if err := value.Decode(&blocks); err != nil {
 		return err
 	}
 	if _, exists := blocks["shadow_command"]; exists {
 		return fmt.Errorf("shadow_command is only supported under engines.command")
 	}
+	type secretRefs struct {
+		SecretKeyRefs map[string]engine.SecretKeyRef `yaml:"secret_key_refs"`
+	}
 	for name, block := range blocks {
-		if name == command.Name {
+		if name == command.Name || (block.Kind != yaml.MappingNode && block.Kind != yaml.AliasNode) {
 			continue
 		}
-		if fields, ok := block.(map[string]any); ok {
-			if _, exists := fields["shadow_command"]; exists {
-				return fmt.Errorf("shadow_command is only supported under engines.command")
+		var settings struct {
+			secretRefs `yaml:",inline"`
+			Sidecars   []secretRefs         `yaml:"sidecars"`
+			Other      map[string]yaml.Node `yaml:",inline"`
+		}
+		if err := block.Decode(&settings); err != nil {
+			return fmt.Errorf("engines.%s: %w", name, err)
+		}
+		if _, exists := settings.Other["shadow_command"]; exists {
+			return fmt.Errorf("shadow_command is only supported under engines.command")
+		}
+		for _, container := range append(settings.Sidecars, settings.secretRefs) {
+			for _, ref := range container.SecretKeyRefs {
+				if ref.PerRepository {
+					return fmt.Errorf("engines.%s: per_repository is only supported by the command engine", name)
+				}
 			}
 		}
 	}
-	type engineFields EnginesConfig
-	return value.Decode((*engineFields)(e))
+	return nil
 }
 
 // DefaultChain returns the configured engines in their attempt order.

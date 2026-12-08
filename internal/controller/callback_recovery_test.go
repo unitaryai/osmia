@@ -68,7 +68,7 @@ func TestReplacedRunStillCallsBack(t *testing.T) {
 	assert.Equal(t, "tr-old", rcv.onlyCallback().payload.TaskRunID)
 	assert.Equal(t, taskrun.CallbackDelivered, old.Callback.Outcome)
 	assert.Same(t, replacement, r.taskRuns[old.IdempotencyKey])
-	assert.Empty(t, r.replacedRuns)
+	assert.Empty(t, r.endedRuns)
 }
 
 // flakyListStore is a task run store whose List fails until it is told to
@@ -101,6 +101,7 @@ func TestResumeRetriedAfterStoreFailure(t *testing.T) {
 		WithTaskRunStore(store),
 		WithCallbackHandler(testCallbackHandler(callbackSecret)))
 	r.taskRuns[tracked.IdempotencyKey] = tracked
+	require.NoError(t, r.saveFailedRun(ctx, tracked))
 
 	r.callbacksResumed = r.resumeRunCallbacks(ctx)
 	require.False(t, r.callbacksResumed)

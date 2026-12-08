@@ -23,8 +23,19 @@ type jobRecoveryCounts struct {
 	failed     int
 }
 
-// restoreRunningJobs re-adopts agent Jobs that were still running when the
-// controller last stopped.
+func (r *Reconciler) recoverJobs(ctx context.Context) bool {
+	recovered := r.restoreRunningJobs(ctx)
+	r.jobsRecovered.Store(recovered)
+	if !recovered {
+		return false
+	}
+	if r.onJobsRecovered != nil && ctx.Err() == nil {
+		r.onJobsRecovered()
+	}
+	return true
+}
+
+// restoreRunningJobs re-adopts existing Jobs and settles missing replacement Jobs.
 //
 // The controller tracks running TaskRuns in memory only, and checks Job
 // status only for the runs it is tracking. Before this, a restart (an
@@ -34,10 +45,6 @@ type jobRecoveryCounts struct {
 // longer counted the Job. Each run whose Job still exists is put back under
 // tracking and its log is read again from the start, so the final result
 // event, which carries the merge request URL, is captured as usual.
-//
-// A run whose Job no longer exists is left as it is. The store can hold
-// Running rows from long-past crashes, and failing them here would post a
-// failure on tickets that were dealt with long ago.
 //
 // It reports whether recovery is complete. It is not when the store or a Job
 // lookup failed, which is usually a passing API error; Run then calls it
@@ -66,30 +73,41 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		"restored", counts.restored,
 		"job_gone", counts.jobGone,
 		"skipped_tournament", counts.tournament,
-		"lookup_failed", counts.failed,
+		"recovery_failed", counts.failed,
 	)
 	return counts.failed == 0 && (!r.config.Shadow || r.liveJobsDrained(ctx, runs))
 }
 
 func (r *Reconciler) liveJobsDrained(ctx context.Context, runs []*taskrun.TaskRun) bool {
 	for _, tr := range runs {
-		if tr.Shadow || tr.State != taskrun.StateRunning || tr.JobName == "" {
+		if tr.Shadow || (tr.State != taskrun.StateRunning && tr.State != taskrun.StateRetrying) {
 			continue
 		}
-		job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
-			r.logger.WarnContext(ctx, "could not check live job before shadow admission; will retry", "job", tr.JobName, "error", err)
+		if !r.liveJobDrained(ctx, tr.JobName) ||
+			(tr.PendingJobName != tr.JobName && !r.liveJobDrained(ctx, tr.PendingJobName)) {
 			return false
 		}
-		if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
-			return condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
-		}) {
-			r.logger.InfoContext(ctx, "waiting for live job before admitting shadow work", "job", tr.JobName)
-			return false
-		}
+	}
+	return true
+}
+
+func (r *Reconciler) liveJobDrained(ctx context.Context, jobName string) bool {
+	if jobName == "" {
+		return true
+	}
+	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	if err != nil {
+		r.logger.WarnContext(ctx, "could not check live job before shadow admission; will retry", "job", jobName, "error", err)
+		return false
+	}
+	if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
+		return condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
+	}) {
+		r.logger.InfoContext(ctx, "waiting for live job before admitting shadow work", "job", jobName)
+		return false
 	}
 	return true
 }
@@ -114,6 +132,10 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			continue
 		}
 
+		if _, tracked := r.GetTaskRun(tr.IdempotencyKey); tracked {
+			continue
+		}
+
 		if tr.Shadow {
 			restored, gone, err := r.restoreShadowJob(ctx, tr)
 			switch {
@@ -129,19 +151,46 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			continue
 		}
 
-		exists, err := r.jobExists(ctx, tr.JobName)
+		jobName := recoveryJobName(tr)
+		exists, err := r.jobExists(ctx, jobName)
 		switch {
 		case err != nil:
 			r.logger.WarnContext(ctx, "could not check job of running task run; not restoring it",
 				"task_run_id", tr.ID,
-				"job", tr.JobName,
+				"job", jobName,
 				"error", err,
 			)
 			counts.failed++
 			continue
 		case !exists:
+			if tr.State == taskrun.StateRetrying {
+				failed := *tr
+				if err := r.failIfRelaunchDidNotStart(ctx, &failed, "replacement job"); err != nil {
+					r.logger.WarnContext(ctx, "could not settle retrying task run",
+						"task_run_id", tr.ID,
+						"error", err,
+					)
+					counts.failed++
+					continue
+				}
+			}
+			// A missing Running Job may belong to an old run whose ticket was already handled.
 			counts.jobGone++
 			continue
+		}
+
+		if tr.State == taskrun.StateRetrying {
+			recovered, err := r.restoreRetryingRun(ctx, tr)
+			if err != nil {
+				r.logger.WarnContext(ctx, "could not restore retrying task run",
+					"task_run_id", tr.ID,
+					"job", jobName,
+					"error", err,
+				)
+				counts.failed++
+				continue
+			}
+			tr = recovered
 		}
 
 		if r.adoptTaskRun(tr) {
@@ -153,6 +202,21 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 		}
 	}
 	return counts
+}
+
+func (r *Reconciler) restoreRetryingRun(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, error) {
+	recovered := *tr
+	if err := r.markRelaunchRunning(&recovered); err != nil {
+		return nil, err
+	}
+	if tr.PendingJobName == "" {
+		// Keep the failed attempt on disk until the poller reprocesses it.
+		return &recovered, nil
+	}
+	if err := r.taskRunStore.Save(ctx, &recovered); err != nil {
+		return nil, err
+	}
+	return &recovered, nil
 }
 
 // jobExists reports whether the named Job is still in the cluster.
@@ -197,12 +261,8 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	return true
 }
 
-// runningTaskRunsToRestore picks the persisted runs that may still have a
-// live Job. The controller tracks one run per idempotency key, so the most
-// recently updated run for each key is chosen first, whatever its state, and
-// only then checked: it must be Running with a Job name. Choosing among
-// Running runs alone could bring back a run left Running by an earlier crash
-// in place of the newer run that has since finished.
+// runningTaskRunsToRestore considers only the latest run per idempotency key,
+// so a newer finished run prevents a superseded Job from being adopted.
 func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
@@ -214,11 +274,20 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 
 	out := make([]*taskrun.TaskRun, 0, len(latest))
 	for _, tr := range latest {
-		if (tr.State == taskrun.StateRunning && (tr.JobName != "" || tr.Shadow)) ||
-			(tr.Shadow && tr.State == taskrun.StateReserved) {
+		if recoveryJobName(tr) != "" || (tr.Shadow && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateReserved)) {
 			out = append(out, tr)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
+}
+
+func recoveryJobName(tr *taskrun.TaskRun) string {
+	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
+		return tr.PendingJobName
+	}
+	if tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying {
+		return tr.JobName
+	}
+	return ""
 }

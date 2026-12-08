@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -29,15 +30,18 @@ func TestStreamReaderOutlivesCallerContext(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/pods"):
-			fmt.Fprint(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"agent-pod"},`+
+			_, err := fmt.Fprint(w, `{"kind":"PodList","apiVersion":"v1","items":[{"metadata":{"name":"agent-pod"},`+
 				`"status":{"containerStatuses":[{"name":"agent","state":{"running":{}}}]}}]}`)
+			assert.NoError(t, err)
 		case strings.HasSuffix(r.URL.Path, "/agent-pod/log"):
 			flusher := w.(http.Flusher)
-			fmt.Fprintln(w, `{"type":"content","content":"working","role":"assistant","timestamp":"2026-01-01T00:00:00Z"}`)
+			_, err := fmt.Fprintln(w, `{"type":"content","content":"working","role":"assistant","timestamp":"2026-01-01T00:00:00Z"}`)
+			assert.NoError(t, err)
 			flusher.Flush()
 			close(logOpen)
 			<-release
-			fmt.Fprintln(w, `{"type":"result","success":true,"summary":"done","timestamp":"2026-01-01T00:00:01Z"}`)
+			_, err = fmt.Fprintln(w, `{"type":"result","success":true,"summary":"done","timestamp":"2026-01-01T00:00:01Z"}`)
+			assert.NoError(t, err)
 			flusher.Flush()
 		default:
 			http.NotFound(w, r)

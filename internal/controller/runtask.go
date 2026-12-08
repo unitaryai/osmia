@@ -5,6 +5,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -23,8 +24,8 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 	}
 }
 
-// taskForRun rebuilds the task with its stored execution settings and the
-// latest cached ticket, falling back to the persisted ticket after a restart.
+// taskForRun rebuilds a task using stored execution settings and current ticket
+// details. The stored repository pins command credentials across attempts.
 // Callers must not hold r.mu.
 func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	r.mu.RLock()
@@ -50,7 +51,9 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	if cached, ok := r.cachedTicketForRunLocked(tr); ok {
 		task.Title = cached.Title
 		task.Description = cached.Description
-		task.RepoURL = cached.RepoURL
+		if task.RepoURL == "" && tr.CurrentEngine != command.Name {
+			task.RepoURL = cached.RepoURL
+		}
 		task.Labels = slices.Clone(cached.Labels)
 		task.TicketURL = cached.ExternalURL
 	}

@@ -40,15 +40,26 @@ func (r *Reconciler) recordJobFailureReason(tr *taskrun.TaskRun, conditionReason
 	r.mu.Unlock()
 }
 
-// trackRun records tr as the tracked run for key. An ended run it replaces,
-// whose callback is still to be claimed, is kept in replacedRuns until the
-// next dispatch claims it, so a new trigger for the same ticket never loses
-// the previous run's callback. Callers hold r.mu.
+// trackRun records tr as the tracked run for key, keeping any unclaimed
+// completion callback for the run it replaces. Callers hold r.mu.
 func (r *Reconciler) trackRun(key string, tr *taskrun.TaskRun) {
-	if old, ok := r.taskRuns[key]; ok && old != tr && awaitsCallback(old) {
-		r.replacedRuns = append(r.replacedRuns, old)
+	if old, ok := r.taskRuns[key]; ok && old != tr && old.State != taskrun.StateFailed && awaitsCallback(old) {
+		r.endedRuns = append(r.endedRuns, old)
 	}
 	r.taskRuns[key] = tr
+}
+
+// saveFailedRun makes a failure eligible for a callback once the store accepts it.
+func (r *Reconciler) saveFailedRun(ctx context.Context, tr *taskrun.TaskRun) error {
+	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if awaitsCallback(tr) {
+		r.endedRuns = append(r.endedRuns, tr)
+	}
+	return nil
 }
 
 // awaitsCallback reports whether tr has ended, carries a callback URL and
@@ -65,30 +76,28 @@ func awaitsCallback(tr *taskrun.TaskRun) bool {
 // the stored ones if an earlier attempt to read them failed. It runs at the
 // end of each reconcile pass.
 func (r *Reconciler) runCallbacks(ctx context.Context) {
-	r.dispatchRunCallbacks(ctx)
 	if !r.callbacksResumed {
 		r.callbacksResumed = r.resumeRunCallbacks(ctx)
 	}
+	r.dispatchRunCallbacks(ctx)
 }
 
-// dispatchRunCallbacks starts the callback of every tracked or replaced run
-// that has ended and carries a callback URL, once per run. Claiming a run
-// records the callback on it, under r.mu, before delivery starts, so a later
-// pass never sends it again. Delivery runs in the background, so a slow or
-// unreachable receiver never holds up the reconcile loop.
+// dispatchRunCallbacks claims callbacks for completed runs and saved failures
+// under r.mu so later passes cannot claim them again. Delivery runs in the
+// background so a slow receiver never holds up the reconcile loop.
 func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
 	if r.config.Shadow {
 		return
 	}
 	r.mu.Lock()
-	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns)+len(r.replacedRuns))
+	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns)+len(r.endedRuns))
 	for _, tr := range r.taskRuns {
-		runs = append(runs, tr)
+		if tr.State != taskrun.StateFailed {
+			runs = append(runs, tr)
+		}
 	}
-	// Every replaced run has ended and awaits its callback, so this pass
-	// claims them all.
-	runs = append(runs, r.replacedRuns...)
-	r.replacedRuns = nil
+	runs = append(runs, r.endedRuns...)
+	r.endedRuns = nil
 	claims := r.claimCallbacksLocked(runs, callbackNotTaken)
 	r.mu.Unlock()
 
@@ -107,6 +116,10 @@ func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
 	if r.config.Shadow || r.taskRunStore == nil {
 		return true
 	}
+	// A delivery may finish while List is reading its pending record.
+	r.mu.Lock()
+	ownedBeforeRead := r.callbackRunIDsLocked()
+	r.mu.Unlock()
 	stored, err := r.taskRunStore.List(ctx)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "could not read task runs to resume their callbacks; will retry", "error", err)
@@ -117,6 +130,9 @@ func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
 	ownedHere := r.callbackRunIDsLocked()
 	runs := make([]*taskrun.TaskRun, 0, len(stored))
 	for _, tr := range stored {
+		if _, owned := ownedBeforeRead[tr.ID]; owned {
+			continue
+		}
 		if _, owned := ownedHere[tr.ID]; !owned {
 			runs = append(runs, tr)
 		}
@@ -129,14 +145,13 @@ func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
 }
 
 // callbackRunIDsLocked returns the IDs of the runs whose callback this
-// process owns: those it tracks or has replaced, and those whose callback it
-// is delivering. Callers hold r.mu.
+// process owns: those it tracks, has queued or is delivering. Callers hold r.mu.
 func (r *Reconciler) callbackRunIDsLocked() map[string]struct{} {
-	ids := make(map[string]struct{}, len(r.taskRuns)+len(r.replacedRuns)+len(r.callbacksActive))
+	ids := make(map[string]struct{}, len(r.taskRuns)+len(r.endedRuns)+len(r.callbacksActive))
 	for _, tr := range r.taskRuns {
 		ids[tr.ID] = struct{}{}
 	}
-	for _, tr := range r.replacedRuns {
+	for _, tr := range r.endedRuns {
 		ids[tr.ID] = struct{}{}
 	}
 	for id := range r.callbacksActive {

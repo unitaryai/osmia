@@ -6,11 +6,13 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -24,7 +26,9 @@ import (
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
+	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
+	"github.com/unitaryai/osmia/internal/sessionstore"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/internal/watchdog"
@@ -44,10 +48,18 @@ func TestCommandJobDispatch(t *testing.T) {
 	for _, tt := range []struct {
 		name, configuredShadow string
 		shadow                 bool
+		repositorySecrets      string
+		wantError              string
 		wantArgv               []string
 	}{
 		{name: "shadow uses the configured shadow argv", shadow: true, configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "check"}},
-		{name: "shadow refuses a missing shadow argv", shadow: true},
+		{name: "shadow refuses a missing shadow argv", shadow: true, wantError: "requires shadow_command"},
+		{name: "shadow records a repository secret refusal", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/other: other-auth}\nsecret_key_refs: {TOOL_TOKEN: {per_repository: true, key: token}}\n",
+			wantError:         command.ErrNoRepositorySecret.Error()},
+		{name: "shadow refuses a sidecar with SCM credentials", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
+			wantError:         "sidecar \"session\": engine requests an SCM or Slack secret reference"},
 		{name: "live uses the normal argv", configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "apply"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -56,7 +68,11 @@ func TestCommandJobDispatch(t *testing.T) {
 			cfg.Shadow = tt.shadow
 			cfg.Engines.Default = command.Name
 			var commandCfg command.Config
-			require.NoError(t, yaml.Unmarshal([]byte("image: tool:v1\ncommand: [tool, apply]\nsecret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth, key: token}}\n"+tt.configuredShadow), &commandCfg))
+			credentialConfig := tt.repositorySecrets
+			if credentialConfig == "" {
+				credentialConfig = "secret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth, key: token}}\n"
+			}
+			require.NoError(t, yaml.Unmarshal([]byte("image: tool:v1\ncommand: [tool, apply]\n"+credentialConfig+tt.configuredShadow), &commandCfg))
 			cfg.Engines.Command = &commandCfg
 			store := newShadowTestStore(t)
 			k8s := fake.NewSimpleClientset()
@@ -72,8 +88,15 @@ func TestCommandJobDispatch(t *testing.T) {
 			jobs, listErr := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
 			require.NoError(t, listErr)
 			if tt.wantArgv == nil {
-				require.Error(t, err)
+				require.ErrorContains(t, err, tt.wantError)
 				require.Empty(t, jobs.Items)
+				runs, err := store.ListByTicketID(ctx, "42")
+				require.NoError(t, err)
+				require.Len(t, runs, 1)
+				assert.Equal(t, taskrun.StateFailed, runs[0].State)
+				require.NotNil(t, runs[0].Result)
+				assert.Contains(t, runs[0].Result.Summary, tt.wantError)
+				assert.Empty(t, backend.markedFailed)
 				return
 			}
 			require.NoError(t, err)
@@ -114,19 +137,23 @@ func TestCommandJobCompletion(t *testing.T) {
 		legacy, jobFailed, deadline, follow, renamed, wantRetry, wantFailure, noFallback bool
 	}{
 		{name: "no result", wantFailure: true},
-		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, follow: true, wantFailure: true},
+		{name: "null summary", log: `{"type":"result","success":true,"summary":null}`, wantFailure: true},
+		{name: "null summary in followed logs", log: `{"type":"result","success":true,"summary":null}`, follow: true, wantFailure: true},
 		{name: "trailing diagnostic", log: commandSuccessLog + "\ncleanup diagnostic\n", follow: true, renamed: true, wantFailure: true},
 		{name: "reported failure preserves the tool summary", log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
 		{name: "reported failure permits fallback", log: reportedFailure, wantRetry: true},
-		{name: "reported failure on non-zero exit preserves the tool summary", log: reportedFailure, jobFailed: true, noFallback: true, wantFailure: true, wantReason: "admission_refused"},
-		{name: "failed Job cannot succeed on a valid result", jobFailed: true, deadline: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "reported failure with non-zero exit preserves the tool summary", jobFailed: true, log: reportedFailure, wantFailure: true, noFallback: true, wantReason: "admission_refused"},
+		{name: "failed Job cannot succeed on a valid result", jobFailed: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "timed-out Job cannot succeed on a valid result", jobFailed: true, deadline: true, log: commandSuccessLog, wantFailure: true, wantReason: "job exited"},
+		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog},
 		{name: "replacement pod supersedes cached result", log: commandSuccessLog, follow: true, pods: strings.Replace(ownedCommandPod, "Succeeded", "Failed", 1) + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod")},
 		{name: "another Job cannot supply result", log: commandSuccessLog, pods: strings.ReplaceAll(ownedCommandPod, "tool-job-uid", "different-job-uid"), wantFailure: true},
 		{name: "multiple successful pods make outcome unknown", log: commandSuccessLog, pods: ownedCommandPod + "," + strings.ReplaceAll(ownedCommandPod, "tool-pod", "replacement-pod"), wantFailure: true},
-		{name: "crash-loop waiting status keeps the job failure", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantFailure: true, wantReason: "job exited"},
+		{name: "crash-loop waiting status blocks fallback", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantFailure: true, wantReason: "job exited"},
 		{name: "unknown termination blocks fallback", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, `"waiting":{"reason":"ImagePullBackOff"}`, `"terminated":{"reason":"ContainerStatusUnknown","exitCode":137}`, 1), log: reportedFailure, wantFailure: true, wantReason: "job exited"},
 		{name: "pre-start deadline permits fallback", jobFailed: true, pods: neverStartedCommandPod, wantRetry: true},
-		{name: "started command with no result blocks fallback", jobFailed: true, wantFailure: true},
+		{name: "deadline before any pod exists permits fallback", jobFailed: true, pods: " ", wantRetry: true},
+		{name: "started command with unknown result blocks fallback", jobFailed: true, wantFailure: true},
 		{name: "container cannot run permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"ContainerCannotRun"}`, 1), wantRetry: true},
 		{name: "start error permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"StartError"}`, 1), wantRetry: true},
 		{name: "missing previously started pod blocks fallback", jobFailed: true, followPods: ownedCommandPod, pods: " ", wantFailure: true, wantReason: "job exited"},
@@ -234,8 +261,8 @@ func TestCommandJobCompletion(t *testing.T) {
 			}
 			assert.Equal(t, taskrun.StateSucceeded, tr.State)
 			assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
+			require.NotNil(t, tr.Result)
 			if !tt.legacy {
-				require.NotNil(t, tr.Result)
 				assert.Equal(t, commandSummary+"\n\n"+commandMRURL, tr.Result.Summary)
 				assert.Equal(t, "tool/check", tr.Result.BranchName)
 				assert.Equal(t, commandMRURL, tr.Result.MergeRequestURL)
@@ -336,15 +363,18 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"command"}
 			}
 			resultLog := commandSuccessLog
-			eng := commandEngine()
+			commandCfg := command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			}
 			opts := []ReconcilerOption{WithEngine(&mockEngine{name: "codex"}), WithTicketing(tb),
 				WithJobBuilder(&mockJobBuilder{}), WithNamespace("test-ns")}
 			if tt.shadow {
 				resultLog = shadowResult + "\n"
-				cfg.Engines.Command = &command.Config{
-					Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
-				}
-				eng = command.New(*cfg.Engines.Command)
+				commandCfg.Command = []string{"tool", "apply"}
+				commandCfg.ShadowCommand = []string{"tool", "check"}
+				cfg.Engines.Command = &commandCfg
 				opts = append(opts, WithTaskRunStore(newShadowTestStore(t)))
 			}
 			var jobs, follows, reads atomic.Int32
@@ -376,7 +406,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				}
 			})
 			k8s := kubernetes.NewForConfigOrDie(&rest.Config{Host: "https://kubernetes.example", Transport: client.Transport})
-			r := NewReconciler(cfg, testLogger(), append(opts, WithEngine(eng), WithK8sClient(k8s))...)
+			r := NewReconciler(cfg, testLogger(), append(opts, WithEngine(command.New(commandCfg)), WithK8sClient(k8s))...)
 			defer r.stopEarly()
 			require.NoError(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: "https://gitlab.com/team/repo"}))
 			tr := r.taskRuns["TICKET-1-1"]
@@ -387,15 +417,19 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				}
 			}
 			require.NotNil(t, tr)
-			r.checkJobStatus(ctx, tr)
 			if tt.fallback {
+				r.ticketCache[tr.TicketID] = ticketing.Ticket{ID: tr.TicketID, RepoURL: "https://gitlab.com/team/unmapped"}
+			}
+			r.checkJobStatus(ctx, tr)
+			wantJobs := int32(1)
+			if tt.fallback {
+				wantJobs = 2
 				require.Equal(t, "command", tr.CurrentEngine)
 				r.checkJobStatus(ctx, tr)
-				assert.Equal(t, int32(2), jobs.Load())
-			} else {
-				assert.Equal(t, int32(1), jobs.Load())
 			}
+
 			assert.Equal(t, int32(1), follows.Load())
+			assert.Equal(t, wantJobs, jobs.Load())
 			if tt.wantFailure {
 				assert.Equal(t, taskrun.StateFailed, tr.State)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
@@ -460,13 +494,150 @@ func TestReviewFollowUpUsesEligibleFallback(t *testing.T) {
 func TestTournamentJudgeRefusesCommand(t *testing.T) {
 	cfg := testConfig()
 	cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 2, JudgeEngine: command.Name}
+	cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"aider"}
 	k8s := fake.NewSimpleClientset()
 	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: cfg.Engines.Default}),
-		WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithTicketing(newMockTicketing(nil)),
+		WithEngine(&mockEngine{name: "aider"}), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithTicketing(newMockTicketing(nil)),
 		WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
 	defer r.stopEarly()
 
 	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Compare fixes", RepoURL: "https://gitlab.com/team/repo"}
-	require.Error(t, r.ProcessTicket(context.Background(), ticket))
+	require.ErrorContains(t, r.ProcessTicket(context.Background(), ticket), "no eligible judge engine")
 	assert.Empty(t, k8s.Actions())
+}
+
+func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
+	for _, tt := range []struct {
+		name, repo string
+		approved   bool
+	}{
+		{name: "unmapped immediate launch", repo: "https://gitlab.com/team/unmapped"},
+		{name: "unmapped approved launch after cache overwrite", repo: "https://gitlab.com/team/unmapped", approved: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig()
+			cfg.Engines.Default = command.Name
+			if tt.approved {
+				cfg.GuardRails.ApprovalGates = []string{"pre_start"}
+			}
+			eng := command.New(command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			})
+			tb := newMockTicketing(nil)
+			k8s := fake.NewSimpleClientset()
+			store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+			sessions := sessionstore.NewPerTaskRunPVCStore(k8s, "test-ns", "", "", testLogger())
+			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithTicketing(tb),
+				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store), WithSessionStore(sessions))
+			defer r.stopEarly()
+
+			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: tt.repo}
+			before := testutil.ToFloat64(metrics.ActiveJobs)
+			t.Cleanup(func() { metrics.ActiveJobs.Set(before) })
+			err := r.ProcessTicket(ctx, ticket)
+			if tt.approved {
+				require.NoError(t, err)
+				runs, listErr := store.List(ctx)
+				require.NoError(t, listErr)
+				require.Len(t, runs, 1)
+				ticket.RepoURL = "https://gitlab.com/team/repo"
+				r.ticketCache[ticket.ID] = ticket
+				err = r.ResolveApproval(ctx, runs[0].ID, true, "approver")
+			}
+			assert.ErrorIs(t, err, command.ErrNoRepositorySecret)
+			runs, listErr := store.List(ctx)
+			require.NoError(t, listErr)
+			require.Len(t, runs, 1)
+			assert.Equal(t, taskrun.StateFailed, runs[0].State)
+			assert.True(t, runs[0].IsTerminal())
+			assert.Contains(t, runs[0].FailureReason, command.ErrNoRepositorySecret.Error())
+			assert.Empty(t, runs[0].JobName)
+			for _, action := range k8s.Actions() {
+				assert.False(t, action.Matches("create", "persistentvolumeclaims"), "refusal allocated a session PVC")
+				assert.False(t, action.Matches("create", "jobs"), "refusal created a Job")
+			}
+			assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
+			assert.InDelta(t, before, testutil.ToFloat64(metrics.ActiveJobs), 0, "refused new launch must leave the active-job gauge unchanged")
+		})
+	}
+}
+
+func TestRepositorySecretRefusalReleasesActiveRetryJob(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Engines.Default = command.Name
+	const repo = "https://gitlab.com/team/repo"
+	engineConfig := command.Config{
+		Image: "tool:v1", Command: []string{"tool"},
+		RepositorySecrets: map[string]string{repo: "repo-auth"},
+		SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+	}
+	r := NewReconciler(cfg, testLogger(), WithEngine(command.New(engineConfig)),
+		WithTicketing(newMockTicketing(nil)), WithJobBuilder(&mockJobBuilder{}),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace("test-ns"))
+	defer r.stopEarly()
+
+	before := testutil.ToFloat64(metrics.ActiveJobs)
+	t.Cleanup(func() { metrics.ActiveJobs.Set(before) })
+	ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Run the tool", RepoURL: repo}
+	require.NoError(t, r.ProcessTicket(ctx, ticket))
+	runs, err := r.taskRunStore.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	tr, ok := r.GetTaskRun(runs[0].IdempotencyKey)
+	require.True(t, ok)
+	require.InDelta(t, before+1, testutil.ToFloat64(metrics.ActiveJobs), 0)
+
+	engineConfig.RepositorySecrets = map[string]string{"https://gitlab.com/team/other": "other-auth"}
+	r.engines[command.Name] = command.New(engineConfig)
+	require.NoError(t, r.retryOrFinishFailedRun(ctx, tr, "initial job failed", true))
+
+	assert.True(t, tr.IsTerminal())
+	assert.Contains(t, tr.FailureReason, command.ErrNoRepositorySecret.Error())
+	assert.InDelta(t, before, testutil.ToFloat64(metrics.ActiveJobs), 0, "refused retry must release exactly one active job")
+}
+
+func TestRepositoryUserinfoIsNeverSaved(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		approval bool
+	}{
+		{name: "immediate launch"},
+		{name: "pre-start approval", approval: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig()
+			cfg.Engines.Default = command.Name
+			if tt.approval {
+				cfg.GuardRails.ApprovalGates = []string{"pre_start"}
+			}
+			eng := command.New(command.Config{
+				Image: "tool:v1", Command: []string{"tool"},
+				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
+				SecretKeyRefs:     map[string]engine.SecretKeyRef{"TOKEN": {PerRepository: true, Key: "token"}},
+			})
+			store, err := taskrun.NewSQLiteStore(ctx, filepath.Join(t.TempDir(), "taskruns.db"), testLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			k8s := fake.NewSimpleClientset()
+			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithTicketing(newMockTicketing(nil)),
+				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store))
+			defer r.stopEarly()
+
+			err = r.ProcessTicket(ctx, ticketing.Ticket{
+				ID: "TICKET-1", Title: "Run the tool", RepoURL: "https://example-user:fixture@gitlab.com/team/repo",
+			})
+			runs, listErr := store.List(ctx)
+			require.NoError(t, listErr)
+			require.Len(t, runs, 1)
+			assert.False(t, strings.Contains(runs[0].RepoURL, "@"), "SQLite stored repository userinfo")
+			assert.ErrorIs(t, err, command.ErrNoRepositorySecret)
+			assert.Equal(t, taskrun.StateFailed, runs[0].State)
+			assert.Zero(t, len(k8s.Actions()))
+		})
+	}
 }

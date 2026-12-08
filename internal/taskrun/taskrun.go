@@ -33,7 +33,7 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman, StateReserved},
+	StateQueued:     {StateRunning, StateNeedsHuman, StateReserved, StateFailed},
 	StateReserved:   {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
 	StateNeedsHuman: {StateRunning, StateFailed},
@@ -105,6 +105,8 @@ type TaskRun struct {
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 	Result      *engine.TaskResult `json:"result,omitempty"`
+	// PendingJobName identifies the replacement Job while the run is Retrying.
+	PendingJobName string `json:"pending_job_name,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,
@@ -269,6 +271,10 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 // Transition attempts to move the TaskRun to the given target state.
 // It returns an error if the transition is not valid.
 func (tr *TaskRun) Transition(target State) error {
+	if tr.State == StateNeedsHuman && target == StateSucceeded && tr.ApprovalGateType == "pre_merge" {
+		tr.State, tr.UpdatedAt = target, time.Now()
+		return nil
+	}
 	allowed, ok := validTransitions[tr.State]
 	if !ok {
 		return fmt.Errorf("no transitions defined from state %q", tr.State)

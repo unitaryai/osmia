@@ -128,6 +128,10 @@ func main() {
 		logger.Error("failed to create kubernetes client", "error", err)
 		os.Exit(1)
 	}
+	if err := checkSidecarAPIServerVersion(cfg.Engines, k8sClient.Discovery()); err != nil {
+		logger.Error("sidecar API server version check failed", "error", err)
+		os.Exit(1)
+	}
 	logger.Info("kubernetes client initialised")
 
 	// Collect reconciler options.
@@ -861,6 +865,12 @@ func main() {
 	}
 
 	// Create the reconciler with all backends wired up.
+	var startWebhook func()
+	opts = append(opts, controller.WithJobsRecovered(func() {
+		if startWebhook != nil {
+			startWebhook()
+		}
+	}))
 	reconciler := controller.NewReconciler(cfg, logger, opts...)
 
 	// --- Webhook server (optional) ---
@@ -927,13 +937,15 @@ func main() {
 			os.Exit(1)
 		}
 		webhookAddr := fmt.Sprintf(":%d", webhookPort)
-		go func() {
-			logger.Info("starting webhook server", "addr", webhookAddr)
-			if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
-				logger.Error("webhook server failed", "error", err)
-			}
-		}()
-		logger.Info("webhook receiver enabled", "port", webhookPort)
+		startWebhook = func() {
+			go func() {
+				logger.Info("starting webhook server", "addr", webhookAddr)
+				if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
+					logger.Error("webhook server failed", "error", err)
+				}
+			}()
+			logger.Info("webhook receiver enabled", "port", webhookPort)
+		}
 	}
 
 	// Mark as ready.

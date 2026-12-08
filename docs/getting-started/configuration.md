@@ -255,18 +255,100 @@ engines:
     command: ["/usr/local/bin/repo-check", "check"]
     env:
       CHECK_MODE: strict
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+      https://gitlab.example.com/team/second-repo: second-repo-auth
     secret_key_refs:
-      TOOL_TOKEN:
-        secret_name: repo-check-auth
+      GITLAB_TOKEN:
+        per_repository: true
         key: token
     active_deadline_seconds: 600
 ```
 
 `image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TASK_RUN_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. Optional `resource_requests` and `resource_limits` take Kubernetes `cpu` and `memory` quantities. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
 
+Set `secret_name` on a reference to use a fixed Secret. For a repository-scoped
+reference, set `per_repository: true`, omit `secret_name`, and configure
+`repository_secrets` with Kubernetes Secret names keyed by HTTPS repository URL.
+Use an ASCII host and omit userinfo, queries, fragments, dot segments and empty
+path segments. Osmia lowercases the host, removes an optional trailing slash and
+`.git` suffix, and preserves explicit ports and path case. It uses the same
+normalised URL for Secret lookup and `OSMIA_REPO_URL`. An invalid or unmapped
+repository fails the TaskRun before a Job is created.
+
+Any `per_repository` reference, including a sidecar reference, requires
+`competitive_execution.enabled: false`.
+
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 
 See the [command result format](../plugins/engines.md#command).
+
+#### Command engine sidecars
+
+Sidecars require `execution.backend: job`, a Kubernetes API server on version
+1.29 or later, and eligible worker nodes on version 1.29 or later with native
+sidecars enabled (the `SidecarContainers` feature gate where available). The
+controller checks the API server version at startup. Installations without
+sidecars still support Kubernetes 1.28.
+
+!!! warning "Worker node version"
+    The start-up check covers the API server only. Version skew allows a 1.28
+    worker node under a 1.29 API server, and such a node ignores
+    `restartPolicy: Always` on init containers: the sidecar then runs as a
+    plain init container, blocks the agent from starting, and the pod hangs
+    until its deadline. Keep every node that can run agent pods on 1.29 or
+    later.
+
+!!! warning "AWS role"
+    Every container in the pod, sidecars included, receives the pod's IRSA
+    role; `automountServiceAccountToken: false` does not stop the EKS webhook
+    injecting it. Either give the pod role nothing a sidecar must not have, or
+    exclude the sidecar with the `eks.amazonaws.com/skip-containers` pod
+    annotation through `execution.pod_annotations`.
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/driver:v1
+    command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
+    secret_key_refs:
+      DRIVER_TOKEN: {secret_name: driver-auth, key: token}
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+    volumes:
+      - {name: session-socket, mount_path: /run/session}
+    sidecars:
+      - name: session
+        image: registry.example.com/tools/session:v1
+        command:
+          - /bin/sh
+          - -ec
+          - |
+            umask 0007
+            exec /usr/local/bin/session --socket /run/session/session.sock
+        run_as_user: 10001
+        run_as_group: 10000
+        secret_key_refs:
+          GITLAB_TOKEN: {per_repository: true, key: token}
+        volume_mounts:
+          - {name: session-socket, mount_path: /run/session}
+```
+
+The driver's UID and the pod's `fsGroup` are both 10000. The session creates
+a group-writable socket owned by GID 10000. The driver should wait until it can connect.
+
+Volumes default to `emptyDir`. Set `configmap_name` for a read-only ConfigMap.
+Omit a volume's `mount_path` to mount it only through sidecar `volume_mounts`.
+Sidecar mounts can set `read_only: true`. The sandbox backend supports only
+mounted `emptyDir` command volumes.
+
+Each sidecar needs a unique name and positive `run_as_user`. It can set
+`run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit `image`
+to use the driver image. Environment variables and `secret_key_refs` apply to
+the declaring container. Sidecar refs with `per_repository: true` use the
+command engine's `repository_secrets` map. Pods with sidecars disable the
+default Kubernetes service account token mount. Containers share the pod network
+and any IAM role available through IRSA or EKS Pod Identity.
 
 ### Engine image updates
 

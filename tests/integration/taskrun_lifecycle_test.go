@@ -59,6 +59,16 @@ func TestTaskRunFailureAndRetry(t *testing.T) {
 	assert.True(t, tr.IsTerminal())
 }
 
+func TestTaskRunRetryCanFail(t *testing.T) {
+	tr := taskrun.New("tr-retry-failed", "idem-retry-failed", "TICKET-RETRY-FAILED", "test-engine")
+	setStateForTest(t, tr, taskrun.StateRetrying)
+	tr.RetryCount = tr.MaxRetries
+
+	require.NoError(t, tr.Transition(taskrun.StateFailed))
+	assert.Equal(t, taskrun.StateFailed, tr.State)
+	assert.True(t, tr.IsTerminal())
+}
+
 // TestTaskRunTimeout verifies the Running→TimedOut path and that TimedOut is terminal.
 func TestTaskRunTimeout(t *testing.T) {
 	tr := taskrun.New("tr-3", "idem-3", "TICKET-3", "test-engine")
@@ -103,7 +113,6 @@ func TestTaskRunInvalidTransitions(t *testing.T) {
 		// Failed must go through Retrying before Running again.
 		{"Failed→Running", taskrun.StateFailed, taskrun.StateRunning},
 		{"Retrying→Succeeded", taskrun.StateRetrying, taskrun.StateSucceeded},
-		{"Retrying→Failed", taskrun.StateRetrying, taskrun.StateFailed},
 		// Terminal states have no outgoing transitions.
 		{"Succeeded→Running", taskrun.StateSucceeded, taskrun.StateRunning},
 		{"TimedOut→Running", taskrun.StateTimedOut, taskrun.StateRunning},

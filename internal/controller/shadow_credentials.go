@@ -3,16 +3,21 @@ package controller
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
-func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName string, spec *engine.ExecutionSpec) error {
-	if repo, err := url.Parse(task.RepoURL); err != nil || repo.User != nil {
+func validateShadowRepository(repoURL string) error {
+	if repo, err := url.Parse(repoURL); err != nil || repo.User != nil {
 		return fmt.Errorf("shadow mode requires a repository URL without embedded credentials")
 	}
+	return validateRepositoryURLForStorage(repoURL)
+}
+
+func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName string, spec *engine.ExecutionSpec) error {
 	requests, err := taskSecretRequests(task)
 	if err != nil {
 		return err
@@ -21,17 +26,19 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 		return fmt.Errorf("shadow mode does not provide task-scoped credentials")
 	}
 
-	for envName, value := range spec.Env {
-		if shadowCredentialEnv(envName) && !shadowPublicSCMOrigin(envName, value) {
-			return fmt.Errorf("engine requires SCM or Slack configuration, which is unavailable in shadow mode")
-		}
-	}
-
 	controllerSecrets := r.controllerCredentialSecrets()
 	isCommand := engineName == command.Name
 	var commandRefs map[string]engine.SecretKeyRef
+	var repositorySecret string
 	if isCommand {
-		commandRefs = r.config.Engines.Command.SecretKeyRefs
+		cfg := r.config.Engines.Command
+		commandRefs = cfg.SecretKeyRefs
+		if cfg.UsesRepositorySecrets() {
+			repositorySecret, err = cfg.RepositorySecretFor(task.RepoURL)
+			if err != nil {
+				return err
+			}
+		}
 		// Claude's model Secret is available to Claude, but the controller
 		// also reads it to select the API key and must withhold it from commands.
 		if claude := r.config.Engines.ClaudeCode; claude != nil && claude.Auth.APIKeySecret != "" {
@@ -41,18 +48,21 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 			return fmt.Errorf("shadow commands require configured secret key references")
 		}
 	}
-	for name, ref := range spec.SecretKeyRefs {
-		allowed := engine.IsModelCredentialEnv(name)
+	if err := validateShadowContainerCredentials(spec.Env, spec.SecretKeyRefs, controllerSecrets, commandRefs, repositorySecret, isCommand); err != nil {
+		return err
+	}
+	for _, sidecar := range spec.Sidecars {
+		var refs map[string]engine.SecretKeyRef
 		if isCommand {
-			configuredRef, configured := commandRefs[name]
-			allowed = configured && configuredRef == ref
+			configured := r.config.Engines.Command.Sidecars
+			index := slices.IndexFunc(configured, func(candidate engine.Sidecar) bool { return candidate.Name == sidecar.Name })
+			if index == -1 {
+				return fmt.Errorf("shadow commands require configured sidecars")
+			}
+			refs = configured[index].SecretKeyRefs
 		}
-		_, blocked := controllerSecrets[ref.SecretName]
-		if shadowCredentialEnv(name) {
-			return fmt.Errorf("engine requests an SCM or Slack secret reference, which is unavailable in shadow mode")
-		}
-		if blocked || !allowed {
-			return fmt.Errorf("engine requests a credential outside the model credentials allowed in shadow mode")
+		if err := validateShadowContainerCredentials(sidecar.Env, sidecar.SecretKeyRefs, controllerSecrets, refs, repositorySecret, isCommand); err != nil {
+			return fmt.Errorf("sidecar %q: %w", sidecar.Name, err)
 		}
 	}
 	for name, secret := range spec.SecretEnv {
@@ -67,6 +77,32 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 		spec.SecretKeyRefs[name] = engine.SecretKeyRef{SecretName: secret, Key: name}
 	}
 	spec.SecretEnv = nil
+	return nil
+}
+
+func validateShadowContainerCredentials(env map[string]string, refs map[string]engine.SecretKeyRef, controllerSecrets map[string]struct{}, commandRefs map[string]engine.SecretKeyRef, repositorySecret string, isCommand bool) error {
+	for name, value := range env {
+		if shadowCredentialEnv(name) && !shadowPublicSCMOrigin(name, value) {
+			return fmt.Errorf("engine requires SCM or Slack configuration, which is unavailable in shadow mode")
+		}
+	}
+	for name, ref := range refs {
+		allowed := engine.IsModelCredentialEnv(name)
+		if isCommand {
+			configuredRef, configured := commandRefs[name]
+			if configuredRef.PerRepository {
+				configuredRef = engine.SecretKeyRef{SecretName: repositorySecret, Key: configuredRef.Key}
+			}
+			allowed = configured && configuredRef == ref
+		}
+		_, blocked := controllerSecrets[ref.SecretName]
+		if shadowCredentialEnv(name) {
+			return fmt.Errorf("engine requests an SCM or Slack secret reference, which is unavailable in shadow mode")
+		}
+		if blocked || !allowed {
+			return fmt.Errorf("engine requests a credential outside the model credentials allowed in shadow mode")
+		}
+	}
 	return nil
 }
 

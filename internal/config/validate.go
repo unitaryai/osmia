@@ -5,10 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+
+	"github.com/unitaryai/osmia/internal/agentstream/adapters"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // validateNonNegativeFloat returns an error if v < 0.
@@ -186,6 +191,7 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 		{"engines.aider", c.Engines.Aider != nil},
 		{"engines.cline", c.Engines.Cline != nil},
 		{"engines.codex", c.Engines.Codex != nil},
+		{"engines.command", c.Engines.Command != nil},
 		{"engines.opencode", c.Engines.OpenCode != nil},
 	}
 	for _, b := range blocks {
@@ -217,6 +223,19 @@ func trimClaudeCodeModelSettings(cc *ClaudeCodeEngineConfig) {
 // Validate checks all configuration fields for correctness.
 // It is called automatically by Load after unmarshalling.
 func (c *Config) Validate() error {
+	if cfg := c.Engines.Command; cfg != nil {
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("engines.command: %w", err)
+		}
+		if err := validateCommandResources(cfg); err != nil {
+			return err
+		}
+	} else if c.Engines.Default == command.Name ||
+		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
+		c.IncidentTriage.Engine == command.Name {
+		return fmt.Errorf("engines.command is required when the command engine is selected")
+	}
+
 	// Reject malformed agent pod annotations at startup. Otherwise the first
 	// sign would be every agent Job failing to create.
 	if errs := apivalidation.ValidateAnnotations(c.Execution.PodAnnotations, field.NewPath("execution", "pod_annotations")); len(errs) > 0 {
@@ -363,6 +382,14 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
+		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
+	}
+	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {
+		if _, ok := adapters.ForEngine(c.Engines.configuredPromptEngine(judge)); !ok {
+			return fmt.Errorf("competitive_execution.judge_engine must name a configured prompt engine with a readable decision stream")
+		}
+	}
 
 	if g := c.Webhook.Generic; g != nil {
 		switch g.AuthMode {
@@ -406,5 +433,23 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+func validateCommandResources(cfg *command.Config) error {
+	for _, setting := range []struct{ field, value string }{
+		{"resource_requests.cpu", cfg.ResourceRequests.CPU},
+		{"resource_requests.memory", cfg.ResourceRequests.Memory},
+		{"resource_limits.cpu", cfg.ResourceLimits.CPU},
+		{"resource_limits.memory", cfg.ResourceLimits.Memory},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		quantity, err := resource.ParseQuantity(setting.value)
+		if err != nil || quantity.Sign() < 0 {
+			return fmt.Errorf("engines.command.%s must be a non-negative resource quantity", setting.field)
+		}
+	}
 	return nil
 }

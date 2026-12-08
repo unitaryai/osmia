@@ -374,7 +374,7 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 					Aider:           &AiderEngineConfig{},
 					Codex:           &CodexEngineConfig{},
 				},
-				CompetitiveExecution: tournament("codex"),
+				CompetitiveExecution: tournament("claude-code"),
 			},
 		},
 		{
@@ -387,7 +387,7 @@ func TestValidate_ClaudeCodeBedrockOtherEngines(t *testing.T) {
 					Aider:           &AiderEngineConfig{},
 					Codex:           &CodexEngineConfig{},
 				},
-				CompetitiveExecution: tournament("codex"),
+				CompetitiveExecution: tournament("claude-code"),
 			},
 		},
 	}

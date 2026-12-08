@@ -8,6 +8,8 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 )
 
 // TokenUsage tracks token consumption for cost accounting.
@@ -63,9 +65,8 @@ type VolumeMount struct {
 type Task struct {
 	ID       string `json:"id"`
 	TicketID string `json:"ticket_id"`
-	// TaskRunID uniquely identifies this execution attempt. Multiple retries
-	// of the same ticket produce different TaskRunIDs. Used by the session
-	// store to isolate per-run storage paths.
+	// TaskRunID uniquely identifies a task run and stays the same across its retries.
+	// The session store uses it to isolate per-run storage paths.
 	TaskRunID   string `json:"task_run_id,omitempty"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
@@ -111,6 +112,31 @@ type Task struct {
 	CallbackURL string `json:"callback_url,omitempty"`
 }
 
+// Environment returns the task identifiers and repository passed to the pod.
+func (t Task) Environment() map[string]string {
+	env := t.environment()
+	if t.TaskRunID == "" {
+		delete(env, "OSMIA_TASK_RUN_ID")
+	}
+	return env
+}
+
+// TaskEnvironmentKeys returns the environment names reserved for task metadata.
+func TaskEnvironmentKeys() []string {
+	names := append(slices.Collect(maps.Keys(Task{}.environment())), ExecutionModeEnvVar)
+	slices.Sort(names)
+	return names
+}
+
+func (t Task) environment() map[string]string {
+	return map[string]string{
+		"OSMIA_TASK_ID":     t.ID,
+		"OSMIA_TASK_RUN_ID": t.TaskRunID,
+		"OSMIA_TICKET_ID":   t.TicketID,
+		"OSMIA_REPO_URL":    t.RepoURL,
+	}
+}
+
 // EngineConfig holds engine-specific configuration.
 type EngineConfig struct {
 	Image              string            `json:"image"`
@@ -149,9 +175,9 @@ type EngineConfig struct {
 // whose key names differ from the desired environment variable names.
 type SecretKeyRef struct {
 	// SecretName is the name of the Kubernetes Secret.
-	SecretName string `json:"secret_name"`
+	SecretName string `json:"secret_name" yaml:"secret_name"`
 	// Key is the key within the Secret whose value will be injected.
-	Key string `json:"key"`
+	Key string `json:"key" yaml:"key"`
 }
 
 // ExecutionSpec is an engine-agnostic description of what to run.
@@ -194,7 +220,7 @@ type SessionStore interface {
 	Cleanup(ctx context.Context, taskRunID string) error
 }
 
-// ExecutionEngine wraps an AI coding tool (Claude Code, Codex, etc).
+// ExecutionEngine wraps a tool that runs tasks.
 type ExecutionEngine interface {
 	// BuildExecutionSpec returns a runtime-agnostic spec; the core JobBuilder
 	// handles translation to K8s Jobs, Docker containers, etc.

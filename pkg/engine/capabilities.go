@@ -7,6 +7,8 @@ const (
 	// StreamFormatOsmia is the native NDJSON envelope format parsed by
 	// internal/agentstream (Claude Code stream-json and the e2e fake agent).
 	StreamFormatOsmia StreamFormat = "osmia"
+	// StreamFormatCommand requires an explicit success and summary on the final line.
+	StreamFormatCommand StreamFormat = "command"
 )
 
 // StreamEmitter is implemented by engines whose pods write a machine-readable

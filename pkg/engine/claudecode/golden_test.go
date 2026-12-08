@@ -35,6 +35,7 @@ func freshTicketingTask() engine.Task {
 	return engine.Task{
 		ID:          "task-fresh-1",
 		TicketID:    "TICKET-100",
+		TaskRunID:   "tr-fresh-1",
 		Title:       "Fix login bug",
 		Description: "The login page returns a 500 error when the password is empty.",
 		TicketURL:   "https://example.atlassian.net/browse/TICKET-100",
@@ -77,6 +78,7 @@ func incidentShapedTask() engine.Task {
 	return engine.Task{
 		ID:          "task-incident-1",
 		TicketID:    "01HZINCIDENTXYZ",
+		TaskRunID:   "tr-incident-1",
 		Title:       "Database is down",
 		Description: "Customers reporting 500s",
 		TicketURL:   "https://app.incident.io/incidents/01HZINCIDENTXYZ",

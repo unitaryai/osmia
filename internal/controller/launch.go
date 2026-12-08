@@ -9,6 +9,7 @@ import (
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // launchSpec captures the inputs that genuinely differ between
@@ -141,9 +142,7 @@ func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) 
 // launchSpec; spec.Task and spec.EngineConfig arrive fully formed.
 func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskrun.TaskRun, error) {
 	tr := spec.TaskRun
-	tr.TicketTitle = spec.Task.Title
-	tr.TicketDescription = spec.Task.Description
-	tr.RepoURL = spec.Task.RepoURL
+	recordTaskOnRun(tr, spec.Task)
 
 	if err := r.prepareSession(ctx, tr.ID); err != nil {
 		return nil, fmt.Errorf("preparing session storage: %w", err)
@@ -154,13 +153,17 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("building execution spec: %w", err)
 	}
 
+	// Command credentials come from installation configuration.
+	var secretPlan *taskSecrets
 	// Task-scoped secrets are resolved after the engine has built its spec,
 	// so that a task cannot shadow an environment variable the engine sets
 	// for itself. Resolution is fail-closed: a policy violation aborts the
 	// launch rather than starting the agent without the secret.
-	secretPlan, err := r.resolveTaskSecrets(ctx, spec.Task)
-	if err != nil {
-		return nil, err
+	if spec.EngineName != command.Name {
+		secretPlan, err = r.resolveTaskSecrets(ctx, spec.Task)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := r.createTaskSecret(ctx, tr.ID, spec.EngineName, secretPlan); err != nil {
 		return nil, err
@@ -202,14 +205,26 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		return nil, fmt.Errorf("transitioning task run: %w", err)
 	}
 	tr.JobName = job.Name
+	tr.EngineChain = spec.EngineChain
+	format, emitsStream := r.streamFormatFor(spec.EngineName)
+	needsFinalResult := emitsStream && format.FinalResult
+
+	// Persist before admitting the Job to completion checks or capturing its result.
+	if needsFinalResult {
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	r.mu.Lock()
-	r.taskRuns[spec.IdempotencyKey] = tr
+	r.trackRun(spec.IdempotencyKey, tr)
 	r.engineChains[spec.IdempotencyKey] = spec.EngineChain
-	tr.EngineChain = spec.EngineChain
+	if needsFinalResult {
+		r.startStreamReaderLocked(tr, format)
+	}
 	r.mu.Unlock()
 
-	r.saveTaskRunOrLog(ctx, tr)
+	if !needsFinalResult {
+		r.saveTaskRunOrLog(ctx, tr)
+	}
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
@@ -218,7 +233,7 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		spec.OnLaunched(ctx)
 	}
 
-	if r.engineEmitsStream(spec.EngineName) {
+	if emitsStream && !needsFinalResult {
 		r.startStreamReader(ctx, tr)
 	}
 

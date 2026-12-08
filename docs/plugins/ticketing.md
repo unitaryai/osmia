@@ -229,9 +229,13 @@ config:
       owner_mention_name: "osmia"
       failure_owner: "@pat"                      # optional, accepts a member UUID too
       failure_state_name: "Needs a person"       # optional
+      labels:                                      # optional
+        - "team-a"
       exclude_labels:
         - "osmia-failed"
 ```
+
+When `labels` is set, a story is taken only if it carries every listed label, named exactly as written in Shortcut; `exclude_labels` still applies after it. A blank entry would match no story, so it is refused at start-up. To run several instances against one workspace, give each its own label; a story carrying two instances' labels is taken by both. An instance without `labels` still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook (`webhook.shortcut`) applies the same label filters as polling.
 
 For workspaces with multiple workflows, use the `workflows` array instead of the flat state name keys (see the [Configuration reference](../getting-started/configuration.md#shortcut)).
 
@@ -239,13 +243,13 @@ For workspaces with multiple workflows, use the `workflows` array instead of the
 
 | Method | Shortcut action |
 |---|---|
-| `PollReadyTickets` | Lists stories in the configured trigger state, optionally filtered by assignee |
+| `PollReadyTickets` | Lists stories in the configured trigger state, optionally filtered by assignee and by required labels |
 | `MarkInProgress` | Moves the story to `in_progress_state_name` |
 | `MarkComplete` | Posts a comment with the PR link, summary, cost, and token usage; moves the story to `completed_state_name` (or the first done-type state if not configured) |
 | `MarkFailed` | Adds `osmia-failed` and comments with the failure reason. With either failure option set, removes the Osmia bot, adds `failure_owner` if set, and moves the story to `failure_state_name` if set |
 | `AddComment` | `POST /api/v3/stories/{id}/comments` |
 
-The state name is looked up in the story’s own workflow. Use the same name in each workflow that should receive failed stories. Either failure option requires `owner_mention_name` to name the Osmia bot. Osmia removes that member and preserves other owners. The controller also sends the same failure reason to each configured notification channel.
+The state name is looked up in the story’s own workflow. Use the same name in each workflow that should receive failed stories. Either failure option requires `owner_mention_name` to name the Osmia bot. Osmia removes that member and preserves other owners. The story’s failure comment includes agent or review summaries when available. The controller sends the short reason to each configured notification channel.
 
 ### Required permissions
 

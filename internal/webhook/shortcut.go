@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,13 @@ import (
 
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+// ShortcutBackend resolves webhook stories against the polling configuration.
+type ShortcutBackend interface {
+	IsTriggerState(id int64) bool
+	// ReadyTicket returns a nil ticket for a missing or ineligible story.
+	ReadyTicket(ctx context.Context, storyID int) (*ticketing.Ticket, error)
+}
 
 // scWebhookPayload is the subset of a Shortcut webhook delivery we parse.
 type scWebhookPayload struct {
@@ -79,25 +87,28 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extract tickets from story_update actions, optionally filtering to only
-	// those where the workflow state transitioned to the configured target.
 	var tickets []ticketing.Ticket
 	for _, action := range payload.Actions {
 		if action.EntityType != "story" || action.Action != "update" {
 			continue
 		}
 
-		// If a target state ID is configured, only forward events where the
-		// workflow state changed to that specific state. This prevents every
-		// unrelated story edit (description change, comment, etc.) from
-		// reaching the controller.
-		if s.shortcutTargetStateID != 0 {
+		if s.shortcutBackend != nil {
 			if action.Changes.WorkflowState == nil ||
-				action.Changes.WorkflowState.New != int(s.shortcutTargetStateID) {
+				!s.shortcutBackend.IsTriggerState(int64(action.Changes.WorkflowState.New)) {
 				continue
 			}
+			ticket, err := s.shortcutBackend.ReadyTicket(r.Context(), action.ID)
+			if err != nil {
+				s.logger.Error("failed to hydrate shortcut story", slog.String("error", err.Error()))
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if ticket != nil {
+				tickets = append(tickets, *ticket)
+			}
+			continue
 		}
-
 		ticket := ticketing.Ticket{
 			ID:          strconv.Itoa(action.ID),
 			Title:       action.Name,
@@ -113,16 +124,13 @@ func (s *Server) handleShortcut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(tickets) == 0 {
-		s.logger.Debug("no relevant story updates in shortcut webhook",
-			slog.Int64("target_state_id", s.shortcutTargetStateID),
-		)
+		s.logger.Debug("no relevant story updates in shortcut webhook")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	if err := s.handler.HandleWebhookEvent(r.Context(), "shortcut", tickets); err != nil {
-		s.logger.Error("failed to handle shortcut webhook event", slog.String("error", err.Error()))
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.writeEventError(w, "shortcut", err)
 		return
 	}
 

@@ -281,7 +281,7 @@ func TestClassifier_Informational(t *testing.T) {
 
 	comment := scm.ReviewComment{
 		ID:      "99",
-		Author:  "bob",
+		Author:  "reviewer",
 		Body:    "LGTM! Ship it.",
 		Created: time.Now(),
 	}

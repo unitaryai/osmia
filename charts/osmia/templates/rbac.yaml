@@ -12,9 +12,10 @@ metadata:
 automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: {{ include "osmia.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "osmia.labels" . | nindent 4 }}
 rules:
@@ -42,14 +43,15 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: {{ include "osmia.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "osmia.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
   name: {{ include "osmia.fullname" . }}
 subjects:
   - kind: ServiceAccount

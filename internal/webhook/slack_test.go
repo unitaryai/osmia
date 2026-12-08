@@ -280,7 +280,7 @@ func TestHandleSlack_ApprovalCallbackWithoutHandler(t *testing.T) {
 		User: struct {
 			ID       string `json:"id"`
 			Username string `json:"username"`
-		}{ID: "U1", Username: "bob"},
+		}{ID: "U1", Username: "reviewer"},
 	}
 
 	body, err := json.Marshal(payload)

@@ -89,6 +89,21 @@ func fullyPopulatedTaskRun() *TaskRun {
 		ReviewThreadID:        "thread-1",
 		ReviewPRURL:           "https://example.com/pr/1",
 		UseCase:               "ticketing",
+		TicketTitle:           "Fix the flaky test",
+		TicketDescription:     "The integration test fails one run in ten.",
+		RepoURL:               "https://github.com/org/repo",
+		TicketLabels:          []string{"osmia", "flaky"},
+		ExecutionMode:         engine.ModeReadOnly,
+		CheckoutRef:           "refs/merge-requests/12/head",
+		CallbackURL:           "https://hooks.example.com/results",
+		Callback: &CallbackDelivery{
+			Status:    "failed",
+			Outcome:   CallbackFailed,
+			Error:     "attempt 5 of 5: callback receiver answered 503",
+			UpdatedAt: time.Date(2026, 1, 15, 8, 45, 0, 0, time.UTC),
+		},
+		FailureReason:    "Job was active longer than specified deadline",
+		DeadlineExceeded: true,
 	}
 }
 
@@ -318,4 +333,100 @@ func TestSQLiteStore_Persistence(t *testing.T) {
 	got, err := store2.Get(ctx, "tr-persist")
 	require.NoError(t, err)
 	assert.Equal(t, "tr-persist", got.ID)
+}
+
+// TestSQLiteStore_LoadsRecordWithoutExecutionMode checks that a TaskRun stored
+// before ExecutionMode and CheckoutRef existed still loads, with both empty so
+// that its mode is inferred from the repository URL as before.
+func TestSQLiteStore_LoadsRecordWithoutExecutionMode(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	ctx := context.Background()
+	legacyJSON := `{"id":"tr-legacy","idempotency_key":"key-legacy","ticket_id":"TICKET-1",` +
+		`"engine":"claude-code","current_engine":"claude-code","state":"Running",` +
+		`"repo_url":"https://github.com/org/repo","retry_count":0,"max_retries":1,` +
+		`"heartbeat_ttl_seconds":300,"tokens_consumed":0,"files_changed":0,` +
+		`"tool_calls_total":0,"consecutive_identical_tools":0,"cost_usd":0,` +
+		`"created_at":"2026-01-15T08:00:00Z","updated_at":"2026-01-15T08:00:00Z"}`
+	_, err := store.db.ExecContext(ctx,
+		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"tr-legacy", "key-legacy", "TICKET-1", string(StateRunning), "", legacyJSON,
+		"2026-01-15T08:00:00Z", "2026-01-15T08:00:00Z",
+	)
+	require.NoError(t, err)
+
+	got, err := store.Get(ctx, "tr-legacy")
+	require.NoError(t, err)
+
+	assert.Empty(t, got.ExecutionMode)
+	assert.Empty(t, got.CheckoutRef)
+	assert.Equal(t, "https://github.com/org/repo", got.RepoURL)
+}
+
+// TestSQLiteStore_LoadsRecordWithoutCallback checks that a TaskRun stored
+// before the callback fields existed still loads, with no callback URL, so
+// that it never sends one, and no callback record.
+func TestSQLiteStore_LoadsRecordWithoutCallback(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	ctx := context.Background()
+	legacyJSON := `{"id":"tr-legacy","idempotency_key":"key-legacy","ticket_id":"TICKET-1",` +
+		`"engine":"claude-code","current_engine":"claude-code","state":"Failed",` +
+		`"execution_mode":"read_only","checkout_ref":"main","retry_count":1,"max_retries":1,` +
+		`"heartbeat_ttl_seconds":300,"tokens_consumed":0,"files_changed":0,` +
+		`"tool_calls_total":0,"consecutive_identical_tools":0,"cost_usd":0,` +
+		`"created_at":"2026-01-15T08:00:00Z","updated_at":"2026-01-15T08:00:00Z"}`
+	_, err := store.db.ExecContext(ctx,
+		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"tr-legacy", "key-legacy", "TICKET-1", string(StateFailed), "", legacyJSON,
+		"2026-01-15T08:00:00Z", "2026-01-15T08:00:00Z",
+	)
+	require.NoError(t, err)
+
+	got, err := store.Get(ctx, "tr-legacy")
+	require.NoError(t, err)
+
+	assert.Empty(t, got.CallbackURL)
+	assert.Nil(t, got.Callback)
+	assert.Empty(t, got.FailureReason)
+	assert.False(t, got.DeadlineExceeded)
+	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
+}
+
+// TestSQLiteStore_LoadsRecordWithoutTicketLabels checks that a TaskRun stored
+// before TicketLabels existed still loads, with no labels and the rest of
+// its ticket intact.
+func TestSQLiteStore_LoadsRecordWithoutTicketLabels(t *testing.T) {
+	t.Parallel()
+
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	ctx := context.Background()
+	legacyJSON := `{"id":"tr-legacy","idempotency_key":"key-legacy","ticket_id":"TICKET-1",` +
+		`"engine":"claude-code","current_engine":"claude-code","state":"Running",` +
+		`"ticket_title":"Fix the flaky test","ticket_description":"It fails one run in ten.",` +
+		`"repo_url":"https://github.com/org/repo","execution_mode":"read_only",` +
+		`"retry_count":0,"max_retries":1,` +
+		`"heartbeat_ttl_seconds":300,"tokens_consumed":0,"files_changed":0,` +
+		`"tool_calls_total":0,"consecutive_identical_tools":0,"cost_usd":0,` +
+		`"created_at":"2026-01-15T08:00:00Z","updated_at":"2026-01-15T08:00:00Z"}`
+	_, err := store.db.ExecContext(ctx,
+		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"tr-legacy", "key-legacy", "TICKET-1", string(StateRunning), "", legacyJSON,
+		"2026-01-15T08:00:00Z", "2026-01-15T08:00:00Z",
+	)
+	require.NoError(t, err)
+
+	got, err := store.Get(ctx, "tr-legacy")
+	require.NoError(t, err)
+
+	assert.Empty(t, got.TicketLabels)
+	assert.Equal(t, "Fix the flaky test", got.TicketTitle)
+	assert.Equal(t, "It fails one run in ten.", got.TicketDescription)
+	assert.Equal(t, "https://github.com/org/repo", got.RepoURL)
+	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
 }

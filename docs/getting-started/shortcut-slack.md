@@ -143,6 +143,8 @@ guardrails:
 !!! tip "Polling vs. webhooks"
     With only polling configured, Osmia checks Shortcut every 30 seconds. Adding the webhook (above) means work starts within a second or two of you moving a story. Both can run together: the webhook speeds things up and polling is the safety net.
 
+    The webhook applies the same eligibility checks as polling, including the labels in `ticketing.config`.
+
 !!! tip "Multiple workflows"
     If your workspace has several Shortcut workflows with different state names, replace `workflow_state_name` and `in_progress_state_name` with a `workflows` array:
 

@@ -435,6 +435,8 @@ func TestReconcileOnce_ConcurrentJobLimit(t *testing.T) {
 		WithK8sClient(k8s),
 		WithNamespace("test-ns"),
 	)
+	// tick only polls once running jobs are recovered; there are none here.
+	r.jobsRecovered.Store(true)
 
 	ctx := context.Background()
 
@@ -480,33 +482,49 @@ func TestHandleJobComplete(t *testing.T) {
 // false and exited cleanly, and the ticket was moved to the completed state
 // as though the work were done.
 func TestHandleJobComplete_AgentReportedFailure(t *testing.T) {
-	tb := newMockTicketing(nil)
-	notifier := &spyNotifier{}
-	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
-	require.NoError(t, tr.Transition(taskrun.StateRunning))
-	tr.MaxRetries = 0
-	const agentOutput = "could not clone the repository"
-	tr.Result = &engine.TaskResult{Success: false, Summary: agentOutput}
-
-	r := &Reconciler{
-		config:       testConfig(),
-		logger:       testLogger(),
-		ticketing:    tb,
-		notifiers:    []notifications.Channel{notifier},
-		taskRuns:     map[string]*taskrun.TaskRun{"key-1": tr},
-		taskRunStore: taskrun.NewMemoryStore(),
+	tests := []struct {
+		name       string
+		summary    string
+		wantReason string
+	}{
+		{
+			name:       "with summary",
+			summary:    "could not clone the repository",
+			wantReason: "agent reported failure: could not clone the repository",
+		},
+		{
+			name:       "without summary",
+			wantReason: "agent reported failure",
+		},
 	}
 
-	r.handleJobComplete(context.Background(), tr)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tb := newMockTicketing(nil)
+			notifier := &spyNotifier{}
+			tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
+			require.NoError(t, tr.Transition(taskrun.StateRunning))
+			tr.MaxRetries = 0
+			tr.Result = &engine.TaskResult{Success: false, Summary: tt.summary}
 
-	assert.Equal(t, taskrun.StateFailed, tr.State)
-	assert.Empty(t, tb.markedComplete)
-	assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
-	require.Len(t, tb.failReasons, 1)
-	require.NotEmpty(t, tb.failReasons[0])
-	require.Len(t, notifier.messages, 1)
-	assert.Contains(t, notifier.messages[0], tb.failReasons[0])
-	assert.NotContains(t, notifier.messages[0], agentOutput)
+			r := &Reconciler{
+				config:       testConfig(),
+				logger:       testLogger(),
+				ticketing:    tb,
+				notifiers:    []notifications.Channel{notifier},
+				taskRuns:     map[string]*taskrun.TaskRun{"key-1": tr},
+				taskRunStore: taskrun.NewMemoryStore(),
+			}
+
+			r.handleJobComplete(context.Background(), tr)
+
+			assert.Equal(t, taskrun.StateFailed, tr.State)
+			assert.Empty(t, tb.markedComplete)
+			assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
+			assert.Equal(t, []string{tt.wantReason}, tb.failReasons)
+			assert.Equal(t, []string{"❌ *Osmia failed:* TICKET-1\n\n*Reason:* agent reported failure"}, notifier.messages)
+		})
+	}
 }
 
 func TestProcessTicket_FailureNotifiesAfterCallerDeadline(t *testing.T) {
@@ -1058,7 +1076,7 @@ func TestResolveApproval_Rejection(t *testing.T) {
 		taskRunStore: store,
 	}
 
-	err := r.ResolveApproval(context.Background(), "tr-rej", false, "bob")
+	err := r.ResolveApproval(context.Background(), "tr-rej", false, "reviewer")
 	require.NoError(t, err)
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	assert.Contains(t, tb.markedFailed, "TICKET-REJ")
@@ -1395,6 +1413,7 @@ func TestResolveContinuationApproval_Approved(t *testing.T) {
 
 func TestResolveContinuationApproval_Rejected(t *testing.T) {
 	tb := newMockTicketing(nil)
+	notifier := &spyNotifier{}
 	store := taskrun.NewMemoryStore()
 
 	tr := taskrun.New("tr-cr", "key-cr", "T-CR", "claude-code")
@@ -1407,17 +1426,19 @@ func TestResolveContinuationApproval_Rejected(t *testing.T) {
 		config:       testConfig(),
 		logger:       testLogger(),
 		ticketing:    tb,
+		notifiers:    []notifications.Channel{notifier},
 		taskRuns:     map[string]*taskrun.TaskRun{"key-cr": tr},
 		taskRunStore: store,
 	}
 
-	err := r.ResolveApproval(context.Background(), "tr-cr", false, "bob")
+	err := r.ResolveApproval(context.Background(), "tr-cr", false, "reviewer")
 	require.NoError(t, err)
 
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 	require.Len(t, tb.markedFailed, 1)
 	assert.Contains(t, tb.markedFailed[0], "T-CR")
-	assert.NotContains(t, tb.failReasons[0], tr.Result.Summary)
+	assert.Equal(t, []string{"continuation stopped by reviewer; progress: " + tr.Result.Summary}, tb.failReasons)
+	assert.Equal(t, []string{"❌ *Osmia failed:* T-CR\n\n*Reason:* continuation stopped by reviewer"}, notifier.messages)
 }
 
 func TestHandleJobComplete_ContinuationBeforePreMerge(t *testing.T) {

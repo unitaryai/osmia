@@ -20,6 +20,7 @@
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "OSMIA_REPO_URL": "",
     "OSMIA_TASK_ID": "task-incident-1",
+    "OSMIA_TASK_RUN_ID": "tr-incident-1",
     "OSMIA_TICKET_ID": "01HZINCIDENTXYZ"
   },
   "secret_key_refs": {

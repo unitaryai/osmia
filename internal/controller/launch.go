@@ -265,24 +265,18 @@ func (r *Reconciler) createJob(ctx context.Context, tr *taskrun.TaskRun, job *ba
 	createCtx, cancelCreate := context.WithTimeout(ctx, jobCreateTimeout)
 	defer cancelCreate()
 	deadline, _ := createCtx.Deadline()
-	var replacement bool
 	if tr != nil {
 		r.mu.RLock()
 		pending := *tr
 		r.mu.RUnlock()
 		pending.PendingJobName = job.Name
 		pending.JobCreateDeadline = deadline
-		replacement = pending.State == taskrun.StateRetrying
 		if err := r.taskRunStore.Save(createCtx, &pending); err != nil {
 			return nil, fmt.Errorf("recording job create attempt: %w", err)
 		}
 	}
 
 	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(createCtx, job, metav1.CreateOptions{})
-	if err != nil && replacement {
-		r.deleteUnrecordedJob(ctx, tr, job.Name)
-		return nil, err
-	}
 	if err == nil || tr == nil || jobCreateRejected(err) {
 		return created, err
 	}
@@ -303,18 +297,6 @@ func (r *Reconciler) createJob(ctx context.Context, tr *taskrun.TaskRun, job *ba
 		return nil, fmt.Errorf("checking job %q after create error: %w", job.Name, lookupErr)
 	}
 	return nil, fmt.Errorf("job %q create unconfirmed: %w", job.Name, err)
-}
-
-// A failed create request may have stored the replacement before returning.
-func (r *Reconciler) deleteUnrecordedJob(ctx context.Context, tr *taskrun.TaskRun, jobName string) {
-	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobCreateTimeout)
-	defer cancel()
-	propagation := metav1.DeletePropagationBackground
-	err := r.k8sClient.BatchV1().Jobs(r.namespace).Delete(deleteCtx, jobName, metav1.DeleteOptions{PropagationPolicy: &propagation})
-	if err != nil && !apierrors.IsNotFound(err) {
-		r.logger.ErrorContext(ctx, "failed to delete a job whose create returned an error",
-			"task_run_id", tr.ID, "job_name", jobName, "error", err)
-	}
 }
 
 func jobCreateRejected(err error) bool {

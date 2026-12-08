@@ -280,6 +280,20 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			client := fake.NewSimpleClientset()
 			loseResponse := !tt.replacement
 			var late *batchv1.Job
+			var loseLookup bool
+			client.PrependReactor("get", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if loseLookup && action.(k8stesting.GetAction).GetName() == late.Name {
+					loseLookup = false
+					return true, nil, apierrors.NewTimeoutError("job lookup unavailable", 0)
+				}
+				return false, nil, nil
+			})
+			client.PrependReactor("delete", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if late != nil && action.(k8stesting.DeleteAction).GetName() == late.Name {
+					return true, nil, apierrors.NewTimeoutError("job deletion unavailable", 0)
+				}
+				return false, nil, nil
+			})
 			client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				if !loseResponse {
 					return false, nil, nil
@@ -287,6 +301,7 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 				loseResponse = false
 				late = action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
 				if tt.replacement && tt.appears {
+					loseLookup = true
 					require.NoError(t, client.Tracker().Add(late))
 				}
 				return true, nil, apierrors.NewTimeoutError("create response lost", 0)
@@ -329,10 +344,8 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			}
 
 			require.NotNil(t, late)
-			if !tt.replacement {
-				require.NoError(t, r.ProcessTicket(ctx, waiting))
-				assert.NotContains(t, backend.markedProgress, waiting.ID, "the first NotFound cannot free the claim")
-			}
+			require.NoError(t, r.ProcessTicket(ctx, waiting))
+			assert.NotContains(t, backend.markedProgress, waiting.ID, "an unconfirmed create cannot free the claim")
 			require.NoError(t, store.Close())
 			store, err = taskrun.NewSQLiteStore(ctx, path, testLogger())
 			require.NoError(t, err)
@@ -340,18 +353,6 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, runs, 1)
 			missing := runs[0]
-			if tt.replacement {
-				require.True(t, missing.IsTerminal())
-				assert.Equal(t, taskrun.StateFailed, missing.State)
-				assert.Empty(t, missing.PendingJobName)
-				_, err := jobs.Get(ctx, late.Name, metav1.GetOptions{})
-				assert.True(t, apierrors.IsNotFound(err), "replacement job should be absent")
-				r = newReconciler()
-				require.True(t, r.restoreRunningJobs(ctx))
-				require.NoError(t, r.ProcessTicket(ctx, waiting))
-				assert.Equal(t, []string{story.ID, waiting.ID}, backend.markedProgress)
-				return
-			}
 			require.False(t, missing.IsTerminal())
 			assert.Equal(t, late.Name, missing.PendingJobName)
 			require.False(t, missing.JobCreateDeadline.IsZero())
@@ -362,7 +363,9 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			assert.NotContains(t, backend.markedProgress, waiting.ID, "a restart cannot free the unconfirmed claim")
 
 			if tt.appears {
-				require.NoError(t, client.Tracker().Add(late))
+				if !tt.replacement {
+					require.NoError(t, client.Tracker().Add(late))
+				}
 				require.True(t, r.tick(ctx, true))
 				tr, ok := r.GetTaskRun("1-1")
 				require.True(t, ok)

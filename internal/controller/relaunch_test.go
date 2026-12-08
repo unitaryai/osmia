@@ -367,11 +367,7 @@ func relaunchReconciler(tr *taskrun.TaskRun, k8s *fake.Clientset) *Reconciler {
 	}
 }
 
-// TestFailedRelaunchDeletesStoredJob checks that when a create call errors
-// after the API server stored the Job, as a timed-out call can, that Job is
-// deleted. The run never records it, so nothing else would stop it once the
-// run has failed.
-func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
+func TestRelaunchAdoptsJobAfterCreateTimeout(t *testing.T) {
 	tests := []struct {
 		name   string
 		launch func(r *Reconciler, tr *taskrun.TaskRun)
@@ -385,7 +381,7 @@ func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
 			k8s := fake.NewSimpleClientset()
 			k8s.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				require.NoError(t, k8s.Tracker().Add(action.(k8stesting.CreateAction).GetObject()))
-				return true, nil, errors.New("context deadline exceeded")
+				return true, nil, context.DeadlineExceeded
 			})
 			tr := retryingTaskRunWithFailedResult()
 			r := relaunchReconciler(tr, k8s)
@@ -394,8 +390,9 @@ func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
 
 			jobs, err := k8s.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
 			require.NoError(t, err)
-			assert.Empty(t, jobs.Items)
-			assert.Empty(t, tr.JobName)
+			require.Len(t, jobs.Items, 1)
+			assert.Equal(t, jobs.Items[0].Name, tr.JobName)
+			assert.Equal(t, taskrun.StateRunning, tr.State)
 		})
 	}
 }

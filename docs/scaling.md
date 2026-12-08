@@ -57,7 +57,7 @@ concurrency:
     custom_field: Use Case
 ```
 
-This requires the SQLite TaskRun store and competitive execution to be disabled.
+Keyed admission requires the SQLite TaskRun store, with competitive execution disabled.
 Osmia claims one story at a time for each field value. Polling admits ready stories
 in ready order after giving queued review follow-ups a chance to claim capacity.
 Osmia skips stories with an empty field and logs a warning once per story until

@@ -1176,3 +1176,72 @@ func TestShortcutKeyedPollRequiresAllTriggerQueries(t *testing.T) {
 		}
 	}
 }
+
+func TestShortcutBackend_MarkRunInProgress_KeepsMappedDestinationOnRetry(t *testing.T) {
+	var state atomic.Int64
+	state.Store(202)
+	var commentLookups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /stories/55":
+			_ = json.NewEncoder(w).Encode(scStory{ID: 55, WorkflowStateID: state.Load()})
+		case "PUT /stories/55":
+			var payload map[string]int64
+			if assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+				state.Store(payload["workflow_state_id"])
+			}
+		case "GET /stories/55/comments":
+			if commentLookups.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case "POST /stories/55/comments":
+			w.WriteHeader(http.StatusCreated)
+		case "GET /member":
+			_, _ = w.Write([]byte(`{"id":"osmia"}`))
+		default:
+			workflowsHandler(t, twoWorkflowFixture)(w, r)
+		}
+	}))
+	defer srv.Close()
+	b := NewShortcutBackend("tok", 0, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()),
+		WithWorkflowMappings([]WorkflowMapping{
+			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A"},
+			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B"},
+		}))
+	require.NoError(t, b.Init(t.Context()))
+
+	require.Error(t, b.MarkRunInProgress(t.Context(), "55", "run"))
+	require.EqualValues(t, 302, state.Load())
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "55", "run"))
+	assert.EqualValues(t, 302, state.Load())
+}
+
+func TestShortcutBackend_MemberLookupDoesNotBlockAnotherRequest(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	var lookups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/member" && lookups.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		_, _ = w.Write([]byte(`{"id":"osmia"}`))
+	}))
+	defer srv.Close()
+	b := NewShortcutBackend("tok", 200, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+	go func() { _, err := b.authenticatedMemberID(t.Context()); first <- err }()
+	<-entered
+	go func() { _, err := b.authenticatedMemberID(t.Context()); second <- err }()
+	select {
+	case err := <-second:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Error("a stalled member lookup blocked the next request")
+	}
+	close(release)
+	assert.NoError(t, <-first)
+}

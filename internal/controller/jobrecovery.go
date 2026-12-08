@@ -60,6 +60,7 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 	}
 
 	counts := r.adoptRunningJobs(ctx, runs, launching)
+	r.retryMissingJobReports(ctx, runs)
 
 	r.logger.InfoContext(ctx, "restored running jobs from persisted task runs",
 		"restored", counts.restored,
@@ -149,16 +150,15 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 			tr.JobName = ""
 		}
 		missingJob := tr.State == taskrun.StateRunning || jobName != ""
-		expireTicketClaim(tr)
+		saved := *tr
+		expireTicketClaim(&saved)
 		if missingJob {
-			tr.FailureReason = "job no longer exists"
+			r.recordMissingJob(ctx, &saved, jobName, "job no longer exists")
 		}
-		if err := r.taskRunStore.Save(ctx, tr); err != nil {
+		if err := r.taskRunStore.Save(ctx, &saved); err != nil {
 			return err
 		}
-		if missingJob {
-			r.reportMissingClaimJob(ctx, tr, jobName)
-		}
+		*tr = saved
 		return nil
 	}
 	if tr.TournamentID != "" {
@@ -211,8 +211,11 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 			expireTicketClaim(tr)
 			saved := *tr
 			r.mu.Unlock()
+			r.recordMissingJob(ctx, &saved, name, saved.FailureReason)
 			r.saveExpiredClaim(ctx, &saved)
-			r.reportMissingClaimJob(ctx, &saved, name)
+			if saved.PendingMissingJobReport {
+				r.recoverClaims.Store(true)
+			}
 		}
 		return
 	}
@@ -230,17 +233,73 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 	}
 }
 
-func (r *Reconciler) reportMissingClaimJob(ctx context.Context, tr *taskrun.TaskRun, jobName string) {
+func (r *Reconciler) recordMissingJob(ctx context.Context, tr *taskrun.TaskRun, jobName, reason string) {
+	tr.FailureReason = reason
+	tr.PendingMissingJobReport = tr.Claimed && tr.TournamentID == "" && r.hasTicketLifecycle(tr)
 	r.logger.WarnContext(ctx, "expired task run claim because its job was missing",
 		"task_run_id", tr.ID, "ticket_id", tr.TicketID, "job", jobName, "reason", tr.FailureReason)
-	if tr.TournamentID != "" || !r.hasTicketLifecycle(tr) {
+}
+
+func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun.TaskRun) {
+	if r.ticketing == nil {
 		return
 	}
-	ticketID := tr.TicketID
-	if tr.ParentTicketID != "" {
-		ticketID = tr.ParentTicketID
+	latest := make(map[string]*taskrun.TaskRun)
+	for _, tr := range runs {
+		if !tr.Claimed {
+			continue
+		}
+		ticketID := recoveryTicketID(tr)
+		prev := latest[ticketID]
+		if prev == nil || tr.CreatedAt.After(prev.CreatedAt) ||
+			(tr.CreatedAt.Equal(prev.CreatedAt) && tr.ID > prev.ID) {
+			latest[ticketID] = tr
+		}
 	}
-	r.markTicketFailed(ctx, ticketID, tr.FailureReason)
+	for _, tr := range runs {
+		if !tr.PendingMissingJobReport {
+			continue
+		}
+		ticketID := recoveryTicketID(tr)
+		// A newer claim owns any subsequent status changes for this story.
+		if latest[ticketID] == tr {
+			if err := r.reportMissingJob(ctx, ticketID, tr.FailureReason); err != nil {
+				r.logger.WarnContext(ctx, "will retry reporting missing job", "ticket_id", ticketID, "error", err)
+				r.recoverClaims.Store(true)
+				continue
+			}
+		}
+		saved := *tr
+		saved.PendingMissingJobReport = false
+		if err := r.taskRunStore.Save(ctx, &saved); err != nil {
+			r.logger.WarnContext(ctx, "will retry saving missing job report", "task_run_id", tr.ID, "error", err)
+			r.recoverClaims.Store(true)
+		}
+	}
+}
+
+func (r *Reconciler) reportMissingJob(ctx context.Context, ticketID, reason string) error {
+	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+	defer cancel()
+	err := r.ticketing.MarkFailed(ctx, ticketID, reason)
+	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
+		if fetcher, ok := r.ticketing.(ticketing.TicketFetcher); ok {
+			_, fetchErr := fetcher.FetchTicket(ctx, ticketID)
+			if errors.Is(fetchErr, ticketing.HTTPStatusError(http.StatusNotFound)) {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+	return err
+}
+
+func recoveryTicketID(tr *taskrun.TaskRun) string {
+	if tr.ParentTicketID != "" {
+		return tr.ParentTicketID
+	}
+	return tr.TicketID
 }
 
 func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
@@ -375,11 +434,9 @@ func (r *Reconciler) backfillConcurrencyKey(ctx context.Context, tr *taskrun.Tas
 	if !ok {
 		return nil
 	}
-	ticketID := tr.TicketID
-	if tr.ParentTicketID != "" {
-		ticketID = tr.ParentTicketID
-	}
-	ticket, err := fetcher.FetchTicket(ctx, ticketID)
+	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+	defer cancel()
+	ticket, err := fetcher.FetchTicket(ctx, recoveryTicketID(tr))
 	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
 		return nil
 	}

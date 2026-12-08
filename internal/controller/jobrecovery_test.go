@@ -969,6 +969,7 @@ func TestRecoveryDoesNotLockAdmissionDuringTicketCalls(t *testing.T) {
 func TestRecoveryReportsMissingRunningJobOnStory(t *testing.T) {
 	store := taskrun.NewMemoryStore()
 	tr := runningRun("tr-missing", "missing-1", "job-missing", time.Now())
+	tr.Claimed = true
 	require.NoError(t, store.Save(t.Context(), tr))
 	backend := newMockTicketing(nil)
 	var logs bytes.Buffer
@@ -1013,4 +1014,175 @@ func TestMissingUnconfirmedJobSavesOutsideRunLock(t *testing.T) {
 	saved, err := store.Get(t.Context(), tr.ID)
 	require.NoError(t, err)
 	assert.True(t, saved.IsTerminal())
+}
+
+func TestRecoveredPreStartApprovalKeepsPluginLabels(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	cfg := testConfig()
+	cfg.GuardRails.ApprovalGates = []string{"pre_start"}
+	eng := &capturingEngine{mockEngine: mockEngine{name: "claude-code"}}
+	restart := func() *Reconciler {
+		return NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithEngine(eng),
+			WithTicketing(newMockTicketing(nil)), WithK8sClient(fake.NewSimpleClientset()),
+			WithNamespace(recoveryNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)))
+	}
+	ticket := keyedStory("approval", "", time.Now())
+	ticket.Labels = []string{"osmia-plugins:build"}
+	require.NoError(t, restart().ProcessTicket(t.Context(), ticket))
+
+	r := restart()
+	require.True(t, r.restoreRunningJobs(t.Context()))
+	tr, ok := r.GetTaskRun(ticketIdempotencyKey(ticket.ID))
+	require.True(t, ok)
+	require.NoError(t, r.ResolveApproval(t.Context(), tr.ID, true, "reviewer"))
+
+	assert.Equal(t, ticket.Labels, eng.lastTask.Labels)
+}
+
+func TestTournamentSettlesUnusedClaims(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		name := "first candidate never launches"
+		if partial {
+			name = "only first candidate launches"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := testConfig()
+			cfg.Engines.Default = "claude-code"
+			cfg.Engines.FallbackEngines = []string{"aider", "codex"}
+			cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 3}
+			first, second, third := &mockEngine{name: "claude-code"}, &mockEngine{name: "aider"}, &mockEngine{name: "codex"}
+			buildErr := errors.New("spec unavailable")
+			if partial {
+				second.specErr, third.specErr = buildErr, buildErr
+			} else {
+				first.specErr = buildErr
+			}
+			store := taskrun.NewMemoryStore()
+			k8s := fake.NewSimpleClientset()
+			r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(k8s),
+				WithNamespace(recoveryNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)), WithTicketing(newMockTicketing(nil)),
+				WithEngine(first), WithEngine(second), WithEngine(third), WithTournamentCoordinator(tournament.NewCoordinator(testLogger())))
+			ticket := keyedStory("tournament", "", time.Now())
+			err := r.ProcessTicket(ctx, ticket)
+			if partial {
+				require.ErrorContains(t, err, "only 1 tournament candidates launched")
+			} else {
+				require.NoError(t, err)
+			}
+			runs, err := store.ListByTicketID(ctx, ticket.ID)
+			require.NoError(t, err)
+			for _, tr := range runs {
+				if tr.IdempotencyKey != ticketIdempotencyKey(ticket.ID) {
+					continue
+				}
+				if partial {
+					require.False(t, tr.IsTerminal())
+					require.True(t, r.tick(ctx, true))
+					jobs := k8s.BatchV1().Jobs(recoveryNamespace)
+					job, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+					require.NoError(t, err)
+					job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+					_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					require.True(t, r.tick(ctx, true))
+					tr, err = store.Get(ctx, tr.ID)
+					require.NoError(t, err)
+				}
+				require.True(t, tr.IsTerminal())
+				return
+			}
+			t.Fatal("first tournament candidate has no stored run")
+		})
+	}
+}
+
+func TestRecoverySettlesLegacyMissingJobWithoutFailingStory(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-legacy", "legacy", "missing", time.Now())
+	require.NoError(t, store.Save(t.Context(), tr))
+	backend := newMockTicketing(nil)
+	r := NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+
+	require.True(t, r.restoreRunningJobs(t.Context()))
+
+	saved, err := store.Get(t.Context(), tr.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.IsTerminal())
+	assert.Empty(t, backend.markedFailed)
+}
+
+type missingJobReportBackend struct {
+	*mockTicketing
+	err error
+}
+
+func (b *missingJobReportBackend) MarkFailed(ctx context.Context, id, reason string) error {
+	if b.err != nil {
+		return b.err
+	}
+	return b.mockTicketing.MarkFailed(ctx, id, reason)
+}
+
+func TestRecoveryRetriesMissingJobReportAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-missing", "missing", "gone", time.Now())
+	tr.Claimed = true
+	require.NoError(t, store.Save(ctx, tr))
+	backend := &missingJobReportBackend{mockTicketing: newMockTicketing(nil), err: errors.New("ticket backend unavailable")}
+	restart := func() *Reconciler {
+		return NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+			WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+	}
+	require.True(t, restart().restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.IsTerminal())
+	assert.Empty(t, backend.markedFailed)
+
+	backend.err = nil
+	r := restart()
+	require.True(t, r.restoreRunningJobs(ctx))
+	require.True(t, r.restoreRunningJobs(ctx))
+	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+}
+
+type recoveryKeyLookup struct {
+	*mockTicketing
+	fetch func(context.Context) error
+}
+
+func (b recoveryKeyLookup) FetchTicket(ctx context.Context, id string) (ticketing.Ticket, error) {
+	return keyedStory(id, "shared", time.Now()), b.fetch(ctx)
+}
+
+func TestRecoveryRetriesTimedOutKeyLookup(t *testing.T) {
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-live", "live", "agent-job", time.Now())
+	require.NoError(t, store.Save(t.Context(), tr))
+	cfg := testConfig()
+	cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	timeout := true
+	backend := recoveryKeyLookup{mockTicketing: newMockTicketing(nil), fetch: func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		assert.True(t, ok)
+		assert.WithinDuration(t, time.Now(), deadline, 15*time.Second)
+		if timeout {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}}
+	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(fake.NewSimpleClientset(agentJob(tr.JobName))), WithNamespace(recoveryNamespace))
+
+	assert.False(t, r.restoreRunningJobs(t.Context()))
+	_, adopted := r.GetTaskRun(tr.IdempotencyKey)
+	assert.False(t, adopted)
+	timeout = false
+	require.True(t, r.restoreRunningJobs(t.Context()))
+	saved, err := store.Get(t.Context(), tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "shared", saved.ConcurrencyKey)
 }

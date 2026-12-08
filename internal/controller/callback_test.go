@@ -518,3 +518,32 @@ func TestRunWaitsForCallbacksBeforeReturning(t *testing.T) {
 
 	assert.True(t, handler.finished.Load(), "Run returned before the callback delivery finished")
 }
+
+type callbackDeadlineStore struct {
+	*taskrun.MemoryStore
+	check func(context.Context)
+}
+
+func (s callbackDeadlineStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.Callback != nil && tr.Callback.Outcome == taskrun.CallbackDelivered {
+		s.check(ctx)
+	}
+	return s.MemoryStore.Save(ctx, tr)
+}
+
+func TestCallbackOutcomeSaveHasDeadline(t *testing.T) {
+	rcv := newCallbackReceiver(t, http.StatusNoContent)
+	tr := runningCallbackRun(rcv.url())
+	r := callbackReconciler(tr, finishedJob(batchv1.JobComplete, "", ""),
+		WithCallbackHandler(testCallbackHandler(callbackSecret)))
+	var deadline time.Time
+	r.taskRunStore = callbackDeadlineStore{MemoryStore: taskrun.NewMemoryStore(), check: func(ctx context.Context) {
+		deadline, _ = ctx.Deadline()
+	}}
+
+	tickAndWait(r)
+
+	rcv.onlyCallback()
+	require.False(t, deadline.IsZero(), "the outcome save must have a deadline")
+	assert.WithinDuration(t, time.Now(), deadline, 10*time.Second)
+}

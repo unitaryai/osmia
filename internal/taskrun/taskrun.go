@@ -107,6 +107,8 @@ type TaskRun struct {
 	PendingJobName string `json:"pending_job_name,omitempty"`
 	// PendingMarkInProgress records a ticket update still due after adopting a Job.
 	PendingMarkInProgress bool `json:"pending_mark_in_progress,omitempty"`
+	// PendingMissingJobReport records a failure update still due after releasing the claim.
+	PendingMissingJobReport bool `json:"pending_missing_job_report,omitempty"`
 	// JobCreateDeadline anchors the wait for an unconfirmed Job.
 	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
 	// WatchdogTerminationReason records why the current Job is being deleted.

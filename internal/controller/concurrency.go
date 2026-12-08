@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -91,6 +92,7 @@ func (r *Reconciler) newTicketRun(ticket ticketing.Ticket, idempotencyKey string
 	tr.ConcurrencyKey = key
 	tr.TicketTitle = ticket.Title
 	tr.TicketDescription = ticket.Description
+	tr.TicketLabels = slices.Clone(ticket.Labels)
 	tr.RepoURL = ticket.RepoURL
 	tagTaskRun(tr, usecase.NameTicketing)
 	r.applyContinuationConfig(tr)

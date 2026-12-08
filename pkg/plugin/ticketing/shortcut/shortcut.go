@@ -746,29 +746,29 @@ func findDoneStateInWorkflow(wf *scWorkflow) (int64, error) {
 	return 0, fmt.Errorf("no done-type state found in workflow %q", wf.Name)
 }
 
-// resolveInProgressStateName returns the in-progress state name to use for the
-// given story. It fetches the story to find its current workflow_state_id, then
-// matches that against the configured WorkflowMappings to pick the right
-// InProgressState. If no mapping matches (the story may have already moved), it
-// falls back to the first mapping's InProgressState with a warning. Returns an
-// empty string when no mappings have an InProgressState configured.
-func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string) (string, error) {
+// resolveInProgressStateName returns the destination for the current trigger
+// state and reports whether the story is already at a configured destination.
+func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string) (string, bool, error) {
 	if len(b.workflowMappings) == 0 {
-		return b.inProgressStateName, nil
+		return b.inProgressStateName, false, nil
 	}
 
-	// Fetch the story to determine its current trigger state.
-	body, err := b.doGet(ctx, fmt.Sprintf("%s/stories/%s", b.baseURL, ticketID))
+	story, err := b.fetchStory(ctx, ticketID)
 	if err != nil {
-		return "", fmt.Errorf("fetching story %s: %w", ticketID, err)
-	}
-	var story scStory
-	if err := json.Unmarshal(body, &story); err != nil {
-		return "", fmt.Errorf("decoding story %s: %w", ticketID, err)
+		return "", false, err
 	}
 
 	if index, ok := b.triggerMappingByStateID[story.WorkflowStateID]; ok {
-		return b.workflowMappings[index].InProgressState, nil
+		return b.workflowMappings[index].InProgressState, false, nil
+	}
+	for _, wf := range b.workflows {
+		for _, state := range wf.States {
+			if state.ID == story.WorkflowStateID && slices.ContainsFunc(b.workflowMappings, func(mapping WorkflowMapping) bool {
+				return strings.EqualFold(mapping.InProgressState, state.Name)
+			}) {
+				return state.Name, true, nil
+			}
+		}
 	}
 
 	// No exact match — the story may have already advanced. Fall back to the
@@ -779,7 +779,7 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 		slog.Int64("current_state_id", story.WorkflowStateID),
 		slog.String("fallback_in_progress_state", fallback),
 	)
-	return fallback, nil
+	return fallback, false, nil
 }
 
 // MarkInProgress signals that Osmia has started working on the story. It
@@ -844,9 +844,10 @@ func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRu
 
 func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, error) {
 	b.tokenMemberMu.Lock()
-	defer b.tokenMemberMu.Unlock()
-	if b.tokenMemberID != "" {
-		return b.tokenMemberID, nil
+	memberID := b.tokenMemberID
+	b.tokenMemberMu.Unlock()
+	if memberID != "" {
+		return memberID, nil
 	}
 	body, err := b.doGet(ctx, b.baseURL+"/member")
 	if err != nil {
@@ -859,15 +860,22 @@ func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, er
 	if member.ID == "" {
 		return "", errors.New("authenticated shortcut member has no id")
 	}
-	b.tokenMemberID = member.ID
+	b.tokenMemberMu.Lock()
+	defer b.tokenMemberMu.Unlock()
+	if b.tokenMemberID == "" {
+		b.tokenMemberID = member.ID
+	}
 	return b.tokenMemberID, nil
 }
 
 func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string) error {
 	// Determine which in-progress state name to use for this story.
-	inProgressStateName, err := b.resolveInProgressStateName(ctx, ticketID)
+	inProgressStateName, alreadyMoved, err := b.resolveInProgressStateName(ctx, ticketID)
 	if err != nil {
 		return fmt.Errorf("resolving in-progress state for story %s: %w", ticketID, err)
+	}
+	if alreadyMoved {
+		return nil
 	}
 
 	if inProgressStateName == "" {

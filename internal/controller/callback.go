@@ -276,7 +276,9 @@ func (r *Reconciler) recordCallbackOutcome(ctx context.Context, claim callbackCl
 	r.mu.Unlock()
 
 	claim.snapshot.Callback = record
-	_ = r.saveTerminalRun(context.WithoutCancel(ctx), &claim.snapshot)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = r.saveTerminalRun(saveCtx, &claim.snapshot)
 	metrics.CallbackDeliveriesTotal.WithLabelValues(string(outcome)).Inc()
 	r.logCallbackOutcome(ctx, claim, record)
 }

@@ -13,6 +13,7 @@ package osmia.v1;
 option go_package = "github.com/unitaryai/osmia/proto/v1;v1";
 
 import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
 
 // HandshakeRequest is sent by the controller to initiate version negotiation
 // with a plugin. Every plugin service includes a Handshake RPC that uses
@@ -71,6 +72,12 @@ message Ticket {
   // system. Useful for plugins that need access to backend-specific fields
   // not captured by the common schema.
   google.protobuf.Struct raw = 8;
+
+  // custom_fields contains backend custom field values by name.
+  map<string, string> custom_fields = 9;
+
+  // ready_at is when the ticket became ready for admission, if known.
+  google.protobuf.Timestamp ready_at = 10;
 }
 
 // TaskResult is the structured outcome of an agent execution, written to

@@ -840,9 +840,7 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		r.config.CompetitiveExecution.Enabled &&
 		r.config.CompetitiveExecution.DefaultCandidates >= 2 &&
 		len(r.engines) >= 2 {
-		err := r.launchTournament(ctx, ticket, tr)
-		releaseClaim = err != nil
-		return err
+		return r.launchTournament(ctx, ticket, tr)
 	}
 
 	// Check pre-start approval gate: if configured, hold the TaskRun in
@@ -3864,6 +3862,9 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	}
 
 	if len(candidateTaskRunIDs) < 2 {
+		if len(candidateTaskRunIDs) == 1 {
+			r.recoverClaims.Store(true)
+		}
 		return fmt.Errorf("only %d tournament candidates launched (need at least 2)", len(candidateTaskRunIDs))
 	}
 
@@ -3876,6 +3877,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 		MaxConcurrentTournaments:  cfg.MaxConcurrentTournaments,
 	}
 	if _, err := r.tournamentCoordinator.StartTournament(ctx, tournamentID, ticket.ID, candidateTaskRunIDs, tournamentCfg); err != nil {
+		r.recoverClaims.Store(true)
 		return fmt.Errorf("starting tournament: %w", err)
 	}
 

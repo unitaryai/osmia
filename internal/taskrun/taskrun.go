@@ -15,6 +15,8 @@ type State string
 const (
 	// StateQueued indicates the task is waiting to be executed.
 	StateQueued State = "Queued"
+	// StateReserved indicates that shadow intake has reserved the task before launch.
+	StateReserved State = "Reserved"
 	// StateRunning indicates the task is actively being executed.
 	StateRunning State = "Running"
 	// StateNeedsHuman indicates the task requires human intervention.
@@ -31,7 +33,8 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman},
+	StateQueued:     {StateRunning, StateNeedsHuman, StateReserved, StateFailed},
+	StateReserved:   {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
 	StateNeedsHuman: {StateRunning, StateFailed},
 	StateFailed:     {StateRetrying},
@@ -89,6 +92,7 @@ type TaskRun struct {
 	ID             string   `json:"id"`
 	IdempotencyKey string   `json:"idempotency_key"`
 	TicketID       string   `json:"ticket_id"`
+	Shadow         bool     `json:"shadow,omitempty"`
 	Engine         string   `json:"engine"`
 	CurrentEngine  string   `json:"current_engine"`
 	EngineAttempts []string `json:"engine_attempts,omitempty"`
@@ -105,6 +109,8 @@ type TaskRun struct {
 	ResultEngine string `json:"result_engine,omitempty"`
 	// MergeRequestEngines retains the first reporter for each MR across attempts.
 	MergeRequestEngines map[string]string `json:"merge_request_engines,omitempty"`
+	// PendingJobName identifies the replacement Job while the run is Retrying.
+	PendingJobName string `json:"pending_job_name,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,
@@ -182,7 +188,7 @@ type TaskRun struct {
 	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
 	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
 
-	// TicketTitle, TicketDescription, RepoURL and TicketLabels record the
+	// TicketTitle, TicketURL, TicketDescription, RepoURL and TicketLabels record the
 	// ticket this run was launched for. The review poller needs them to
 	// follow up on the PR/MR the run opens, and retries, engine fallbacks and
 	// continuations give them to the engine again. The only other copy is the
@@ -190,6 +196,7 @@ type TaskRun struct {
 	// Persisting them here lets both carry on after a restart. TaskRuns
 	// persisted before TicketLabels existed load with no labels.
 	TicketTitle       string   `json:"ticket_title,omitempty"`
+	TicketURL         string   `json:"ticket_url,omitempty"`
 	TicketDescription string   `json:"ticket_description,omitempty"`
 	RepoURL           string   `json:"repo_url,omitempty"`
 	TicketLabels      []string `json:"ticket_labels,omitempty"`
@@ -282,6 +289,10 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 // Transition attempts to move the TaskRun to the given target state.
 // It returns an error if the transition is not valid.
 func (tr *TaskRun) Transition(target State) error {
+	if tr.State == StateNeedsHuman && target == StateSucceeded && tr.ApprovalGateType == "pre_merge" {
+		tr.State, tr.UpdatedAt = target, time.Now()
+		return nil
+	}
 	allowed, ok := validTransitions[tr.State]
 	if !ok {
 		return fmt.Errorf("no transitions defined from state %q", tr.State)

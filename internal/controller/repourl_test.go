@@ -137,8 +137,32 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 			wantJobs:  1,
 		},
 		{
+			name:      "SCP-style repository launches the job",
+			slackURL:  "git@github.com:org/repo",
+			wantState: taskrun.StateRunning,
+			wantJobs:  1,
+		},
+		{
+			name:      "SSH repository launches the job",
+			slackURL:  "ssh://git@github.com/org/repo",
+			wantState: taskrun.StateRunning,
+			wantJobs:  1,
+		},
+		{
 			name:      "repository outside the allowed list is rejected",
 			slackURL:  "https://github.com/other/repo",
+			wantState: taskrun.StateFailed,
+			wantJobs:  0,
+		},
+		{
+			name:      "userinfo is refused even if the URL matches the allow-list",
+			slackURL:  "https://example-user@github.com/org/repo",
+			wantState: taskrun.StateFailed,
+			wantJobs:  0,
+		},
+		{
+			name:      "userinfo in a scheme-relative URL is refused",
+			slackURL:  "//example-user@github.com/org/repo",
 			wantState: taskrun.StateFailed,
 			wantJobs:  0,
 		},
@@ -147,7 +171,13 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testConfig()
-			cfg.GuardRails.AllowedRepos = []string{"https://github.com/org/*"}
+			cfg.GuardRails.AllowedRepos = []string{
+				"//example-user@github.com/org/*",
+				"git@github.com:org/*",
+				"https://example-user@github.com/org/*",
+				"https://github.com/org/*",
+				"ssh://git@github.com/org/*",
+			}
 			k8s := fake.NewSimpleClientset()
 			tb := newMockTicketing(nil)
 			store := taskrun.NewMemoryStore()
@@ -160,7 +190,7 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 
 			r := &Reconciler{
 				config:        cfg,
-				logger:        testLogger(),
+				logger:        slog.New(slog.DiscardHandler),
 				k8sClient:     k8s,
 				ticketing:     tb,
 				engines:       map[string]engine.ExecutionEngine{"claude-code": &mockEngine{name: "claude-code"}},
@@ -182,14 +212,48 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 			require.NoError(t, err)
 			assert.Len(t, jobs.Items, tt.wantJobs)
 
+			saved, err := store.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantState, saved.State)
+			if tt.wantState == taskrun.StateRunning {
+				assert.True(t, saved.RepoURL == tt.slackURL, "TaskRun must retain the repository address")
+			}
 			if tt.wantState == taskrun.StateFailed {
 				assert.True(t, tr.IsTerminal(), "a rejected repository must not be retried")
 				assert.Zero(t, r.activeJobCount(), "a rejected repository must not hold a concurrency slot")
 				assert.Contains(t, tb.markedFailed, "TICKET-SLACK")
-				saved, err := store.Get(ctx, tr.ID)
-				require.NoError(t, err)
-				assert.Equal(t, taskrun.StateFailed, saved.State)
+				assert.True(t, saved.RepoURL == "", "refused repository URL must not be stored")
 			}
+		})
+	}
+}
+
+func TestRepoURLAndApprovalTimeoutsReportFailureOnce(t *testing.T) {
+	for _, name := range []string{"poller first", "watchdog first"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			ticket := ticketing.Ticket{ID: "TICKET-1"}
+			tr := taskrun.New("tr-1", "key-1", ticket.ID, "claude-code")
+			require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+			tr.ApprovalGateType = "missing_repo_url"
+
+			tb := newMockTicketing(nil)
+			notifier := &spyNotifier{}
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTicketing(tb), WithNotifier(notifier), WithRepoURLPoller(stubRepoURLPoller{}))
+			r.taskRuns["key-1"] = tr
+
+			if name == "watchdog first" {
+				r.failUnansweredApproval(ctx, tr, "timed out")
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+			} else {
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+				r.failUnansweredApproval(ctx, tr, "timed out")
+			}
+
+			assert.True(t, tr.IsTerminal())
+			assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
+			assert.Len(t, notifier.messages, 1)
 		})
 	}
 }

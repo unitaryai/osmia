@@ -42,8 +42,8 @@ const cachedTicketURL = "https://tickets.example.com/TICKET-1"
 // TestRelaunchGivesEngineTheTicket checks that every path which starts
 // another attempt of a run hands the engine the ticket's title, description,
 // repository and labels, with the run's execution mode and checkout ref.
-// With a ticket cache entry they come from the cache; after a restart has
-// emptied the cache they come from what was recorded on the run at launch.
+// The repository stays as recorded at launch. Other ticket fields come from
+// the cache when present, or from the run after a restart.
 // Without a repository a read_only run cannot build its execution spec, and
 // without a description or repository a clone_push_mr run is treated as an
 // api_read one.
@@ -113,7 +113,9 @@ func TestRelaunchGivesEngineTheTicket(t *testing.T) {
 					path.launch(r, tr)
 
 					require.NotEmpty(t, tr.JobName, "the new Job was not launched")
-					assertTaskHasTicket(t, eng.lastTask, cache.want)
+					want := cache.want
+					want.repoURL = recordedDetails.repoURL
+					assertTaskHasTicket(t, eng.lastTask, want)
 					assert.Equal(t, cache.wantTicketURL, eng.lastTask.TicketURL)
 					assert.Equal(t, execution.mode, eng.lastTask.ExecutionMode)
 					assert.Equal(t, execution.ref, eng.lastTask.CheckoutRef)
@@ -157,6 +159,34 @@ func TestRecordTaskOnRunRecordsLabels(t *testing.T) {
 	labels[0] = "changed"
 
 	assert.Equal(t, []string{"osmia", "review"}, tr.TicketLabels)
+}
+
+func TestTaskForShadowRunUsesItsOwnTicket(t *testing.T) {
+	tr := taskrun.New("tr-shadow", "shadow-key", "TICKET-1", "claude-code")
+	tr.Shadow = true
+	recordTaskOnRun(tr, engine.Task{
+		Title:         recordedDetails.title,
+		RepoURL:       recordedDetails.repoURL,
+		TicketURL:     cachedTicketURL,
+		ExecutionMode: engine.ModeReadOnly,
+		CheckoutRef:   readOnlyRef,
+	})
+	tr.CallbackURL = "https://callbacks.example.com/results"
+	r := NewReconciler(testConfig(), testLogger())
+	r.ticketCache[tr.TicketID] = ticketing.Ticket{Title: "Live ticket"}
+	r.ticketCache[ticketCacheKey(tr)] = ticketing.Ticket{Title: cachedDetails.title}
+
+	assert.Equal(t, cachedDetails.title, r.taskForRun(tr).Title)
+	delete(r.ticketCache, ticketCacheKey(tr))
+
+	task := r.taskForRun(tr)
+	assert.True(t, task.Shadow)
+	assert.Empty(t, task.CallbackURL)
+	assert.Equal(t, recordedDetails.title, task.Title)
+	assert.Equal(t, recordedDetails.repoURL, task.RepoURL)
+	assert.Equal(t, cachedTicketURL, task.TicketURL)
+	assert.Equal(t, engine.ModeReadOnly, task.ExecutionMode)
+	assert.Equal(t, readOnlyRef, task.CheckoutRef)
 }
 
 // recordTicketOnRun records ticket on tr as a launch with the given mode and

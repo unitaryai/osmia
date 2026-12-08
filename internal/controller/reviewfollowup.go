@@ -64,7 +64,7 @@ func (r *Reconciler) bindReviewOrigin(ctx context.Context, req *reviewpoller.Fol
 	var tracked bool
 	var recordedBranch string
 	for _, tr := range runs {
-		if tr.ReviewPRURL != "" || !r.hasTicketLifecycle(tr) {
+		if tr.Shadow || tr.ReviewPRURL != "" || !r.hasTicketLifecycle(tr) {
 			continue
 		}
 		matchesResult := validatedMergeRequestURL(tr.Result) == req.PRURL
@@ -283,10 +283,15 @@ func mountReviewComments(job *batchv1.Job, req reviewpoller.FollowUpRequest) {
 	const (
 		annotation = "osmia.io/review-comments"
 		filename   = "review-comments.txt"
-		volumeName = "review-comments"
 	)
 
 	template := &job.Spec.Template
+	volumeName := "review-comments"
+	for suffix := 1; slices.ContainsFunc(template.Spec.Volumes, func(volume corev1.Volume) bool {
+		return volume.Name == volumeName
+	}); suffix++ {
+		volumeName = fmt.Sprintf("review-comments-%d", suffix)
+	}
 	if template.Annotations == nil {
 		template.Annotations = make(map[string]string)
 	}

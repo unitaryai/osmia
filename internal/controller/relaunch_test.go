@@ -3,19 +3,98 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/unitaryai/osmia/internal/callback"
+	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+func TestRelaunchRecoversJobCreatedBeforeRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		fallback []string
+	}{
+		{name: "retry"},
+		{name: "fallback", fallback: []string{"aider"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			cfg := testConfig()
+			cfg.Engines.Default = "codex"
+			cfg.Engines.FallbackEngines = tt.fallback
+			client := fake.NewSimpleClientset()
+			jobs := client.BatchV1().Jobs(recoveryNamespace)
+			store := &relaunchInterruptStore{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+			backend := newMockTicketing(nil)
+			newReconciler := func() *Reconciler {
+				return NewReconciler(cfg, testLogger(),
+					WithEngine(&mockEngine{name: "codex"}),
+					WithEngine(&mockEngine{name: "aider"}),
+					WithTaskRunStore(store),
+					WithTicketing(backend),
+					WithK8sClient(client),
+					WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)),
+					WithNamespace(recoveryNamespace),
+				)
+			}
+
+			first := newReconciler()
+			ticket := ticketing.Ticket{ID: "TICKET-1", Title: "Fix a bug", RepoURL: "https://github.com/org/repo"}
+			require.NoError(t, first.ProcessTicket(ctx, ticket))
+			tr, ok := first.GetTaskRun("TICKET-1-1")
+			require.True(t, ok)
+			original, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+			require.NoError(t, err)
+			original.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+				return false, nil, nil
+			})
+			store.interruptRunningSave = true
+			require.NoError(t, first.reconcileOnce(ctx))
+
+			runThroughRecovery(t, newReconciler())
+
+			assert.Equal(t, []string{ticket.ID}, backend.markedComplete)
+			assert.Empty(t, backend.markedFailed)
+			allJobs, err := jobs.List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Len(t, allJobs.Items, 2)
+		})
+	}
+}
+
+type relaunchInterruptStore struct {
+	*snapshotStore
+	interruptRunningSave bool
+}
+
+func (s *relaunchInterruptStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if s.interruptRunningSave && tr.State == taskrun.StateRunning {
+		s.interruptRunningSave = false
+		return context.Canceled
+	}
+	return s.snapshotStore.Save(ctx, tr)
+}
 
 // TestRelaunchClearsPreviousResult checks that each way of starting a new
 // Job for a task run drops the result of the attempt it replaces. A kept
@@ -168,6 +247,91 @@ func TestHandleJobFailedFailsRunWhenRetryCannotStart(t *testing.T) {
 	assert.True(t, tr.IsTerminal(), "a run whose retry never started must not block new triggers")
 }
 
+func TestFailedRunReportsFailureOnlyAfterSave(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		retries  int
+		fallback []string
+	}{
+		{name: "terminal failure"},
+		{name: "retry cannot start", retries: 1},
+		{name: "fallback cannot start", fallback: []string{"claude-code", "codex"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			receiver := newCallbackReceiver(t, http.StatusNoContent)
+			tr := runningRun("tr-1", "key-1", "job-1", time.Now())
+			tr.CallbackURL = receiver.url()
+			tr.CurrentEngine = "claude-code"
+			tr.EngineAttempts = []string{tr.CurrentEngine}
+			tr.MaxRetries = tt.retries
+			job := agentJob(tr.JobName)
+			job.Status.Conditions = []batchv1.JobCondition{{
+				Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+				Reason: batchv1.JobReasonDeadlineExceeded, Message: "job hit its deadline",
+			}}
+			client := fake.NewSimpleClientset(job)
+			client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("api server unavailable")
+			})
+			store := &failedRunSaveInterrupt{snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}}
+			require.NoError(t, store.Save(ctx, tr))
+			backend := newMockTicketing(nil)
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store), WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(backend),
+				WithEngine(&mockEngine{name: "claude-code"}), WithEngine(&mockEngine{name: "codex"}),
+				WithJobBuilder(&mockJobBuilder{}), WithCallbackHandler(testCallbackHandler(callbackSecret)),
+			)
+			r.trackRun(tr.IdempotencyKey, tr)
+			r.engineChains[tr.IdempotencyKey] = tt.fallback
+
+			tickAndWait(r)
+
+			assert.Empty(t, backend.markedFailed, "the failed save must suppress the ticket update")
+			require.Empty(t, receiver.received(), "the failed save must suppress the callback")
+			lookupFailed := false
+			client.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if lookupFailed {
+					return false, nil, nil
+				}
+				lookupFailed = true
+				return true, nil, errors.New("api server unavailable")
+			})
+			restarted := NewReconciler(testConfig(), testLogger(),
+				WithTaskRunStore(store), WithK8sClient(client), WithNamespace(recoveryNamespace), WithTicketing(backend),
+				WithCallbackHandler(testCallbackHandler(callbackSecret)),
+			)
+			require.False(t, restarted.tick(ctx, false))
+			require.True(t, restarted.tick(ctx, false))
+			restarted.waitForCallbacks()
+			tickAndWait(restarted)
+			require.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+			require.Len(t, backend.failReasons, 1)
+			result := receiver.onlyCallback().payload
+			assert.Equal(t, tr.ID, result.TaskRunID)
+			assert.Equal(t, backend.failReasons[0], result.Reason)
+			if tt.retries == 0 && len(tt.fallback) == 0 {
+				assert.Equal(t, callback.StatusTimedOut, result.Status)
+			} else {
+				assert.Equal(t, callback.StatusFailed, result.Status)
+			}
+		})
+	}
+}
+
+type failedRunSaveInterrupt struct {
+	*snapshotStore
+	interrupted bool
+}
+
+func (s *failedRunSaveInterrupt) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.State == taskrun.StateFailed && !s.interrupted {
+		s.interrupted = true
+		return errors.New("store unavailable")
+	}
+	return s.snapshotStore.Save(ctx, tr)
+}
+
 // TestHandleJobCompleteSavesPriorMergeRequest checks that a run which
 // succeeds without reporting a merge request is saved with the one an
 // earlier attempt opened. The review poller reads it from the store after a
@@ -302,6 +466,31 @@ func TestFailedRelaunchDeletesStoredJob(t *testing.T) {
 			require.NoError(t, err)
 			assert.Empty(t, jobs.Items)
 			assert.Empty(t, tr.JobName)
+		})
+	}
+}
+
+func TestRelaunchUsesTaskRunRepository(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name   string
+		launch func(*Reconciler, *taskrun.TaskRun)
+	}{
+		{"retry", func(r *Reconciler, tr *taskrun.TaskRun) { r.launchRetryJob(ctx, tr, "") }},
+		{"continuation", func(r *Reconciler, tr *taskrun.TaskRun) { r.launchContinuationJob(ctx, tr) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := retryingTaskRunWithFailedResult()
+			tr.RepoURL = "https://gitlab.com/group/original"
+			r := relaunchReconciler(tr, fake.NewSimpleClientset())
+			r.ticketCache[tr.TicketID] = ticketing.Ticket{ID: tr.TicketID, RepoURL: "https://gitlab.com/group/other"}
+			eng := &capturingEngine{mockEngine: mockEngine{name: tr.CurrentEngine}}
+			r.engines[tr.CurrentEngine] = eng
+
+			tt.launch(r, tr)
+
+			require.NotEmpty(t, tr.JobName)
+			assert.Equal(t, tr.RepoURL, eng.lastTask.RepoURL)
 		})
 	}
 }

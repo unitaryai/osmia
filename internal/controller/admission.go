@@ -13,23 +13,27 @@ import (
 // AdmitTicket processes ticket if the controller may start new work, and
 // is how both polled tickets and tickets delivered by webhook are launched.
 // It refuses with an error wrapping webhook.ErrTicketsNotReady until the
-// Jobs a previous process left running have been adopted, and with one
-// wrapping webhook.ErrTicketsAtCapacity when the concurrent job limit is
-// reached. A ticket whose run is still in progress is accepted without
-// calling ProcessTicket, even at the limit, since it launches nothing.
+// Jobs a previous process left running have been adopted and shadow recovery
+// has finished, and with one wrapping webhook.ErrTicketsAtCapacity when the
+// concurrent job limit is reached. A ticket whose run is still in progress
+// is accepted without launching anything, even at the limit.
 //
-// The checks and the launch happen under admissionMu, which review task
-// submissions hold too, so neither path can take a slot between the other's
-// check and its launch. Any other error is ProcessTicket's.
+// Tickets, incidents and review tasks hold admissionMu across the checks
+// and launch so they share one concurrent job limit.
 func (r *Reconciler) AdmitTicket(ctx context.Context, ticket ticketing.Ticket) error {
+	return r.admitTicket(ctx, r.ticketProvider(), ticket)
+}
+
+// AdmitWebhookTicket admits a ticket using the authenticated source as its provider.
+func (r *Reconciler) AdmitWebhookTicket(ctx context.Context, provider string, ticket ticketing.Ticket) error {
+	return r.admitTicket(ctx, provider, ticket)
+}
+
+func (r *Reconciler) admitTicket(ctx context.Context, provider string, ticket ticketing.Ticket) error {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
 
-	inProgress, err := r.checkAdmission(ticketIdempotencyKey(ticket.ID))
-	if err != nil || inProgress {
-		return err
-	}
-	return r.ProcessTicket(ctx, ticket)
+	return r.processTicket(ctx, provider, ticket, r.checkAdmission)
 }
 
 // AdmitIncidentEvent processes an incident.io event if the controller may
@@ -37,9 +41,7 @@ func (r *Reconciler) AdmitTicket(ctx context.Context, ticket ticketing.Ticket) e
 // are launched. It refuses like AdmitTicket, with errors wrapping
 // webhook.ErrTicketsNotReady or webhook.ErrTicketsAtCapacity, and accepts
 // an event whose run is still in progress without calling
-// ProcessIncidentEvent, even at the limit. It holds admissionMu like AdmitTicket, so
-// incidents, tickets and review tasks share one limit. Any other error is
-// ProcessIncidentEvent's.
+// ProcessIncidentEvent, even at the limit. Any other error is ProcessIncidentEvent's.
 func (r *Reconciler) AdmitIncidentEvent(ctx context.Context, evt webhook.IncidentEvent) error {
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
@@ -57,15 +59,16 @@ func (r *Reconciler) AdmitIncidentEvent(ctx context.Context, evt webhook.Inciden
 // rather than hand it to a second, state-dependent launch decision. If the
 // run ended between this check and that decision, the work would be
 // launched again without the recovery and capacity checks below.
-// Otherwise the work is refused until running jobs are recovered and while
-// the concurrent job limit is reached. The caller must hold admissionMu.
+// Otherwise the work is refused during job recovery or at capacity.
+// The caller must hold admissionMu.
 func (r *Reconciler) checkAdmission(idempotencyKey string) (inProgress bool, err error) {
 	if r.runInProgress(idempotencyKey) {
 		r.logger.Info("run already in progress, accepted without launching",
 			"idempotency_key", idempotencyKey)
 		return true, nil
 	}
-	if !r.jobsRecovered.Load() {
+	// Recovery marks jobs unrecovered before clearing the pending flag.
+	if r.shadowRecoveryPending.Load() || !r.jobsRecovered.Load() {
 		return false, webhook.ErrTicketsNotReady
 	}
 	if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); active >= limit {
@@ -80,20 +83,22 @@ func (r *Reconciler) checkAdmission(idempotencyKey string) (inProgress bool, err
 // fails for any other reason is logged and the rest are still admitted.
 func (r *Reconciler) admitPolledTickets(ctx context.Context, tickets []ticketing.Ticket) {
 	for _, ticket := range tickets {
-		err := r.AdmitTicket(ctx, ticket)
-		if errors.Is(err, webhook.ErrTicketsAtCapacity) || errors.Is(err, webhook.ErrTicketsNotReady) {
-			r.logger.InfoContext(ctx, "leaving remaining tickets for a later poll",
-				"reason", err.Error(),
-			)
+		if !r.admitPolledTicket(ctx, ticket) {
 			return
 		}
-		if err != nil {
-			r.logger.ErrorContext(ctx, "failed to process ticket",
-				"ticket_id", ticket.ID,
-				"error", err,
-			)
-		}
 	}
+}
+
+func (r *Reconciler) admitPolledTicket(ctx context.Context, ticket ticketing.Ticket) bool {
+	err := r.AdmitTicket(ctx, ticket)
+	if errors.Is(err, webhook.ErrTicketsAtCapacity) || errors.Is(err, webhook.ErrTicketsNotReady) {
+		r.logger.InfoContext(ctx, "leaving remaining tickets for a later poll", "reason", err.Error())
+		return false
+	}
+	if err != nil {
+		r.logger.ErrorContext(ctx, "failed to process ticket", "ticket_id", ticket.ID, "error", err)
+	}
+	return true
 }
 
 // admitFollowUps launches review follow-ups, after any held back by an

@@ -27,12 +27,69 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"unknown merged key", validCommand + "    <<: {secret_env: {TOOL_CONFIG: tool-auth}}\n", `engines.command: unknown key "secret_env"`},
 		{"missing secret name", validCommand + "    secret_key_refs: {TOOL_TOKEN: {key: token}}\n", "secret_key_refs.TOOL_TOKEN.secret_name is required"},
 		{"missing secret key", validCommand + "    secret_key_refs: {TOOL_TOKEN: {secret_name: tool-auth}}\n", "secret_key_refs.TOOL_TOKEN.key is required"},
+		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n", "shadow_command"},
+		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
+		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
+		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_SHADOW"},
+		{"literal follow-up flag override", validCommand + "    env: {OSMIA_FOLLOW_UP: override}\n", "env.OSMIA_FOLLOW_UP"},
+		{"secret follow-up head override", validCommand + "    secret_key_refs: {OSMIA_HEAD_SHA: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_HEAD_SHA"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
 			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
 			_, err := Load(path)
 			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
+func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
+	const commandConfig = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
+	const sidecar = "    sidecars:\n      - name: session\n"
+	const validSidecar = sidecar + "        run_as_user: 10001\n"
+
+	for _, tt := range []struct{ name, backend, extra string }{
+		{"unknown sidecar volume", "job", validSidecar + "        volume_mounts: [{name: missing, mount_path: /run/session}]\n"},
+		{"root sidecar", "job", sidecar + "        run_as_user: 0\n"},
+		{"duplicate sidecar name", "job", validSidecar + "      - {name: session, run_as_user: 10002}\n"},
+		{"whole Secret import", "job", validSidecar + "        secret_env: {SESSION_CONFIG: session-config}\n"},
+		{"PVC volume", "job", "    volumes: [{name: data, mount_path: /data, pvc_name: data-claim}]\n"},
+		{"volume subpath", "job", "    volumes: [{name: data, mount_path: /data, sub_path: folder}]\n"},
+		{"local sidecars", "local", validSidecar},
+		{"sandbox ConfigMap", "sandbox", "    volumes: [{name: config, mount_path: /config, configmap_name: config}]\n"},
+		{"sandbox unmounted volume", "sandbox", "    volumes: [{name: data}]\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			yaml := "execution:\n  backend: " + tt.backend + "\n" + commandConfig + tt.extra
+			require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+			_, err := Load(path)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoadRejectsInvalidRepositorySecrets(t *testing.T) {
+	const commandConfig = "  command:\n    image: tool:v1\n    command: [tool]\n"
+	const repositorySecrets = "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth}\n"
+	const repositoryRef = "    secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"
+	const sidecar = "    sidecars:\n      - name: session\n        run_as_user: 10001\n"
+
+	for _, tt := range []struct{ name, yaml string }{
+		{"missing map", commandConfig + repositoryRef},
+		{"conflicting ref", commandConfig + repositorySecrets + "    secret_key_refs: {TOKEN: {per_repository: true, secret_name: tool-auth, key: token}}\n"},
+		{"missing sidecar plain ref name", commandConfig + sidecar + "        secret_key_refs: {TOKEN: {key: token}}\n"},
+		{"invalid secret name", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': Invalid_Name}\n"},
+		{"key with userinfo", commandConfig + "    repository_secrets: {'https://user@gitlab.example.com/group/repo': repo-auth}\n"},
+		{"normalised duplicate", commandConfig + "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth, 'https://GITLAB.EXAMPLE.COM/group/repo.git/': other-auth}\n"},
+		{"other engine ref", "  codex:\n" + repositoryRef},
+		{"other engine sidecar ref", "  claude-code:\n" + sidecar + "        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte("engines:\n"+tt.yaml), 0o600))
+			_, err := Load(path)
+			require.Error(t, err)
 		})
 	}
 }
@@ -66,6 +123,63 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestLoadCommandReviewResponseWithShadowAndSidecars(t *testing.T) {
+	const yaml = `shadow: true
+taskrun_store:
+  backend: sqlite
+review_response:
+  enabled: true
+engines:
+  default: command
+  command:
+    image: tool:v1
+    command: [tool, apply]
+    shadow_command: [tool, check]
+    sidecars:
+      - name: session
+        run_as_user: 10001
+`
+	path := filepath.Join(t.TempDir(), "osmia.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.True(t, cfg.Shadow)
+	require.True(t, cfg.ReviewResponse.Enabled)
+	require.Equal(t, []string{"tool", "check"}, cfg.Engines.Command.ShadowCommand)
+	require.Len(t, cfg.Engines.Command.Sidecars, 1)
+	require.Equal(t, "session", cfg.Engines.Command.Sidecars[0].Name)
+}
+
+func TestLoadRejectsCompetitiveExecutionWithRepositorySecretRefs(t *testing.T) {
+	const base = `competitive_execution:
+  enabled: true
+engines:
+  command:
+    image: tool:v1
+    command: [tool]
+    repository_secrets:
+      https://gitlab.example.com/group/repo: repo-auth
+`
+	for _, tt := range []struct {
+		name, refs string
+	}{
+		{"main container", "    secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"},
+		{"sidecar", "    sidecars:\n      - name: session\n        run_as_user: 10001\n        secret_key_refs: {TOKEN: {per_repository: true, key: token}}\n"},
+		{"fixed reference", "    secret_key_refs: {TOKEN: {secret_name: tool-auth, key: token}}\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(base+tt.refs), 0o600))
+			_, err := Load(path)
+			if tt.name == "fixed reference" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
 		})
 	}
 }

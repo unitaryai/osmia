@@ -15,7 +15,6 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/k8sname"
 	"github.com/unitaryai/osmia/pkg/engine"
-	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 const (
@@ -50,9 +49,10 @@ const (
 // SandboxBuilder constructs Kubernetes Jobs from engine ExecutionSpecs with
 // gVisor runtime isolation and optional warm pool scheduling.
 type SandboxBuilder struct {
-	namespace      string
-	cfg            config.SandboxConfig
-	podAnnotations map[string]string
+	namespace          string
+	cfg                config.SandboxConfig
+	podAnnotations     map[string]string
+	serviceAccountName string
 }
 
 // Option configures a SandboxBuilder.
@@ -63,6 +63,14 @@ type Option func(*SandboxBuilder)
 func WithPodAnnotations(annotations map[string]string) Option {
 	return func(b *SandboxBuilder) {
 		b.podAnnotations = annotations
+	}
+}
+
+// WithServiceAccountName runs every sandboxed agent pod as the named
+// service account. Empty leaves the namespace's default account.
+func WithServiceAccountName(name string) Option {
+	return func(b *SandboxBuilder) {
+		b.serviceAccountName = name
 	}
 }
 
@@ -84,6 +92,9 @@ func New(namespace string, cfg config.SandboxConfig, opts ...Option) *SandboxBui
 // container-level isolation and includes annotations for the SandboxClaim
 // abstraction.
 func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine.ExecutionSpec) (*batchv1.Job, error) {
+	if len(spec.Sidecars) > 0 {
+		return nil, fmt.Errorf("sandbox job builder does not support sidecars")
+	}
 	if spec.Image == "" {
 		return nil, fmt.Errorf("execution spec missing required image")
 	}
@@ -92,7 +103,14 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 	}
 
 	envVars := buildEnvVars(spec.Env)
-	if engineName == command.Name {
+	if spec.Shadow {
+		for name := range spec.SecretKeyRefs {
+			if !engine.IsModelCredentialEnv(name) {
+				return nil, fmt.Errorf("shadow sandbox jobs only support model secret key references")
+			}
+		}
+	}
+	if spec.Shadow || engineName == engine.CommandName {
 		envVars = append(envVars, jobbuilder.SecretKeyRefEnvVars(spec.SecretKeyRefs)...)
 	}
 	envFromSources := buildEnvFromSources(spec.SecretEnv)
@@ -153,8 +171,10 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 					Annotations: jobbuilder.MergePodAnnotations(b.podAnnotations, podAnnotations),
 				},
 				Spec: corev1.PodSpec{
-					RuntimeClassName: &runtimeClass,
-					RestartPolicy:    corev1.RestartPolicyNever,
+					RuntimeClassName:             &runtimeClass,
+					ServiceAccountName:           b.serviceAccountName,
+					AutomountServiceAccountToken: ptrBool(false),
+					RestartPolicy:                corev1.RestartPolicyNever,
 					Tolerations: []corev1.Toleration{
 						{
 							Key:      taintKey,

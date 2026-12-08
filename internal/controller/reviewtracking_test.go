@@ -97,6 +97,13 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{failed, noPR, noResult}, restoreNow))
 	})
 
+	t.Run("shadow runs are excluded from review monitoring", func(t *testing.T) {
+		run := succeeded("shadow-1", mr256, finished)
+		run.Shadow = true
+
+		assert.Empty(t, reviewTrackingFromTaskRuns([]*taskrun.TaskRun{run}, restoreNow))
+	})
+
 	t.Run("PRs older than the restore window are not resurrected", func(t *testing.T) {
 		old := succeeded("tr-old", mr256, restoreNow.Add(-reviewRestoreWindow-time.Hour))
 

@@ -26,6 +26,9 @@ const (
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
+	if r.config.Shadow {
+		return false
+	}
 	launched, retry, err := r.dispatchReviewFollowUp(ctx, req)
 	if !launched && !retry && len(req.Comments) != 0 {
 		if recordErr := r.taskRunStore.RecordDeclinedReviewComments(ctx, req.PRURL, req.CommentIDs()); recordErr != nil {

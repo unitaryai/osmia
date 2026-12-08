@@ -157,10 +157,12 @@ a trailing `.git`: `https://git.example.com/acme/shared-lib.git` is at
 each repository is and where to find it.
 
 The token in `review_tasks.context_repo_clone.token_secret` is given to the
-init containers only. The agent's container gets no environment variable or
-volume carrying it, and a Job whose agent would also get that Secret, for
-example because an engine reads its own credentials from it, is refused, so
-use a Secret of its own. The init containers run as the agent's user, with
+clone init containers only. The agent's container gets no environment
+variable or volume carrying it. A Job in which any other container,
+including an init container or native sidecar, would get that Secret
+through `env` or `envFrom`, or which has a `secret` or `projected` volume
+holding it, is refused, so use a Secret of its own: not, for example, one an
+engine reads its own credentials from. The init containers run as the agent's user, with
 no privileges and a read-only root filesystem, and write to a scratch volume
 of at most 1 GiB. A repository or ref that cannot be fetched fails the
 init container, so the agent never starts and the attempt fails like any

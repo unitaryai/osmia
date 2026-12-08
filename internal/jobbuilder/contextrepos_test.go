@@ -194,6 +194,110 @@ func TestBuildRefusesContextReposWhenTheAgentAlsoGetsTheCloneSecret(t *testing.T
 	}
 }
 
+// agentPod returns a pod spec as the builders make it, before context
+// repositories are added.
+func agentPod() *corev1.PodSpec {
+	return &corev1.PodSpec{
+		Containers: []corev1.Container{{Name: containerName, Image: "ghcr.io/osmia/agent:latest"}},
+	}
+}
+
+func cloneSecretKeyRef() *corev1.EnvVarSource {
+	return &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: contextTokenSecret},
+		Key:                  "token",
+	}}
+}
+
+func cloneSecretEnvFrom() corev1.EnvFromSource {
+	return corev1.EnvFromSource{SecretRef: &corev1.SecretEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: contextTokenSecret},
+	}}
+}
+
+// TestAddContextReposRefusesAPodThatAlreadyExposesTheCloneSecret covers every
+// way another container in the pod, such as a sidecar run as an init
+// container, could get the clone Secret.
+func TestAddContextReposRefusesAPodThatAlreadyExposesTheCloneSecret(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*corev1.PodSpec)
+	}{
+		{name: "agent env", change: func(p *corev1.PodSpec) {
+			p.Containers[0].Env = []corev1.EnvVar{{Name: "GIT_TOKEN", ValueFrom: cloneSecretKeyRef()}}
+		}},
+		{name: "agent envFrom", change: func(p *corev1.PodSpec) {
+			p.Containers[0].EnvFrom = []corev1.EnvFromSource{cloneSecretEnvFrom()}
+		}},
+		{name: "second container env", change: func(p *corev1.PodSpec) {
+			p.Containers = append(p.Containers, corev1.Container{Name: "helper", Env: []corev1.EnvVar{{Name: "T", ValueFrom: cloneSecretKeyRef()}}})
+		}},
+		{name: "sidecar init container env", change: func(p *corev1.PodSpec) {
+			p.InitContainers = []corev1.Container{{Name: "proxy", Env: []corev1.EnvVar{{Name: "T", ValueFrom: cloneSecretKeyRef()}}}}
+		}},
+		{name: "sidecar init container envFrom", change: func(p *corev1.PodSpec) {
+			p.InitContainers = []corev1.Container{{Name: "proxy", EnvFrom: []corev1.EnvFromSource{cloneSecretEnvFrom()}}}
+		}},
+		{name: "secret volume", change: func(p *corev1.PodSpec) {
+			p.Volumes = []corev1.Volume{{Name: "creds", VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{SecretName: contextTokenSecret},
+			}}}
+		}},
+		{name: "projected volume", change: func(p *corev1.PodSpec) {
+			p.Volumes = []corev1.Volume{{Name: "creds", VolumeSource: corev1.VolumeSource{
+				Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+					{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "other"}}},
+					{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: contextTokenSecret}}},
+				}},
+			}}}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := agentPod()
+			tt.change(pod)
+
+			err := AddContextRepos(pod, contextReposSpec())
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "the agent would also get it")
+			assert.Empty(t, filterCloneContainers(pod.InitContainers), "nothing may be added to a refused pod")
+		})
+	}
+}
+
+// TestAddContextReposAllowsOtherSecretsAndItsOwnCloneContainers checks that
+// only the clone Secret is refused, and that the clone containers it adds
+// carry the token.
+func TestAddContextReposAllowsOtherSecretsAndItsOwnCloneContainers(t *testing.T) {
+	pod := agentPod()
+	pod.Containers[0].EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "agent-secrets"},
+	}}}
+	pod.InitContainers = []corev1.Container{{Name: "proxy"}}
+	pod.Volumes = []corev1.Volume{{Name: "other", VolumeSource: corev1.VolumeSource{
+		Secret: &corev1.SecretVolumeSource{SecretName: "agent-secrets"},
+	}}}
+
+	require.NoError(t, AddContextRepos(pod, contextReposSpec()))
+
+	clones := filterCloneContainers(pod.InitContainers)
+	require.Len(t, clones, 2)
+	for _, c := range clones {
+		assert.Contains(t, c.Env, corev1.EnvVar{Name: contextCloneTokenEnv, ValueFrom: cloneSecretKeyRef()})
+	}
+}
+
+func filterCloneContainers(containers []corev1.Container) []corev1.Container {
+	var clones []corev1.Container
+	for _, c := range containers {
+		if strings.HasPrefix(c.Name, contextCloneContainerPrefix) {
+			clones = append(clones, c)
+		}
+	}
+	return clones
+}
+
 func TestBuildRefusesAContextRepoItCannotPlace(t *testing.T) {
 	tests := []struct {
 		name    string

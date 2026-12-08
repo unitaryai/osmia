@@ -67,9 +67,9 @@ rm -rf .git
 // AddContextRepos adds what spec.ContextRepos asks for to pod: a scratch
 // volume, one init container per repository that fetches it into the
 // volume, and a read-only mount of the volume in every container. The
-// clone token, if any, is set on the init containers only; it refuses to
-// add it to a pod whose containers already get the token's Secret, since
-// the agent would then hold it too.
+// clone token, if any, is set on the clone init containers only; it
+// refuses a pod whose containers, init containers or volumes already
+// expose the token's Secret, since the agent could then reach it too.
 func AddContextRepos(pod *corev1.PodSpec, spec *engine.ExecutionSpec) error {
 	mounts := spec.ContextRepos
 	if mounts == nil || len(mounts.Repos) == 0 {
@@ -174,23 +174,58 @@ func contextRepoDir(repoURL string) (string, error) {
 	return path.Join(strings.ToLower(u.Host), repoPath), nil
 }
 
-// checkSecretNotGiven refuses a pod whose containers get secretName through
-// their environment.
+// checkSecretNotGiven refuses a pod that already exposes secretName: a
+// container or init container (a native sidecar is one) that gets it
+// through its environment, or a volume that holds it, whether or not a
+// container mounts it. It runs before the clone containers are added, so
+// they are the only containers that ever get the Secret. Ephemeral
+// containers are not checked: no builder sets them.
 func checkSecretNotGiven(pod *corev1.PodSpec, secretName string) error {
 	given := fmt.Errorf("context clone Secret %q cannot be used: the agent would also get it", secretName)
-	for _, c := range pod.Containers {
-		for _, env := range c.Env {
-			if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == secretName {
-				return given
-			}
+	for _, c := range slices.Concat(pod.InitContainers, pod.Containers) {
+		if containerGetsSecret(c, secretName) {
+			return given
 		}
-		for _, src := range c.EnvFrom {
-			if src.SecretRef != nil && src.SecretRef.Name == secretName {
-				return given
-			}
+	}
+	for _, v := range pod.Volumes {
+		if volumeHoldsSecret(v, secretName) {
+			return given
 		}
 	}
 	return nil
+}
+
+// containerGetsSecret reports whether c gets secretName through env or
+// envFrom.
+func containerGetsSecret(c corev1.Container, secretName string) bool {
+	for _, env := range c.Env {
+		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == secretName {
+			return true
+		}
+	}
+	for _, src := range c.EnvFrom {
+		if src.SecretRef != nil && src.SecretRef.Name == secretName {
+			return true
+		}
+	}
+	return false
+}
+
+// volumeHoldsSecret reports whether v is a secret volume of secretName, or a
+// projected volume with it as a source.
+func volumeHoldsSecret(v corev1.Volume, secretName string) bool {
+	if v.Secret != nil && v.Secret.SecretName == secretName {
+		return true
+	}
+	if v.Projected == nil {
+		return false
+	}
+	for _, src := range v.Projected.Sources {
+		if src.Secret != nil && src.Secret.Name == secretName {
+			return true
+		}
+	}
+	return false
 }
 
 // restrictedSecurityContext is the security context of every container

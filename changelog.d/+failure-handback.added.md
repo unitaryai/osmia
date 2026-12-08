@@ -1,1 +1,1 @@
-Shortcut can hand failed stories back to a configured owner and workflow state, removing the Osmia bot while preserving other owners. The controller posts the failure reason to every configured notification channel whenever it marks a ticket failed.
+Shortcut can hand failed stories back to a configured owner and workflow state, removing the Osmia bot while preserving other owners. The controller posts a short failure reason to every configured notification channel whenever it marks a ticket failed.

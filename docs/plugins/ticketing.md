@@ -249,7 +249,9 @@ For workspaces with multiple workflows, use the `workflows` array instead of the
 | `MarkFailed` | Adds `osmia-failed` and comments with the failure reason. With either failure option set, removes the Osmia bot, adds `failure_owner` if set, and moves the story to `failure_state_name` if set |
 | `AddComment` | `POST /api/v3/stories/{id}/comments` |
 
-The state name is looked up in the story’s own workflow. Use the same name in each workflow that should receive failed stories. Either failure option requires `owner_mention_name` to name the Osmia bot. Osmia removes that member and preserves other owners. The story’s failure comment includes agent or review summaries when available. The controller sends the short reason to each configured notification channel.
+At start-up, Osmia checks that `failure_state_name` exists in every workflow containing a configured trigger state. At handback, it resolves the state in the story’s current workflow before changing the story. Either failure option requires `owner_mention_name` to name the Osmia bot. Osmia removes that member and preserves other owners.
+
+Osmia adds the failure label and applies the configured handback before posting the story comment. That comment includes any available agent, continuation or code review summary. After recording the failure on the ticket, Osmia sends the short failure reason to configured notification channels. Slack uses the run’s thread when available and posts a channel message when there is no thread.
 
 ### Required permissions
 

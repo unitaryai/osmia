@@ -185,5 +185,5 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason s
 	if r.taskRunStore != nil {
 		r.saveTaskRunOrLog(ctx, target)
 	}
-	_ = r.markTicketFailed(ctx, target.TicketID, reason)
+	_ = r.markTicketFailed(ctx, target.TicketID, target.NotificationThreadRef, failureReason{summary: reason})
 }

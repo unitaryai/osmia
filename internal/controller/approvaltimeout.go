@@ -38,11 +38,12 @@ func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.Tas
 	r.cleanupHeartbeat(tr.ID)
 
 	r.cancelPendingApproval(ctx, tr.ID)
-	_ = r.markTicketFailed(ctx, tr.TicketID, "approval not given: "+reason)
-	notifyCtx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
-	defer cancel()
-	r.updateNotificationStatus(notifyCtx, threadRef,
-		fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+	if err := r.markTicketFailed(ctx, tr.TicketID, threadRef, failureReason{summary: "approval not given: " + reason}); err == nil {
+		notifyCtx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
+		defer cancel()
+		r.updateNotificationStatus(notifyCtx, threadRef,
+			fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+	}
 
 	r.logger.WarnContext(ctx, "approval not answered in time; task run failed without retry",
 		"task_run_id", tr.ID,

@@ -318,6 +318,9 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 		}
 	}
 
+	if err := b.validateFailureState(); err != nil {
+		return fmt.Errorf("validating failure_state_name: %w", err)
+	}
 	return b.initOwners(ctx)
 }
 
@@ -328,6 +331,26 @@ func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
 			b.triggerMappingByStateID[id] = mappingIndex
 		}
 	}
+}
+
+func (b *ShortcutBackend) validateFailureState() error {
+	if b.failureStateName == "" {
+		return nil
+	}
+	if len(b.triggerMappingByStateID) == 0 {
+		_, err := findStateIDs(b.workflows, b.failureStateName)
+		return err
+	}
+	for stateID := range b.triggerMappingByStateID {
+		wf := b.workflowForState(stateID)
+		if wf == nil {
+			return fmt.Errorf("no workflow contains trigger state ID %d", stateID)
+		}
+		if _, err := findStateInWorkflow(wf, b.failureStateName); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // InProgressStateID returns zero; state resolution is now done per-story at
@@ -641,14 +664,22 @@ func (b *ShortcutBackend) storyWorkflow(ctx context.Context, ticketID string) (*
 	if err != nil {
 		return nil, err
 	}
+	wf := b.workflowForState(story.WorkflowStateID)
+	if wf == nil {
+		return nil, fmt.Errorf("no cached workflow contains state ID %d (story %s)", story.WorkflowStateID, ticketID)
+	}
+	return wf, nil
+}
+
+func (b *ShortcutBackend) workflowForState(stateID int64) *scWorkflow {
 	for i := range b.workflows {
-		for _, s := range b.workflows[i].States {
-			if s.ID == story.WorkflowStateID {
-				return &b.workflows[i], nil
+		for _, state := range b.workflows[i].States {
+			if state.ID == stateID {
+				return &b.workflows[i]
 			}
 		}
 	}
-	return nil, fmt.Errorf("no cached workflow contains state ID %d (story %s)", story.WorkflowStateID, ticketID)
+	return nil
 }
 
 func (b *ShortcutBackend) fetchStory(ctx context.Context, ticketID string) (scStory, error) {
@@ -821,9 +852,10 @@ func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reaso
 	if err != nil || storyID <= 0 {
 		return fmt.Errorf("invalid Shortcut story ID %q", ticketID)
 	}
-	updateErr := b.updateFailedStory(ctx, storyID)
-	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
-	return errors.Join(updateErr, b.AddComment(ctx, ticketID, comment))
+	if err := b.updateFailedStory(ctx, storyID); err != nil {
+		return err
+	}
+	return b.AddComment(ctx, ticketID, fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason))
 }
 
 func (b *ShortcutBackend) handbackEnabled() bool {
@@ -845,25 +877,24 @@ func (b *ShortcutBackend) updateFailedStory(ctx context.Context, storyID int64) 
 		}
 	}
 
-	var stateErr error
 	if b.failureStateName != "" {
 		wf, err := b.storyWorkflow(ctx, strconv.FormatInt(storyID, 10))
-		if err == nil {
-			var stateID int64
-			stateID, err = findStateInWorkflow(wf, b.failureStateName)
-			if err == nil {
-				payload["workflow_state_id"] = stateID
-			}
+		if err != nil {
+			return err
 		}
-		stateErr = err
+		stateID, err := findStateInWorkflow(wf, b.failureStateName)
+		if err != nil {
+			return err
+		}
+		payload["workflow_state_id"] = stateID
 	}
 
 	// The bulk endpoint adds and removes specific labels and owners without
 	// overwriting changes made by other Shortcut users.
 	if err := b.doPut(ctx, b.baseURL+"/stories/bulk", payload); err != nil {
-		return errors.Join(stateErr, fmt.Errorf("updating failed story %d: %w", storyID, err))
+		return fmt.Errorf("updating failed story %d: %w", storyID, err)
 	}
-	return stateErr
+	return nil
 }
 
 // AddComment posts a comment on the given story.

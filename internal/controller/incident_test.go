@@ -741,13 +741,16 @@ func (s *spyEngineSelector) SelectEngines(_ ticketing.Ticket) []string {
 type spyNotifier struct {
 	notifyStartCalls int
 	messages         []string
+	threadRefs       []string
+	updates          []string
 }
 
-func (s *spyNotifier) Notify(ctx context.Context, message string, _ ticketing.Ticket, _ string) error {
+func (s *spyNotifier) Notify(ctx context.Context, message string, _ ticketing.Ticket, threadRef string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.messages = append(s.messages, message)
+	s.threadRefs = append(s.threadRefs, threadRef)
 	return nil
 }
 
@@ -760,9 +763,12 @@ func (s *spyNotifier) NotifyComplete(_ context.Context, _ ticketing.Ticket, _ en
 	return nil
 }
 
-func (s *spyNotifier) UpdateMessage(_ context.Context, _ string, _ string) error { return nil }
-func (s *spyNotifier) Name() string                                              { return "spy-notifier" }
-func (s *spyNotifier) InterfaceVersion() int                                     { return notifications.InterfaceVersion }
+func (s *spyNotifier) UpdateMessage(_ context.Context, _ string, message string) error {
+	s.updates = append(s.updates, message)
+	return nil
+}
+func (s *spyNotifier) Name() string          { return "spy-notifier" }
+func (s *spyNotifier) InterfaceVersion() int { return notifications.InterfaceVersion }
 
 // TestProcessIncidentEvent_SkipsEngineSelector pins that incident triage
 // picks its engine directly from IncidentTriage.Engine and never consults

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/notifications"
+	"github.com/unitaryai/osmia/pkg/plugin/review"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -65,6 +67,7 @@ type mockTicketing struct {
 	tickets         []ticketing.Ticket
 	pollErr         error
 	markCompleteErr error
+	markFailedErr   error
 	markedProgress  []string
 	markedComplete  []string
 	markedFailed    []string
@@ -96,7 +99,13 @@ func (m *mockTicketing) MarkComplete(_ context.Context, ticketID string, _ engin
 	return m.markCompleteErr
 }
 
-func (m *mockTicketing) MarkFailed(_ context.Context, ticketID string, reason string) error {
+func (m *mockTicketing) MarkFailed(ctx context.Context, ticketID string, reason string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.markFailedErr != nil {
+		return m.markFailedErr
+	}
 	m.markedFailed = append(m.markedFailed, ticketID)
 	m.failReasons = append(m.failReasons, reason)
 	return nil
@@ -531,13 +540,85 @@ func TestProcessTicket_FailureNotifiesAfterCallerDeadline(t *testing.T) {
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now())
 	defer cancel()
 
+	tb := newMockTicketing(nil)
 	first, second := &spyNotifier{}, &spyNotifier{}
 	r := NewReconciler(testConfig(), testLogger(),
-		WithTicketing(newMockTicketing(nil)), WithNotifier(first), WithNotifier(second))
+		WithTicketing(tb), WithNotifier(first), WithNotifier(second))
 
 	require.Error(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "TICKET-1"}))
+	assert.Equal(t, []string{"TICKET-1"}, tb.markedFailed)
 	assert.Len(t, first.messages, 1)
 	assert.Len(t, second.messages, 1)
+	assert.Equal(t, []string{""}, first.threadRefs)
+}
+
+func TestProcessTicket_FailedTicketUpdateDoesNotNotify(t *testing.T) {
+	tb := newMockTicketing(nil)
+	tb.markFailedErr = errors.New("ticket update failed")
+	first, second := &spyNotifier{}, &spyNotifier{}
+	r := NewReconciler(testConfig(), testLogger(),
+		WithTicketing(tb), WithNotifier(first), WithNotifier(second))
+	ticket := ticketing.Ticket{ID: "TICKET-1"}
+
+	for range 2 {
+		require.Error(t, r.ProcessTicket(t.Context(), ticket))
+	}
+	assert.Empty(t, first.messages)
+	assert.Empty(t, second.messages)
+
+	tb.markFailedErr = nil
+	require.Error(t, r.ProcessTicket(t.Context(), ticket))
+	assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
+	assert.Len(t, first.messages, 1)
+	assert.Len(t, second.messages, 1)
+}
+
+func TestHandleJobComplete_FailedTicketUpdateDoesNotUpdateThread(t *testing.T) {
+	tb := newMockTicketing(nil)
+	tb.markFailedErr = errors.New("ticket update failed")
+	notifier := &spyNotifier{}
+	r := NewReconciler(testConfig(), testLogger(), WithTicketing(tb), WithNotifier(notifier))
+	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
+	require.NoError(t, tr.Transition(taskrun.StateRunning))
+
+	tr.MaxRetries = 0
+	tr.NotificationThreadRef = "existing-thread"
+	tr.Result = &engine.TaskResult{Success: false}
+
+	r.handleJobComplete(t.Context(), tr)
+
+	assert.Equal(t, taskrun.StateFailed, tr.State)
+	assert.Empty(t, notifier.messages)
+	assert.Empty(t, notifier.updates)
+}
+
+func TestHandleJobComplete_ReviewFailureKeepsTicketDetails(t *testing.T) {
+	const summary = "review found a regression"
+	cfg := testConfig()
+	cfg.CodeReview.Enabled = true
+	tb := newMockTicketing(nil)
+	notifier := &spyNotifier{}
+	r := NewReconciler(cfg, testLogger(), WithTicketing(tb), WithNotifier(notifier),
+		WithReviewBackend(rejectingReview{summary: summary}))
+	tr := taskrun.New("tr-1", "key-1", "TICKET-1", "claude-code")
+	require.NoError(t, tr.Transition(taskrun.StateRunning))
+
+	r.handleJobComplete(t.Context(), tr)
+
+	assert.Equal(t, taskrun.StateFailed, tr.State)
+	require.Len(t, tb.failReasons, 1)
+	assert.Contains(t, tb.failReasons[0], summary)
+	require.Len(t, notifier.messages, 1)
+	assert.NotContains(t, notifier.messages[0], summary)
+}
+
+type rejectingReview struct {
+	review.Backend
+	summary string
+}
+
+func (r rejectingReview) ReviewDiff(context.Context, string, string) (*review.GateResult, error) {
+	return &review.GateResult{Summary: r.summary}, nil
 }
 
 // TestHandleJobComplete_AgentReportedFailureRetries checks that an agent's
@@ -1420,6 +1501,7 @@ func TestResolveContinuationApproval_Rejected(t *testing.T) {
 	_ = tr.Transition(taskrun.StateRunning)
 	_ = tr.Transition(taskrun.StateNeedsHuman)
 	tr.ApprovalGateType = "continuation"
+	tr.NotificationThreadRef = "continuation-thread"
 	tr.Result = &engine.TaskResult{Success: false, Summary: "Refactored auth module"}
 
 	r := &Reconciler{
@@ -1439,6 +1521,7 @@ func TestResolveContinuationApproval_Rejected(t *testing.T) {
 	assert.Contains(t, tb.markedFailed[0], "T-CR")
 	assert.Equal(t, []string{"continuation stopped by reviewer; progress: " + tr.Result.Summary}, tb.failReasons)
 	assert.Equal(t, []string{"❌ *Osmia failed:* T-CR\n\n*Reason:* continuation stopped by reviewer"}, notifier.messages)
+	assert.Equal(t, []string{tr.NotificationThreadRef}, notifier.threadRefs)
 }
 
 func TestHandleJobComplete_ContinuationBeforePreMerge(t *testing.T) {

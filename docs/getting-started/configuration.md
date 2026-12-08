@@ -92,7 +92,7 @@ ticketing:
 | `completed_state_name` | No | State the story is moved to on success. Defaults to the first done-type state in the workflow |
 | `owner_mention_name` | For handback | The Osmia bot’s Shortcut mention name (e.g. `"osmia"`). When set, only stories assigned to this user are picked up |
 | `failure_owner` | No | Add this Shortcut member as an owner when Osmia gives up. Accepts a mention name (with optional `@`) or member UUID |
-| `failure_state_name` | No | Move failed stories to this state in their current workflow |
+| `failure_state_name` | No | Move failed stories to this state in their current workflow. The state must exist in every workflow containing a configured trigger state |
 | `labels` | No | Stories must carry every one of these labels, named exactly as written in Shortcut. Blank entries are refused at start-up |
 | `exclude_labels` | No | Stories with any of these labels are skipped |
 

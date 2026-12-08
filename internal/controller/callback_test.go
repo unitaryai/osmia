@@ -361,6 +361,25 @@ func TestRunWithoutCallbackURLDoesNotCallBack(t *testing.T) {
 	assert.Nil(t, tr.Callback)
 }
 
+func TestTerminalSaveRetryPreservesCallbackDelivery(t *testing.T) {
+	rcv := newCallbackReceiver(t, http.StatusNoContent)
+	tr := runningCallbackRun(rcv.url())
+	store := &terminalSaveFailure{MemoryStore: taskrun.NewMemoryStore(), fail: true}
+	r := callbackReconciler(tr, finishedJob(batchv1.JobComplete, "", ""),
+		WithCallbackHandler(testCallbackHandler(callbackSecret)))
+	r.taskRunStore = store
+
+	tickAndWait(r)
+	require.Equal(t, tr.ID, store.id)
+	tickAndWait(r)
+
+	restarted := NewReconciler(testConfig(), testLogger(),
+		WithTaskRunStore(store), WithCallbackHandler(testCallbackHandler(callbackSecret)))
+	restarted.resumeRunCallbacks(t.Context())
+	restarted.waitForCallbacks()
+	assert.Equal(t, 1, len(rcv.received()))
+}
+
 // TestResumeRunCallbacks checks what a restarted controller does with stored
 // runs: it sends a callback that was taken on but never finished, or never
 // taken on, and leaves finished ones and runs still going alone.
@@ -398,9 +417,15 @@ func TestResumeRunCallbacks(t *testing.T) {
 		"tr-never-taken": callback.StatusFailed,
 	}, sent)
 	assert.Len(t, rcv.received(), 2)
-	assert.Equal(t, taskrun.CallbackDelivered, interrupted.Callback.Outcome)
-	assert.Equal(t, taskrun.CallbackDelivered, neverTaken.Callback.Outcome)
-	assert.Nil(t, running.Callback)
+	for _, run := range []*taskrun.TaskRun{interrupted, neverTaken} {
+		stored, err := store.Get(ctx, run.ID)
+		require.NoError(t, err)
+		require.NotNil(t, stored.Callback)
+		assert.Equal(t, taskrun.CallbackDelivered, stored.Callback.Outcome)
+	}
+	stored, err := store.Get(ctx, running.ID)
+	require.NoError(t, err)
+	assert.Nil(t, stored.Callback)
 }
 
 func endedCallbackRun(id, callbackURL string, state taskrun.State) *taskrun.TaskRun {
@@ -492,4 +517,60 @@ func TestRunWaitsForCallbacksBeforeReturning(t *testing.T) {
 	<-done
 
 	assert.True(t, handler.finished.Load(), "Run returned before the callback delivery finished")
+}
+
+type callbackDeadlineStore struct {
+	*taskrun.MemoryStore
+	check func(context.Context)
+}
+
+func (s callbackDeadlineStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	if tr.Callback != nil && tr.Callback.Outcome == taskrun.CallbackDelivered {
+		s.check(ctx)
+	}
+	return s.MemoryStore.Save(ctx, tr)
+}
+
+func TestCallbackOutcomeSaveHasDeadline(t *testing.T) {
+	rcv := newCallbackReceiver(t, http.StatusNoContent)
+	tr := runningCallbackRun(rcv.url())
+	r := callbackReconciler(tr, finishedJob(batchv1.JobComplete, "", ""),
+		WithCallbackHandler(testCallbackHandler(callbackSecret)))
+	var deadline time.Time
+	r.taskRunStore = callbackDeadlineStore{MemoryStore: taskrun.NewMemoryStore(), check: func(ctx context.Context) {
+		deadline, _ = ctx.Deadline()
+	}}
+
+	tickAndWait(r)
+
+	rcv.onlyCallback()
+	require.False(t, deadline.IsZero(), "the outcome save must have a deadline")
+	assert.WithinDuration(t, time.Now(), deadline, 10*time.Second)
+}
+
+func TestCallbackOutcomeSaveDeadlineStartsAfterLock(t *testing.T) {
+	tr := runningCallbackRun("")
+	r := callbackReconciler(tr, finishedJob(batchv1.JobComplete, "", ""))
+	var deadline time.Time
+	r.taskRunStore = callbackDeadlineStore{MemoryStore: taskrun.NewMemoryStore(), check: func(ctx context.Context) {
+		deadline, _ = ctx.Deadline()
+	}}
+	r.terminalMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.recordCallbackOutcome(t.Context(), callbackClaim{run: tr, snapshot: *tr}, nil)
+	}()
+	recorded := assert.Eventually(t, func() bool {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return tr.Callback != nil
+	}, time.Second, time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	unlockedAt := time.Now()
+	r.terminalMu.Unlock()
+	<-done
+
+	require.True(t, recorded)
+	assert.False(t, deadline.Before(unlockedAt.Add(5*time.Second)), "the save must get five seconds after waiting for the lock")
 }

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -24,7 +25,7 @@ import (
 // EngineConfig overrides — is built by the caller and handed in
 // already formed; launchTaskRun does not re-derive any of it.
 type launchSpec struct {
-	// TaskRun is persisted before launch.
+	// TaskRun is the persisted TaskRun for this launch.
 	TaskRun *taskrun.TaskRun
 
 	// IdempotencyKey is the map key under r.taskRuns / r.engineChains.
@@ -71,29 +72,13 @@ type launchSpec struct {
 	LogFields  []any
 }
 
-// newLaunchTaskRun constructs a new TaskRun for either flow's initial
-// dispatch — wiring CurrentEngine, EngineAttempts, UseCase, and
-// continuation config — and persists it immediately, before any
-// flow-specific gate (for example ticketing's pre-start approval gate) or
-// per-flow EngineConfig override runs. Save failures are logged, not
-// returned, matching both flows' original behaviour: a task run that
-// fails to save here is still launched.
-//
-// useCase is the registered internal/usecase Definition name for this
-// flow (usecase.NameTicketing or usecase.NameIncidentTriage). Tagging
-// happens here, at creation, rather than in launchTaskRun, so that a
-// TaskRun held at a pre-launch gate (for example ticketing's pre-start
-// approval gate) is still tagged even if it never reaches launchTaskRun
-// on this call.
-func (r *Reconciler) newLaunchTaskRun(ctx context.Context, id, idempotencyKey, ticketID, engineName, useCase string) *taskrun.TaskRun {
+// newLaunchTaskRun builds a TaskRun for an incident or standalone review.
+func (r *Reconciler) newLaunchTaskRun(id, idempotencyKey, ticketID, engineName, useCase string) *taskrun.TaskRun {
 	tr := taskrun.New(id, idempotencyKey, ticketID, engineName)
 	tr.CurrentEngine = engineName
 	tr.EngineAttempts = []string{engineName}
 	tagTaskRun(tr, useCase)
 	r.applyContinuationConfig(tr)
-
-	r.saveTaskRunOrLog(ctx, tr)
-
 	return tr
 }
 
@@ -118,10 +103,8 @@ func tagTaskRun(tr *taskrun.TaskRun, useCase string) {
 }
 
 // saveTaskRunOrLog persists tr to the task run store, logging (but not
-// returning) any error. Both the initial save in newLaunchTaskRun and
-// the re-save in launchTaskRun, after the TaskRun transitions to
-// Running, use this so a store failure never aborts a launch that has
-// already created a Kubernetes Job.
+// returning) any error. A store failure after creation cannot abort
+// a launch that already has a Kubernetes Job.
 func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) {
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
 		r.logger.ErrorContext(ctx, "failed to save task run to store",
@@ -233,18 +216,15 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	}
 
 	if r.k8sClient != nil {
-		created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(ctx, job, metav1.CreateOptions{})
+		created, err := r.createInitialJob(ctx, tr, job)
 		if err != nil {
 			if tr.Shadow && !apierrors.IsInvalid(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
-				// The API server may have created the Job before the request failed.
-				tr.UpdatedAt = time.Now()
-				cleanupCtx, cancel := detachedCleanupContext(ctx)
-				r.saveTaskRunOrLog(cleanupCtx, tr)
-				cancel()
 				return nil, fmt.Errorf("%w: %w", errShadowJobCreatePending, err)
 			}
-			r.discardTaskSecret(ctx, tr.ID, secretPlan)
-			return nil, fmt.Errorf("creating k8s job: %w", err)
+			if tr.PendingJobName == "" {
+				r.discardTaskSecret(ctx, tr.ID, secretPlan)
+			}
+			return nil, err
 		}
 		// Hand ownership of the ephemeral secret to the Job so that
 		// Kubernetes garbage-collects it alongside the run. An orphaned
@@ -265,12 +245,12 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	format, emitsStream := r.streamFormatFor(spec.EngineName)
 	needsFinalResult := emitsStream && format.FinalResult
 
-	// Recovery needs the dispatched attempt even if completion starts immediately.
+	// Persist before admitting the Job to completion checks or capturing its result.
 	if tr.Shadow {
 		if err := r.taskRunStore.Save(ctx, tr); err != nil {
 			return nil, fmt.Errorf("%w: recording dispatched shadow job: %w", errShadowJobCreatePending, err)
 		}
-	} else if needsFinalResult {
+	} else {
 		r.saveTaskRunOrLog(ctx, tr)
 	}
 
@@ -281,10 +261,6 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 		r.startStreamReaderLocked(tr, format)
 	}
 	r.mu.Unlock()
-
-	if !tr.Shadow && !needsFinalResult {
-		r.saveTaskRunOrLog(ctx, tr)
-	}
 
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
@@ -303,6 +279,93 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	r.logger.InfoContext(ctx, spec.LogMessage, fields...)
 
 	return tr, nil
+}
+
+// createInitialJob submits an initial Job, preserving any story claim
+// while the cluster's response is uncertain.
+func (r *Reconciler) createInitialJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
+	if !tr.Claimed {
+		tr = nil
+	}
+	return r.createJob(ctx, tr, job)
+}
+
+const (
+	jobCreateTimeout = 30 * time.Second
+	jobLookupTimeout = 5 * time.Second
+)
+
+// Start settling at the client deadline so the wait exceeds kube-apiserver's default 60-second request timeout.
+const jobCreateSettleWindow = 2 * time.Minute
+
+// createJob records the attempt for tracked launches before sending the create.
+func (r *Reconciler) createJob(ctx context.Context, tr *taskrun.TaskRun, job *batchv1.Job) (*batchv1.Job, error) {
+	if r.k8sClient == nil {
+		return job, nil
+	}
+	createCtx, cancelCreate := context.WithTimeout(ctx, jobCreateTimeout)
+	defer cancelCreate()
+	deadline, _ := createCtx.Deadline()
+	if tr != nil {
+		r.mu.RLock()
+		pending := *tr
+		r.mu.RUnlock()
+		pending.PendingJobName = job.Name
+		pending.JobCreateDeadline = deadline
+		if err := r.taskRunStore.Save(createCtx, &pending); err != nil {
+			return nil, fmt.Errorf("recording job create attempt: %w", err)
+		}
+	}
+
+	created, err := r.k8sClient.BatchV1().Jobs(r.namespace).Create(createCtx, job, metav1.CreateOptions{})
+	if err == nil || tr == nil || jobCreateRejected(err) {
+		return created, err
+	}
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobLookupTimeout)
+	defer cancel()
+	existing, lookupErr := r.taskRunJob(checkCtx, job.Name)
+	if lookupErr == nil && existing != nil {
+		return existing, nil
+	}
+
+	r.mu.Lock()
+	tr.PendingJobName = job.Name
+	tr.JobCreateDeadline = deadline
+	r.mu.Unlock()
+	r.recoverClaims.Store(true)
+	if lookupErr != nil {
+		return nil, fmt.Errorf("checking job %q after create error: %w", job.Name, lookupErr)
+	}
+	return nil, fmt.Errorf("job %q create unconfirmed: %w", job.Name, err)
+}
+
+func jobCreateRejected(err error) bool {
+	return apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) || apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) || apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err)
+}
+
+func (r *Reconciler) lookupPendingJob(ctx context.Context, tr *taskrun.TaskRun, name string) (*batchv1.Job, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, jobLookupTimeout)
+	defer cancel()
+	job, err := r.taskRunJob(ctx, name)
+	waiting := job == nil && err == nil && time.Since(tr.JobCreateDeadline) < jobCreateSettleWindow
+	return job, waiting, err
+}
+
+func (r *Reconciler) markRelaunchRunning(tr *taskrun.TaskRun, jobName string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := tr.Transition(taskrun.StateRunning); err != nil {
+		return err
+	}
+	tr.JobName = jobName
+	tr.ClearPendingJob()
+	if tr.ApprovalGateType == "continuation" {
+		tr.ApprovalGateType = ""
+	}
+	clearPreviousAttemptResult(tr)
+	return nil
 }
 
 func (r *Reconciler) recordLaunchRepository(ctx context.Context, tr *taskrun.TaskRun, repoURL string) error {

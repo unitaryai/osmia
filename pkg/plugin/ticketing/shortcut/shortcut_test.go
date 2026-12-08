@@ -2,6 +2,7 @@ package shortcut
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -829,6 +831,71 @@ func TestShortcutBackend_MarkInProgress_CommentFailureNonFatal(t *testing.T) {
 	assert.True(t, putCalled, "state transition should still happen after comment failure")
 }
 
+func TestShortcutBackend_MarkRunInProgress_CommentListFailureIsRetryable(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /stories/42/comments":
+					w.WriteHeader(status)
+				case "GET /member":
+					_, _ = w.Write([]byte(`{"id":"osmia"}`))
+				case "POST /stories/42/labels":
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer srv.Close()
+			b := NewShortcutBackend("tok", 200, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+
+			err := b.MarkRunInProgress(t.Context(), "42", "run-1")
+
+			require.ErrorContains(t, err, "listing story comments")
+			assert.NotErrorIs(t, err, ticketing.HTTPStatusError(http.StatusNotFound))
+		})
+	}
+}
+
+func TestShortcutBackend_MarkRunInProgress_DeduplicatesOnlyOwnComment(t *testing.T) {
+	const runID = "run-1"
+	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(runID)))
+	var memberLookups, posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /member":
+			memberLookups.Add(1)
+			_, _ = w.Write([]byte(`{"id":"osmia"}`))
+		case "GET /stories/42/comments":
+			comments := []map[string]string{{"author_id": "other-member", "text": marker}}
+			if posts.Load() > 0 {
+				comments = append(comments, map[string]string{"author_id": "osmia", "text": marker})
+			}
+			_ = json.NewEncoder(w).Encode(comments)
+		case "POST /stories/42/comments":
+			var comment map[string]string
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&comment))
+			assert.Contains(t, strings.Split(comment["text"], "\n"), marker)
+			posts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		case "POST /stories/42/labels":
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	b := NewShortcutBackend("tok", 200, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "42", runID))
+	require.EqualValues(t, 1, posts.Load(), "another member's marker must not suppress the post")
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "42", runID))
+	assert.EqualValues(t, 1, posts.Load(), "Osmia's marker must suppress a repeat post")
+	assert.EqualValues(t, 1, memberLookups.Load())
+}
+
 func TestShortcutBackend_MarkComplete(t *testing.T) {
 	var commentText string
 	var statePayload map[string]int64
@@ -1228,4 +1295,153 @@ func TestShortcutBackend_MarkInProgress_PicksCorrectMapping(t *testing.T) {
 	// The state transition must use "In Dev B" (ID 302), not "In Dev A" (ID 301).
 	assert.Equal(t, int64(302), statePayload["workflow_state_id"],
 		"expected transition to 'In Dev B' (state 302) based on mapping 2")
+}
+
+func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
+	const story = `{
+		"id":42, "workflow_state_id":500, "moved_at":"2026-01-01T10:00:00Z",
+		"created_at":"2025-12-31T10:00:00Z",
+		"custom_fields":[{"field_id":"other","value":"ignore"},{"field_id":"use-case","value":"Renewals"}]
+	}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body string
+		switch r.URL.Path {
+		case "/workflows":
+			body = "[]"
+		case "/custom-fields":
+			body = `[{"id":"use-case","name":"Use Case"}]`
+		case "/search/stories":
+			body = `{"data":[` + story + `,{"id":22,"workflow_state_id":500,"created_at":"2026-01-02T00:00:00Z"}]}`
+		case "/stories/42":
+			body = story
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	backend := NewShortcutBackend("test-token", 500, testLogger(),
+		WithBaseURL(server.URL), WithHTTPClient(server.Client()), WithCustomField("Use Case"))
+	require.NoError(t, backend.Init(t.Context()))
+	tickets, err := backend.PollReadyTickets(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tickets, 2)
+	assert.Equal(t, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), tickets[1].ReadyAt)
+	assert.Equal(t, map[string]string{"Use Case": "Renewals"}, tickets[0].CustomFields)
+	assert.Equal(t, time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC), tickets[0].ReadyAt)
+
+	fetched, err := backend.FetchTicket(t.Context(), "42")
+	require.NoError(t, err)
+	assert.Equal(t, tickets[0], fetched)
+}
+
+func TestShortcutKeyedPollRequiresAllTriggerQueries(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/workflows":
+			_ = json.NewEncoder(w).Encode(twoWorkflowFixture)
+		case "/custom-fields":
+			_, _ = w.Write([]byte(`[{"id":"key","name":"Use Case"}]`))
+		case "/search/stories":
+			if strings.Contains(r.URL.Query().Get("query"), "Ready for Dev A") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[{"id":22,"workflow_state_id":202,"custom_fields":[{"field_id":"key","value":"A"}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	for _, keyed := range []bool{false, true} {
+		opts := []Option{
+			WithBaseURL(server.URL), WithHTTPClient(server.Client()),
+			WithWorkflowMappings([]WorkflowMapping{{TriggerState: "Ready for Dev A"}, {TriggerState: "Ready for Dev B"}}),
+		}
+		if keyed {
+			opts = append(opts, WithCustomField("Use Case"))
+		}
+		backend := NewShortcutBackend("test-token", 0, testLogger(), opts...)
+		require.NoError(t, backend.Init(t.Context()))
+		tickets, err := backend.PollReadyTickets(t.Context())
+		if keyed {
+			require.Error(t, err)
+			assert.Empty(t, tickets)
+		} else {
+			require.NoError(t, err)
+			require.Len(t, tickets, 1)
+		}
+	}
+}
+
+func TestShortcutBackend_MarkRunInProgress_KeepsMappedDestinationOnRetry(t *testing.T) {
+	var state atomic.Int64
+	state.Store(202)
+	var commentLookups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /stories/55":
+			_ = json.NewEncoder(w).Encode(scStory{ID: 55, WorkflowStateID: state.Load()})
+		case "PUT /stories/55":
+			var payload map[string]int64
+			if assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+				state.Store(payload["workflow_state_id"])
+			}
+		case "GET /stories/55/comments":
+			if commentLookups.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case "POST /stories/55/comments":
+			w.WriteHeader(http.StatusCreated)
+		case "GET /member":
+			_, _ = w.Write([]byte(`{"id":"osmia"}`))
+		default:
+			workflowsHandler(t, twoWorkflowFixture)(w, r)
+		}
+	}))
+	defer srv.Close()
+	b := NewShortcutBackend("tok", 0, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()),
+		WithWorkflowMappings([]WorkflowMapping{
+			{TriggerState: "Ready for Dev A", InProgressState: "In Dev A"},
+			{TriggerState: "Ready for Dev B", InProgressState: "In Dev B"},
+		}))
+	require.NoError(t, b.Init(t.Context()))
+
+	require.Error(t, b.MarkRunInProgress(t.Context(), "55", "run"))
+	require.EqualValues(t, 302, state.Load())
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "55", "run"))
+	assert.EqualValues(t, 302, state.Load())
+}
+
+func TestShortcutBackend_MemberLookupDoesNotBlockAnotherRequest(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	var lookups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/member" && lookups.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		_, _ = w.Write([]byte(`{"id":"osmia"}`))
+	}))
+	defer srv.Close()
+	b := NewShortcutBackend("tok", 200, testLogger(), WithBaseURL(srv.URL), WithHTTPClient(srv.Client()))
+	go func() { _, err := b.authenticatedMemberID(t.Context()); first <- err }()
+	<-entered
+	go func() { _, err := b.authenticatedMemberID(t.Context()); second <- err }()
+	select {
+	case err := <-second:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Error("a stalled member lookup blocked the next request")
+	}
+	close(release)
+	assert.NoError(t, <-first)
 }

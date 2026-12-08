@@ -183,7 +183,9 @@ func (r *Reconciler) restoreShadowJob(ctx context.Context, tr *taskrun.TaskRun) 
 		// The Job name is persisted before any request to create the Job.
 		return false, true, r.failShadowLaunch(ctx, tr, "shadow launch interrupted before dispatch")
 	}
-	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
+	lookupCtx, cancel := context.WithTimeout(ctx, jobLookupTimeout)
+	defer cancel()
+	job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(lookupCtx, tr.JobName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		if tr.State == taskrun.StateReserved && time.Since(tr.UpdatedAt) < shadowJobLookupWindow {
 			return false, false, fmt.Errorf("waiting to recover the shadow job")
@@ -206,10 +208,6 @@ func (r *Reconciler) restoreShadowJob(ctx context.Context, tr *taskrun.TaskRun) 
 	}
 	if !r.adoptTaskRun(tr) {
 		return false, false, nil
-	}
-	metrics.ActiveJobs.Inc()
-	if r.engineEmitsStream(tr.CurrentEngine) {
-		r.startStreamReader(ctx, tr)
 	}
 	return true, false, nil
 }

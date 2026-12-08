@@ -20,7 +20,7 @@ const defaultApprovalCleanupTimeout = 30 * time.Second
 // It uses up the retry budget so there is no retry, and frees the concurrency slot.
 func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.TaskRun, reason string) {
 	r.mu.Lock()
-	if !r.failWaitingTaskRunLocked(ctx, tr) {
+	if _, resolving := r.approvalsInFlight[tr.ID]; resolving || !r.failWaitingTaskRunLocked(ctx, tr) {
 		// The approval was resolved after the watchdog check; keep that result.
 		r.mu.Unlock()
 		return
@@ -29,9 +29,7 @@ func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.Tas
 	threadRef := tr.NotificationThreadRef
 	r.mu.Unlock()
 
-	if err := r.saveFailedRun(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after approval timeout", "task_run_id", tr.ID, "error", err)
-	}
+	_ = r.saveFailedRun(ctx, tr)
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 	// Only a pre_merge run still counts as an active job.
 	if gateType == "pre_merge" {

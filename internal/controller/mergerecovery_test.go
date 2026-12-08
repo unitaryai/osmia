@@ -330,6 +330,15 @@ func TestMergeReleaseKeysSeparateConfiguredInstances(t *testing.T) {
 	f := newReleaseFixture(t)
 	store := f.openStore()
 	for _, baseURL := range []string{"https://SCM.EXAMPLE:443/api/v4/", "https://scm.example/other/api/v4"} {
+		// Let the first release clear the story before the next SCM instance opens it.
+		runs, err := store.ListByTicketID(f.ctx, "T-1")
+		require.NoError(t, err)
+		for _, run := range runs {
+			if run.MergeRelease != nil {
+				require.NoError(t, run.Transition(taskrun.StateSucceeded))
+				require.NoError(t, store.Save(f.ctx, run))
+			}
+		}
 		f.scm.baseURL = baseURL
 		f.scm.set(openReleaseRequest())
 		r, poller, _, stop := f.start(store)
@@ -532,9 +541,9 @@ type pausedMergeReleaseClaimStore struct {
 	resume   chan struct{}
 }
 
-func (s *pausedMergeReleaseClaimStore) UpdateMergeReleaseTrain(ctx context.Context, destination taskrun.MergeReleaseDestination, update taskrun.MergeReleaseTrainUpdate) error {
+func (s *pausedMergeReleaseClaimStore) UpdateMergeReleaseTrain(ctx context.Context, destination taskrun.MergeReleaseDestination, maxActive int, update taskrun.MergeReleaseTrainUpdate) error {
 	var claim *taskrun.TaskRun
-	err := s.TaskRunStore.UpdateMergeReleaseTrain(ctx, destination, func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
+	err := s.TaskRunStore.UpdateMergeReleaseTrain(ctx, destination, maxActive, func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
 		origins, release, err := update(runs)
 		claim = release
 		return origins, release, err

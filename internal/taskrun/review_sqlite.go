@@ -30,7 +30,7 @@ const createDeclinedReviewCommentsTable = `CREATE TABLE IF NOT EXISTS declined_r
 )`
 
 // ClaimReview saves the revision claim in an immediate transaction.
-func (s *SQLiteStore) ClaimReview(ctx context.Context, run *TaskRun, limit int) (ReviewClaim, error) {
+func (s *SQLiteStore) ClaimReview(ctx context.Context, run *TaskRun, limit, maxActive int) (ReviewClaim, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ReviewClaim{}, fmt.Errorf("beginning revision claim: %w", err)
@@ -50,8 +50,12 @@ func (s *SQLiteStore) ClaimReview(ctx context.Context, run *TaskRun, limit int) 
 	if err != nil || claim.Exhausted != nil {
 		return claim, err
 	}
-	if err := saveTaskRun(ctx, tx, run); err != nil {
+	saved, err := claimTaskRun(ctx, tx, run, maxActive)
+	if err != nil {
 		return ReviewClaim{}, err
+	}
+	if !saved {
+		return ReviewClaim{}, ErrAdmissionBlocked
 	}
 	return claim, tx.Commit()
 }

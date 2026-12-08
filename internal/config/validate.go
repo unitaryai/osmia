@@ -224,6 +224,19 @@ func trimClaudeCodeModelSettings(cc *ClaudeCodeEngineConfig) {
 // Validate checks all configuration fields for correctness.
 // It is called automatically by Load after unmarshalling.
 func (c *Config) Validate() error {
+	if source := c.Concurrency.KeyFrom; source != nil {
+		source.CustomField = strings.TrimSpace(source.CustomField)
+		if source.CustomField == "" || c.Ticketing.Backend != "shortcut" {
+			return fmt.Errorf("concurrency.key_from requires a custom_field name and the shortcut ticketing backend")
+		}
+		if c.TaskRunStore.Backend != "sqlite" {
+			return fmt.Errorf("concurrency.key_from requires taskrun_store.backend sqlite")
+		}
+		if c.CompetitiveExecution.Enabled {
+			return fmt.Errorf("concurrency.key_from cannot be combined with competitive_execution")
+		}
+	}
+
 	if cfg := c.Engines.Command; cfg != nil {
 		if err := validateCommandBackend(cfg, c.Execution.Backend); err != nil {
 			return err

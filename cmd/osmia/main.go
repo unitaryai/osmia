@@ -860,17 +860,24 @@ func main() {
 		}()
 	}
 
-	// Create the reconciler with all backends wired up.
-	var startWebhook func()
-	opts = append(opts, controller.WithJobsRecovered(func() {
-		if startWebhook != nil {
-			startWebhook()
+	var webhookSrv *http.Server
+	opts = append(opts, controller.WithStartupReady(func() {
+		if webhookSrv != nil {
+			go func() {
+				logger.Info("starting webhook server", "addr", webhookSrv.Addr)
+				if err := webhookSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					logger.Error("webhook server failed", "error", err)
+				}
+			}()
 		}
+		// Mark as ready.
+		ready.Store(true)
+		logger.Info("controller initialised and ready")
 	}))
+	// Create the reconciler with all backends wired up.
 	reconciler := controller.NewReconciler(cfg, logger, opts...)
 
 	// --- Webhook server (optional) ---
-	var webhookSrv *webhook.Server
 	if cfg.Webhook.Enabled {
 		webhookPort := cfg.Webhook.Port
 		if webhookPort == 0 {
@@ -927,26 +934,17 @@ func main() {
 		whOpts = append(whOpts, webhook.WithApprovalHandler(approvalHandler))
 
 		whHandler := &webhookAdapter{reconciler: reconciler, logger: logger}
-		webhookSrv, err = initWebhookServer(cfg.Webhook, logger, whHandler, scBackend, whOpts...)
+		if scBackend != nil && cfg.Concurrency.KeyFrom != nil {
+			whHandler.shortcutTickets = scBackend
+			whHandler.shortcutKeyField = cfg.Concurrency.KeyFrom.CustomField
+		}
+		handler, err := initWebhookServer(cfg.Webhook, logger, whHandler, scBackend, whOpts...)
 		if err != nil {
 			logger.Error("failed to create webhook server", "error", err)
 			os.Exit(1)
 		}
-		webhookAddr := fmt.Sprintf(":%d", webhookPort)
-		startWebhook = func() {
-			go func() {
-				logger.Info("starting webhook server", "addr", webhookAddr)
-				if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
-					logger.Error("webhook server failed", "error", err)
-				}
-			}()
-			logger.Info("webhook receiver enabled", "port", webhookPort)
-		}
+		webhookSrv = &http.Server{Addr: fmt.Sprintf(":%d", webhookPort), Handler: handler}
 	}
-
-	// Mark as ready.
-	ready.Store(true)
-	logger.Info("controller initialised and ready")
 
 	// Run the reconciliation loop.
 	if err := reconciler.Run(ctx, *pollInterval); err != nil && err != context.Canceled {
@@ -1186,6 +1184,10 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 	token, err := resolveSecretToken(context.Background(), k8sClient, namespace, tokenSecret, m, "SHORTCUT_API_TOKEN", "SHORTCUT_TOKEN")
 	if err != nil {
 		return nil, fmt.Errorf("reading shortcut token: %w", err)
+	}
+
+	if source := cfg.Concurrency.KeyFrom; source != nil {
+		opts = append(opts, scticket.WithCustomField(source.CustomField))
 	}
 
 	if stateName, ok, err := configStringOptional(m, "workflow_state_name"); err != nil {

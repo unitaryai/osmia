@@ -62,7 +62,8 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 
 	runs, err := r.taskRunStore.List(ctx)
 	if err != nil {
-		r.logger.WarnContext(ctx, "could not restore pull request monitoring; will try again",
+		r.reviewRestorePending = true
+		r.logger.WarnContext(ctx, "could not restore review monitoring; will retry",
 			"error", err,
 		)
 		return false
@@ -86,12 +87,14 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 				watched = append(watched, tr)
 			}
 		}
-		restored := reviewTrackingFromTaskRuns(watched, time.Now())
+		restored, pending := reviewTrackingFromTaskRuns(watched, time.Now(), r.reviewRestorePRs)
+		r.reviewRestorePRs = pending
 		for _, pr := range restored {
 			ids, err := r.taskRunStore.DeclinedReviewComments(ctx, pr.PRURL)
 			if err != nil {
 				r.logger.WarnContext(ctx, "could not restore declined review comments", "pr_url", pr.PRURL, "error", err)
 				restoredAll = false
+				pending[pr.PRURL] = struct{}{}
 				continue
 			}
 			pr.ProcessedIDs = append(pr.ProcessedIDs, ids...)
@@ -105,7 +108,8 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 			r.registerForMergeRelease(tr)
 		}
 	}
-	return restoredAll
+	r.reviewRestorePending = !restoredAll || len(r.reviewRestorePRs) != 0
+	return !r.reviewRestorePending
 }
 
 func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
@@ -125,21 +129,31 @@ func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
 // persisted TaskRuns, and how much of each PR's history was already handled.
 //
 // A watermark prevents replay when an attempt lacks exact feedback IDs.
-func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []reviewpoller.RestoredPR {
+func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time, only map[string]struct{}) ([]reviewpoller.RestoredPR, map[string]struct{}) {
 	origins := make(map[string]*taskrun.TaskRun)
 	legacyWatermarks := make(map[string]time.Time)
 	lastFollowUp := make(map[string]*taskrun.TaskRun)
 	processed := make(map[string][]string)
+	pending := make(map[string]struct{})
 
 	for _, tr := range runs {
 		if tr.Shadow {
 			continue
 		}
 		if tr.ReviewPRURL != "" {
-			if tr.State == taskrun.StateQueued || tr.ReviewClaimReleased {
+			prURL := tr.ReviewPRURL
+			if _, selected := only[prURL]; only != nil && !selected {
 				continue
 			}
-			prURL := tr.ReviewPRURL
+			if tr.State == taskrun.StateQueued {
+				if tr.PendingJobName != "" || tr.JobName != "" {
+					pending[prURL] = struct{}{}
+				}
+				continue
+			}
+			if tr.ReviewClaimReleased || tr.JobName == "" {
+				continue
+			}
 			processed[prURL] = append(processed[prURL], tr.ReviewFeedbackIDs...)
 			if last := lastFollowUp[prURL]; last == nil || tr.CreatedAt.After(last.CreatedAt) {
 				lastFollowUp[prURL] = tr
@@ -157,6 +171,9 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 			continue
 		}
 		prURL := tr.Result.MergeRequestURL
+		if _, selected := only[prURL]; only != nil && !selected {
+			continue
+		}
 		// A ticket retried to success can report the same PR more than once;
 		// keep the most recent run, whose metadata is freshest.
 		if existing, ok := origins[prURL]; !ok || tr.UpdatedAt.After(existing.UpdatedAt) {
@@ -166,6 +183,10 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 
 	restored := make([]reviewpoller.RestoredPR, 0, len(origins))
 	for prURL, tr := range origins {
+		// Defer watching this PR until its pending Job is confirmed or abandoned.
+		if _, waiting := pending[prURL]; waiting {
+			continue
+		}
 		handledUntil := tr.UpdatedAt
 		if last := legacyWatermarks[prURL]; last.After(handledUntil) {
 			handledUntil = last
@@ -192,7 +213,7 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 		}
 		restored = append(restored, pr)
 	}
-	return restored
+	return restored, pending
 }
 
 // repoURLFromPRURL derives a repository URL from a GitLab merge request or

@@ -31,17 +31,16 @@ func (request VerifiedMergeRequest) Destination() MergeReleaseDestination {
 type MergeReleaseTrainUpdate func(runs []*TaskRun) (updates []*TaskRun, claim *TaskRun, err error)
 
 // UpdateMergeReleaseTrain atomically updates a destination in the memory store.
-func (m *MemoryStore) UpdateMergeReleaseTrain(_ context.Context, destination MergeReleaseDestination, update MergeReleaseTrainUpdate) error {
+func (m *MemoryStore) UpdateMergeReleaseTrain(_ context.Context, destination MergeReleaseDestination, maxActive int, update MergeReleaseTrainUpdate) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var runs []*TaskRun
 	for _, run := range m.store {
-		if belongsToMergeReleaseTrain(run, destination) {
-			if run.MergeRelease != nil && !readableRelease(run, run.ID, run.State) {
+		if belongsToMergeReleaseTrain(&run, destination) {
+			if run.MergeRelease != nil && !readableRelease(&run, run.ID, run.State) {
 				return fmt.Errorf("unreadable release %q blocks destination %q", run.ID, destination.TargetBranch)
 			}
-			snapshot := *run
-			runs = append(runs, &snapshot)
+			runs = append(runs, &run)
 		}
 	}
 	updates, claim, err := update(runs)
@@ -52,10 +51,14 @@ func (m *MemoryStore) UpdateMergeReleaseTrain(_ context.Context, destination Mer
 		if _, exists := m.store[claim.ID]; exists {
 			return fmt.Errorf("merge release claim %q already exists", claim.ID)
 		}
-		m.store[claim.ID] = claim
+		if !m.canClaimLocked(claim, maxActive) {
+			return ErrAdmissionBlocked
+		}
+		claim.Claimed = true
+		m.store[claim.ID] = *claim
 	}
 	for _, run := range updates {
-		m.store[run.ID] = run
+		m.store[run.ID] = *run
 	}
 	return nil
 }
@@ -68,7 +71,7 @@ func belongsToMergeReleaseTrain(run *TaskRun, destination MergeReleaseDestinatio
 }
 
 // UpdateMergeReleaseTrain serialises selection and writes across SQLite handles.
-func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination MergeReleaseDestination, update MergeReleaseTrainUpdate) error {
+func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination MergeReleaseDestination, maxActive int, update MergeReleaseTrainUpdate) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -120,12 +123,12 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 		return err
 	}
 	if claim != nil {
-		saved, err := saveTaskRunIfState(ctx, tx, claim, "")
+		saved, err := claimTaskRun(ctx, tx, claim, maxActive)
 		if err != nil {
 			return err
 		}
 		if !saved {
-			return fmt.Errorf("merge release claim %q already exists", claim.ID)
+			return ErrAdmissionBlocked
 		}
 	}
 	for _, run := range updates {

@@ -51,21 +51,25 @@ func (r *Reconciler) trackRun(key string, tr *taskrun.TaskRun) {
 
 // saveFailedRun makes a failure eligible for a callback once the store accepts it.
 func (r *Reconciler) saveFailedRun(ctx context.Context, tr *taskrun.TaskRun) error {
-	if err := r.taskRunStore.Save(ctx, tr); err != nil {
+	if err := r.saveTerminalRun(ctx, tr); err != nil {
 		return err
 	}
+	r.queueFailedCallback(tr)
+	return nil
+}
+
+func (r *Reconciler) queueFailedCallback(tr *taskrun.TaskRun) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if awaitsCallback(tr) {
 		r.endedRuns = append(r.endedRuns, tr)
 	}
-	return nil
 }
 
 // awaitsCallback reports whether tr has ended, carries a callback URL and
 // has no callback record yet.
 func awaitsCallback(tr *taskrun.TaskRun) bool {
-	if tr.Shadow || tr.CallbackURL == "" || tr.Callback != nil {
+	if tr.Shadow || tr.PendingMissingJobReport || tr.CallbackURL == "" || tr.Callback != nil {
 		return false
 	}
 	_, ended := callback.EndedStatus(tr)
@@ -183,7 +187,7 @@ func claimCallbacks(runs []*taskrun.TaskRun, eligible func(*taskrun.CallbackDeli
 	var claims []callbackClaim
 	now := time.Now()
 	for _, tr := range runs {
-		if tr.Shadow || tr.CallbackURL == "" || !eligible(tr.Callback) {
+		if tr.Shadow || tr.PendingMissingJobReport || tr.CallbackURL == "" || !eligible(tr.Callback) {
 			continue
 		}
 		status, ended := callback.EndedStatus(tr)
@@ -215,7 +219,7 @@ func callbackUnfinished(record *taskrun.CallbackDelivery) bool {
 // process, and delivers its callback in the background.
 func (r *Reconciler) startCallbacks(ctx context.Context, claims []callbackClaim) {
 	for _, claim := range claims {
-		r.saveTaskRunOrLog(ctx, claim.run)
+		_ = r.saveTerminalRun(ctx, &claim.snapshot)
 		r.callbacksInFlight.Add(1)
 		go r.deliverCallback(claim)
 	}
@@ -293,7 +297,12 @@ func (r *Reconciler) recordCallbackOutcome(ctx context.Context, claim callbackCl
 	claim.run.Callback = record
 	r.mu.Unlock()
 
-	r.saveTaskRunOrLog(context.WithoutCancel(ctx), claim.run)
+	claim.snapshot.Callback = record
+	r.terminalMu.Lock()
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = r.saveTerminalRunLocked(saveCtx, &claim.snapshot)
+	cancel()
+	r.terminalMu.Unlock()
 	metrics.CallbackDeliveriesTotal.WithLabelValues(string(outcome)).Inc()
 	r.logCallbackOutcome(ctx, claim, record)
 }

@@ -6,6 +6,7 @@ package shortcut
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 const (
 	defaultBaseURL = "https://api.app.shortcut.com/api/v3"
 	backendName    = "shortcut"
+	startComment   = "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
 	requestTimeout = 10 * time.Second
 )
 
@@ -35,14 +37,22 @@ var _ ticketing.Backend = (*ShortcutBackend)(nil)
 
 // scStory is the subset of the Shortcut Story response we parse.
 type scStory struct {
-	ID              int       `json:"id"`
-	Name            string    `json:"name"`
-	Description     string    `json:"description"`
-	AppURL          string    `json:"app_url"`
-	Labels          []scLabel `json:"labels"`
-	OwnerIDs        []string  `json:"owner_ids"`
-	ExternalLinks   []string  `json:"external_links"`
-	WorkflowStateID int64     `json:"workflow_state_id"`
+	ID              int                  `json:"id"`
+	Name            string               `json:"name"`
+	Description     string               `json:"description"`
+	AppURL          string               `json:"app_url"`
+	Labels          []scLabel            `json:"labels"`
+	OwnerIDs        []string             `json:"owner_ids"`
+	ExternalLinks   []string             `json:"external_links"`
+	WorkflowStateID int64                `json:"workflow_state_id"`
+	CreatedAt       time.Time            `json:"created_at"`
+	MovedAt         time.Time            `json:"moved_at"`
+	CustomFields    []scCustomFieldValue `json:"custom_fields"`
+}
+
+type scCustomFieldValue struct {
+	FieldID string `json:"field_id"`
+	Value   string `json:"value"`
 }
 
 // scLabel is the subset of a Shortcut label response we parse.
@@ -112,10 +122,19 @@ type ShortcutBackend struct {
 	failureStateName        string
 	workflows               []scWorkflow // cached at Init; used for per-story state lookups
 	triggerMappingByStateID map[int64]int
+	customFieldName         string
+	customFieldID           string
+	tokenMemberMu           sync.Mutex
+	tokenMemberID           string
 }
 
 // Option is a functional option for configuring a ShortcutBackend.
 type Option func(*ShortcutBackend)
+
+// WithCustomField exposes a named Shortcut custom field on fetched tickets.
+func WithCustomField(name string) Option {
+	return func(b *ShortcutBackend) { b.customFieldName = name }
+}
 
 // WithBaseURL sets a custom API base URL.
 func WithBaseURL(url string) Option {
@@ -325,6 +344,13 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 	if err := b.validateFailureState(); err != nil {
 		return fmt.Errorf("validating failure_state_name: %w", err)
 	}
+
+	if b.customFieldName != "" {
+		if err := b.resolveCustomField(ctx); err != nil {
+			return err
+		}
+	}
+
 	return b.initOwners(ctx)
 }
 
@@ -335,6 +361,27 @@ func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
 			b.triggerMappingByStateID[id] = mappingIndex
 		}
 	}
+}
+
+func (b *ShortcutBackend) resolveCustomField(ctx context.Context) error {
+	body, err := b.doGet(ctx, b.baseURL+"/custom-fields")
+	if err != nil {
+		return fmt.Errorf("listing Shortcut custom fields: %w", err)
+	}
+	var fields []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return fmt.Errorf("decoding Shortcut custom fields: %w", err)
+	}
+	for _, field := range fields {
+		if field.Name == b.customFieldName && field.ID != "" {
+			b.customFieldID = field.ID
+			return nil
+		}
+	}
+	return fmt.Errorf("no Shortcut custom field named %q", b.customFieldName)
 }
 
 func (b *ShortcutBackend) validateFailureState() error {
@@ -506,17 +553,18 @@ type searchResponse struct {
 // mapping's trigger state, merges the results, deduplicates by story ID, and
 // applies label filtering. If some—but not all—queries fail, the
 // failures are logged as warnings and the partial results are returned. An
-// error is returned only when every query fails.
-//
-// PollReadyTickets returns the first page of each configured trigger state.
+// error is returned when every query fails, or when any query fails in keyed mode.
 func (b *ShortcutBackend) PollReadyTickets(ctx context.Context) ([]ticketing.Ticket, error) {
 	var tickets []ticketing.Ticket
 	// Execute one query per trigger state. Tolerate individual failures but
 	// return an error if every query fails.
-	err := b.pollTickets(ctx, false, func(ticket ticketing.Ticket) bool {
+	err := b.pollTickets(ctx, b.customFieldID != "", func(ticket ticketing.Ticket) bool {
 		tickets = append(tickets, ticket)
 		return true
 	})
+	if err != nil && b.customFieldName != "" {
+		return nil, err
+	}
 	return tickets, err
 }
 
@@ -560,7 +608,7 @@ func (b *ShortcutBackend) pollTickets(ctx context.Context, followNext bool, visi
 			lastErr = err
 		}
 	}
-	if !readPage {
+	if !readPage || (b.customFieldName != "" && lastErr != nil) {
 		return fmt.Errorf("polling ready tickets: %w", lastErr)
 	}
 	return nil
@@ -671,7 +719,7 @@ func (b *ShortcutBackend) ReadyTicket(ctx context.Context, storyID int) (*ticket
 	defer cancel()
 
 	story, err := b.fetchStory(ctx, strconv.Itoa(storyID))
-	if errors.Is(err, httpStatusError(http.StatusNotFound)) {
+	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
 		b.logger.WarnContext(ctx, "shortcut story no longer exists", "story_id", storyID)
 		return nil, nil
 	}
@@ -691,19 +739,41 @@ func (b *ShortcutBackend) eligibleTicket(story scStory) *ticketing.Ticket {
 		return nil
 	}
 
+	ticket := b.storyTicket(story)
+	return &ticket
+}
+
+// FetchTicket returns the full story behind a Shortcut webhook or follow-up.
+func (b *ShortcutBackend) FetchTicket(ctx context.Context, ticketID string) (ticketing.Ticket, error) {
+	story, err := b.fetchStory(ctx, ticketID)
+	if err != nil {
+		return ticketing.Ticket{}, err
+	}
+	return b.storyTicket(story), nil
+}
+
+func (b *ShortcutBackend) storyTicket(story scStory) ticketing.Ticket {
 	labels := make([]string, 0, len(story.Labels))
 	for _, label := range story.Labels {
 		labels = append(labels, label.Name)
 	}
-	return &ticketing.Ticket{
-		ID:          strconv.Itoa(story.ID),
-		Title:       story.Name,
-		Description: story.Description,
-		TicketType:  "story",
-		Labels:      labels,
-		ExternalURL: story.AppURL,
-		RepoURL:     repoURLFromLinks(story.ExternalLinks),
+	readyAt := story.MovedAt
+	if readyAt.IsZero() {
+		readyAt = story.CreatedAt
 	}
+
+	ticket := ticketing.Ticket{
+		ID: strconv.Itoa(story.ID), Title: story.Name, Description: story.Description,
+		TicketType: "story", Labels: labels, ExternalURL: story.AppURL,
+		RepoURL: repoURLFromLinks(story.ExternalLinks), ReadyAt: readyAt,
+	}
+	for _, field := range story.CustomFields {
+		if b.customFieldID != "" && field.FieldID == b.customFieldID {
+			ticket.CustomFields = map[string]string{b.customFieldName: field.Value}
+			break
+		}
+	}
+	return ticket
 }
 
 func hasExcludedLabel(storyLabels []scLabel, excluded []string) bool {
@@ -752,13 +822,13 @@ func (b *ShortcutBackend) workflowForState(stateID int64) *scWorkflow {
 }
 
 func (b *ShortcutBackend) fetchStory(ctx context.Context, ticketID string) (scStory, error) {
-	var story scStory
-	body, err := b.doGet(ctx, fmt.Sprintf("%s/stories/%s", b.baseURL, ticketID))
+	body, err := b.doGet(ctx, b.baseURL+"/stories/"+url.PathEscape(ticketID))
 	if err != nil {
-		return story, fmt.Errorf("fetching story %s: %w", ticketID, err)
+		return scStory{}, fmt.Errorf("fetching story %s: %w", ticketID, err)
 	}
+	var story scStory
 	if err := json.Unmarshal(body, &story); err != nil {
-		return story, fmt.Errorf("decoding story %s: %w", ticketID, err)
+		return scStory{}, fmt.Errorf("decoding story %s: %w", ticketID, err)
 	}
 	return story, nil
 }
@@ -789,29 +859,29 @@ func findDoneStateInWorkflow(wf *scWorkflow) (int64, error) {
 	return 0, fmt.Errorf("no done-type state found in workflow %q", wf.Name)
 }
 
-// resolveInProgressStateName returns the in-progress state name to use for the
-// given story. It fetches the story to find its current workflow_state_id, then
-// matches that against the configured WorkflowMappings to pick the right
-// InProgressState. If no mapping matches (the story may have already moved), it
-// falls back to the first mapping's InProgressState with a warning. Returns an
-// empty string when no mappings have an InProgressState configured.
-func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string) (string, error) {
+// resolveInProgressStateName returns the destination for the current trigger
+// state and reports whether the story is already at a configured destination.
+func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string) (string, bool, error) {
 	if len(b.workflowMappings) == 0 {
-		return b.inProgressStateName, nil
+		return b.inProgressStateName, false, nil
 	}
 
-	// Fetch the story to determine its current trigger state.
-	body, err := b.doGet(ctx, fmt.Sprintf("%s/stories/%s", b.baseURL, ticketID))
+	story, err := b.fetchStory(ctx, ticketID)
 	if err != nil {
-		return "", fmt.Errorf("fetching story %s: %w", ticketID, err)
-	}
-	var story scStory
-	if err := json.Unmarshal(body, &story); err != nil {
-		return "", fmt.Errorf("decoding story %s: %w", ticketID, err)
+		return "", false, err
 	}
 
 	if index, ok := b.triggerMappingByStateID[story.WorkflowStateID]; ok {
-		return b.workflowMappings[index].InProgressState, nil
+		return b.workflowMappings[index].InProgressState, false, nil
+	}
+	for _, wf := range b.workflows {
+		for _, state := range wf.States {
+			if state.ID == story.WorkflowStateID && slices.ContainsFunc(b.workflowMappings, func(mapping WorkflowMapping) bool {
+				return strings.EqualFold(mapping.InProgressState, state.Name)
+			}) {
+				return state.Name, true, nil
+			}
+		}
 	}
 
 	// No exact match — the story may have already advanced. Fall back to the
@@ -822,7 +892,7 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 		slog.Int64("current_state_id", story.WorkflowStateID),
 		slog.String("fallback_in_progress_state", fallback),
 	)
-	return fallback, nil
+	return fallback, false, nil
 }
 
 // MarkInProgress signals that Osmia has started working on the story. It
@@ -832,20 +902,98 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 // story's current workflow_state_id to each mapping's trigger state IDs.
 func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) error {
 	// Post a start comment so humans can see progress on the Shortcut board.
-	startComment := "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
 	if err := b.AddComment(ctx, ticketID, startComment); err != nil {
 		// Non-fatal: log and continue — the agent should not be blocked by a
 		// comment failure.
-		b.logger.Warn("failed to post start comment on story",
+		b.logger.WarnContext(ctx, "failed to ensure start comment on story",
 			slog.String("ticket_id", ticketID),
 			slog.String("error", err.Error()),
 		)
 	}
+	return b.moveStoryInProgress(ctx, ticketID)
+}
 
+// MarkRunInProgress checks for an existing task-run start comment before updating the story.
+func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error {
+	if taskRunID == "" {
+		return b.MarkInProgress(ctx, ticketID)
+	}
+	commentErr := b.RetryRunStartComment(ctx, ticketID, taskRunID)
+	if err := b.moveStoryInProgress(ctx, ticketID); err != nil {
+		return err
+	}
+	return commentErr
+}
+
+// RetryRunStartComment ensures the run has a start comment without moving the story.
+func (b *ShortcutBackend) RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error {
+	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
+		// A comment endpoint's 404 does not mean the story is gone.
+		return fmt.Errorf("%w on story %s: %v", ticketing.ErrRunStartCommentPending, ticketID, err)
+	}
+	return nil
+}
+
+func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {
+	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(taskRunID)))
+	endpoint := fmt.Sprintf("%s/stories/%s/comments", b.baseURL, url.PathEscape(ticketID))
+	body, err := b.doGet(ctx, endpoint)
+	if err != nil {
+		return fmt.Errorf("listing story comments: %w", err)
+	}
+	var comments []struct {
+		AuthorID string `json:"author_id"`
+		Text     string `json:"text"`
+	}
+	if err := json.Unmarshal(body, &comments); err != nil {
+		return fmt.Errorf("decoding story comments: %w", err)
+	}
+	memberID, err := b.authenticatedMemberID(ctx)
+	if err != nil {
+		return err
+	}
+	for _, existing := range comments {
+		if existing.AuthorID == memberID && slices.Contains(strings.Split(existing.Text, "\n"), marker) {
+			return nil
+		}
+	}
+	return b.AddComment(ctx, ticketID, startComment+"\n\n"+marker)
+}
+
+func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, error) {
+	b.tokenMemberMu.Lock()
+	memberID := b.tokenMemberID
+	b.tokenMemberMu.Unlock()
+	if memberID != "" {
+		return memberID, nil
+	}
+	body, err := b.doGet(ctx, b.baseURL+"/member")
+	if err != nil {
+		return "", fmt.Errorf("fetching authenticated shortcut member: %w", err)
+	}
+	var member scMember
+	if err := json.Unmarshal(body, &member); err != nil {
+		return "", fmt.Errorf("decoding authenticated shortcut member: %w", err)
+	}
+	if member.ID == "" {
+		return "", errors.New("authenticated shortcut member has no id")
+	}
+	b.tokenMemberMu.Lock()
+	defer b.tokenMemberMu.Unlock()
+	if b.tokenMemberID == "" {
+		b.tokenMemberID = member.ID
+	}
+	return b.tokenMemberID, nil
+}
+
+func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string) error {
 	// Determine which in-progress state name to use for this story.
-	inProgressStateName, err := b.resolveInProgressStateName(ctx, ticketID)
+	inProgressStateName, alreadyMoved, err := b.resolveInProgressStateName(ctx, ticketID)
 	if err != nil {
 		return fmt.Errorf("resolving in-progress state for story %s: %w", ticketID, err)
+	}
+	if alreadyMoved {
+		return nil
 	}
 
 	if inProgressStateName == "" {
@@ -996,12 +1144,6 @@ func (b *ShortcutBackend) addLabel(ctx context.Context, ticketID string, label s
 	return nil
 }
 
-type httpStatusError int
-
-func (s httpStatusError) Error() string {
-	return fmt.Sprintf("unexpected status %d", s)
-}
-
 // doGet performs a GET request and returns the response body.
 func (b *ShortcutBackend) doGet(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -1017,7 +1159,7 @@ func (b *ShortcutBackend) doGet(ctx context.Context, url string) ([]byte, error)
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, httpStatusError(resp.StatusCode)
+		return nil, ticketing.HTTPStatusError(resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -1048,7 +1190,7 @@ func (b *ShortcutBackend) doPost(ctx context.Context, url string, payload any) (
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, ticketing.HTTPStatusError(resp.StatusCode)
 	}
 
 	respBody, err := io.ReadAll(resp.Body)
@@ -1079,7 +1221,7 @@ func (b *ShortcutBackend) doPut(ctx context.Context, url string, payload any) er
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return ticketing.HTTPStatusError(resp.StatusCode)
 	}
 	return nil
 }

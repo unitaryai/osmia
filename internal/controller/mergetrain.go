@@ -8,28 +8,51 @@ import (
 	"time"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 )
 
+var errReleaseOriginNeedsKey = errors.New("release origin needs a concurrency key")
+
 func (r *Reconciler) reconcileMergeReleaseTrain(ctx context.Context, destination taskrun.MergeReleaseDestination) error {
-	var claim *taskrun.TaskRun
+	var claim, unkeyed *taskrun.TaskRun
 	var comments, duplicates []*taskrun.TaskRun
-	err := r.taskRunStore.UpdateMergeReleaseTrain(ctx, destination, func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
-		train := inspectMergeReleaseTrain(runs)
-		if len(train.queued) == 0 {
-			return nil, nil, nil
-		}
-		comments, duplicates = train.closeSuperseded()
-		if !train.inFlight && train.newest != nil {
+	for {
+		claim, comments, duplicates = nil, nil, nil
+		err := r.taskRunStore.UpdateMergeReleaseTrain(ctx, destination, r.maxConcurrentJobs(), func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
+			train := inspectMergeReleaseTrain(runs)
+			if len(train.queued) == 0 {
+				return nil, nil, nil
+			}
+			comments, duplicates = train.closeSuperseded()
+			if train.inFlight || train.newest == nil {
+				return comments, nil, nil
+			}
+			origin := train.newest
+			if origin.ConcurrencyKey == "" && r.config.Concurrency.KeyFrom != nil && useCaseFor(origin) == usecase.NameTicketing {
+				unkeyed = origin
+				return nil, nil, errReleaseOriginNeedsKey
+			}
 			var claimErr error
-			claim, claimErr = r.newMergeReleaseClaim(train.newest, observedReleaseKey(train.newest))
+			claim, claimErr = r.newMergeReleaseClaim(origin, observedReleaseKey(origin))
 			return comments, claim, claimErr
+		})
+		if errors.Is(err, taskrun.ErrAdmissionBlocked) {
+			return nil
 		}
-		return comments, nil, nil
-	})
-	if err != nil {
-		return fmt.Errorf("updating merge release train: %w", err)
+		if !errors.Is(err, errReleaseOriginNeedsKey) {
+			if err != nil {
+				return fmt.Errorf("updating merge release train: %w", err)
+			}
+			break
+		}
+		// Fetch the story outside the store transaction, then recheck the train.
+		origin, err := r.backfillStoredConcurrencyKey(ctx, unkeyed)
+		if err != nil || origin.ConcurrencyKey == "" {
+			return err
+		}
 	}
+
 	// Only the holder of the current claim may submit its Job.
 	var launchErr error
 	if claim != nil {
@@ -156,7 +179,7 @@ func (r *Reconciler) verifiedReleaseBackend(request *taskrun.VerifiedMergeReques
 
 func (r *Reconciler) retryExpiredReleaseClaim(ctx context.Context, expired *taskrun.TaskRun) error {
 	var retry, failed *taskrun.TaskRun
-	err := r.taskRunStore.UpdateMergeReleaseTrain(ctx, expired.MergeRelease.Request.Destination(), func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
+	err := r.taskRunStore.UpdateMergeReleaseTrain(ctx, expired.MergeRelease.Request.Destination(), r.maxConcurrentJobs(), func(runs []*taskrun.TaskRun) ([]*taskrun.TaskRun, *taskrun.TaskRun, error) {
 		var current, origin *taskrun.TaskRun
 		for _, run := range runs {
 			switch run.ID {

@@ -241,7 +241,7 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 	tr.MergeVerificationURL = ""
 	r.mu.Unlock()
 	if !mergeOrigin {
-		r.saveTaskRunOrLog(ctx, tr)
+		_ = r.saveTerminalRun(ctx, tr)
 	}
 	if verified != nil {
 		r.watchVerifiedMergeOrigin(ctx, &completed, verified)

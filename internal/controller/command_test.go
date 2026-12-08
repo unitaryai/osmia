@@ -710,7 +710,7 @@ func TestRepositorySecretRefusalFailsTaskRun(t *testing.T) {
 			})
 			tb := newMockTicketing(nil)
 			k8s := fake.NewSimpleClientset()
-			store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
+			store := taskrun.NewMemoryStore()
 			sessions := sessionstore.NewPerTaskRunPVCStore(k8s, "test-ns", "", "", testLogger())
 			r := NewReconciler(cfg, testLogger(), WithEngine(eng), WithTicketing(tb),
 				WithJobBuilder(&mockJobBuilder{}), WithK8sClient(k8s), WithNamespace("test-ns"), WithTaskRunStore(store), WithSessionStore(sessions))

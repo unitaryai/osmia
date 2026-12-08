@@ -15,6 +15,7 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
 const (
@@ -26,10 +27,18 @@ const (
 // request. Unlike ProcessTicket, it skips ticketing backend calls (no
 // MarkInProgress) and sets the review-specific TaskRun fields.
 func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.FollowUpRequest) bool {
+	launched, _ := r.processQueuedFollowUp(ctx, req)
+	return launched
+}
+
+func (r *Reconciler) processQueuedFollowUp(ctx context.Context, req reviewpoller.FollowUpRequest) (launched, deferred bool) {
 	if r.config.Shadow {
-		return false
+		return false, false
 	}
 	launched, retry, err := r.dispatchReviewFollowUp(ctx, req)
+	if errors.Is(err, taskrun.ErrAdmissionBlocked) {
+		return false, true
+	}
 	if !launched && !retry && len(req.Comments) != 0 {
 		if recordErr := r.taskRunStore.RecordDeclinedReviewComments(ctx, req.PRURL, req.CommentIDs()); recordErr != nil {
 			err = errors.Join(err, recordErr)
@@ -42,10 +51,14 @@ func (r *Reconciler) processFollowUpTask(ctx context.Context, req reviewpoller.F
 	if r.reviewPoller != nil {
 		r.reviewPoller.FinishFollowUp(req, retry)
 	}
-	return launched
+	return launched, false
 }
 
 func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpoller.FollowUpRequest) (launched, retry bool, err error) {
+	key, eligible, err := r.reviewConcurrencyKey(ctx, req)
+	if err != nil || !eligible {
+		return false, err != nil, err
+	}
 	if req.EngineName == "" || r.k8sClient == nil {
 		return false, false, fmt.Errorf("review follow-up requires a verified engine and Kubernetes client")
 	}
@@ -73,6 +86,7 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 	if err != nil {
 		return false, false, err
 	}
+	tr.ConcurrencyKey = key
 	tr.JobName = job.Name
 	tr.EngineChain = []string{tr.CurrentEngine}
 	launchCtx, cancel := context.WithTimeout(ctx, reviewLaunchTimeout)
@@ -84,7 +98,7 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 	if limit <= 0 {
 		limit = 3
 	}
-	claim, err := r.taskRunStore.ClaimReview(ctx, tr, limit)
+	claim, err := r.taskRunStore.ClaimReview(ctx, tr, limit, r.maxConcurrentJobs())
 	if errors.Is(err, taskrun.ErrReviewActive) || errors.Is(err, taskrun.ErrReviewFeedbackHandled) {
 		return false, true, nil
 	}
@@ -141,6 +155,29 @@ func (r *Reconciler) dispatchReviewFollowUp(ctx context.Context, req reviewpolle
 		r.reviewPoller.AcknowledgeFollowUp(ctx, backend, req)
 	}
 	return true, false, nil
+}
+
+func (r *Reconciler) reviewConcurrencyKey(ctx context.Context, req reviewpoller.FollowUpRequest) (string, bool, error) {
+	if r.config.Concurrency.KeyFrom == nil {
+		return "", true, nil
+	}
+	fetcher, ok := r.ticketing.(ticketing.TicketFetcher)
+	if !ok {
+		return "", false, fmt.Errorf("ticketing backend cannot fetch the parent story")
+	}
+	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+	defer cancel()
+	parent, err := fetcher.FetchTicket(ctx, req.TicketID)
+	if err != nil {
+		return "", false, err
+	}
+	key, eligible := r.concurrencyKey(ctx, parent)
+	if eligible {
+		return key, true, nil
+	}
+	message := fmt.Sprintf("Osmia could not process the review follow-up for %s because the %q field is empty. Set the field and request the follow-up again.",
+		req.PRURL, r.config.Concurrency.KeyFrom.CustomField)
+	return "", false, r.ticketing.AddComment(ctx, req.TicketID, message)
 }
 
 func (r *Reconciler) pendingReviewFeedback(ctx context.Context, req reviewpoller.FollowUpRequest) (reviewpoller.FollowUpRequest, bool, error) {
@@ -206,6 +243,10 @@ func (r *Reconciler) recoverReviewClaims(ctx context.Context) {
 }
 
 func (r *Reconciler) recoverReviewClaim(ctx context.Context, tr *taskrun.TaskRun) error {
+	tr, err := r.backfillStoredConcurrencyKey(ctx, tr)
+	if err != nil || tr.State != taskrun.StateQueued {
+		return err
+	}
 	exists, err := r.jobExists(ctx, tr.JobName)
 	if err != nil {
 		return err
@@ -260,11 +301,7 @@ func (r *Reconciler) resolveReviewClaim(ctx context.Context, tr *taskrun.TaskRun
 	}
 	r.queueReviewBudgetNotice(resolved)
 	if started && r.adoptTaskRun(resolved) {
-		metrics.ActiveJobs.Inc()
 		metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
-		if r.engineEmitsStream(resolved.CurrentEngine) {
-			r.startStreamReader(ctx, resolved)
-		}
 	}
 	return nil
 }

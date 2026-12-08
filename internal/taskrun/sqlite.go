@@ -150,6 +150,75 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	return nil
 }
 
+// Claim inserts the admission record in a single SQLite write statement.
+func (s *SQLiteStore) Claim(ctx context.Context, tr *TaskRun, maxActive int) (bool, error) {
+	return claimTaskRun(ctx, s.db, tr, maxActive)
+}
+
+func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, maxActive int) (bool, error) {
+	claim := *tr
+	claim.Claimed = true
+	content, err := json.Marshal(&claim)
+	if err != nil {
+		return false, fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
+	}
+
+	// The promoted timestamp has second precision. Read the fractional part
+	// from the JSON to order legacy rows updated in the same second.
+	result, err := executor.ExecContext(ctx, `
+		WITH active AS (
+			SELECT ticket_id, idempotency_key, content_json FROM task_runs AS run
+			WHERE id != ? AND state NOT IN ('Succeeded', 'TimedOut')
+			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
+			  AND json_extract(content_json, '$.shadow') IS NOT 1
+			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1
+			       OR (json_extract(content_json, '$.review_pr_url') != '' AND job_name != ''))
+			  AND (NULLIF(json_extract(content_json, '$.tournament_id'), '') IS NOT NULL OR id = (
+				SELECT latest.id FROM task_runs AS latest
+				WHERE latest.idempotency_key = run.idempotency_key
+				ORDER BY latest.updated_at DESC,
+					CASE WHEN substr(json_extract(latest.content_json, '$.updated_at'), 20, 1) = '.'
+						THEN CAST(substr(json_extract(latest.content_json, '$.updated_at'), 20) AS REAL)
+						ELSE 0 END DESC,
+					latest.id DESC
+				LIMIT 1
+			  ))
+		)
+		INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE (SELECT COUNT(*) FROM active) < ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM active
+			WHERE CASE
+				WHEN ? IN ('incident-triage', 'review')
+					THEN json_extract(content_json, '$.use_case') = ? AND idempotency_key = ?
+				WHEN json_extract(content_json, '$.use_case') IN ('incident-triage', 'review')
+					THEN 0
+				ELSE COALESCE(NULLIF(json_extract(content_json, '$.parent_ticket_id'), ''), ticket_id) = ?
+			END
+			OR (? != '' AND json_extract(content_json, '$.concurrency_key') = ?)
+		  )
+		ON CONFLICT(id) DO UPDATE SET
+			job_name = excluded.job_name,
+			content_json = excluded.content_json,
+			updated_at = excluded.updated_at
+		WHERE task_runs.state = 'NeedsHuman' AND excluded.state = 'NeedsHuman'
+		  AND task_runs.ticket_id = excluded.ticket_id
+		  AND task_runs.idempotency_key = excluded.idempotency_key`,
+		tr.ID, tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
+		tr.CreatedAt.UTC().Format(time.RFC3339), tr.UpdatedAt.UTC().Format(time.RFC3339),
+		maxActive, tr.UseCase, tr.UseCase, tr.IdempotencyKey, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
+	if err != nil {
+		return false, fmt.Errorf("claiming task run %q: %w", tr.ID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("checking claim for task run %q: %w", tr.ID, err)
+	}
+	tr.Claimed = rows == 1
+	return tr.Claimed, nil
+}
+
 // A shadow rejection without a selected engine never reserved a launch.
 const shadowIntakeFailure = `state = 'Failed' AND job_name = ''
 	AND json_extract(content_json, '$.shadow') IS 1

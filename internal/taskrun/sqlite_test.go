@@ -430,3 +430,30 @@ func TestSQLiteStore_LoadsRecordWithoutTicketLabels(t *testing.T) {
 	assert.Equal(t, "https://github.com/org/repo", got.RepoURL)
 	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
 }
+
+func TestSQLiteClaimIgnoresSupersededRunningRows(t *testing.T) {
+	for _, ticketID := range []string{"original-story", "another-story"} {
+		t.Run(ticketID, func(t *testing.T) {
+			ctx := t.Context()
+			store := newTestSQLiteStore(t, ":memory:")
+			old := New("z-old", "original-story-1", "original-story", "codex")
+			old.State = StateRunning
+			old.UpdatedAt = time.Date(2026, 1, 1, 0, 0, 0, 100, time.UTC)
+			require.NoError(t, store.Save(ctx, old))
+
+			latest := New("a-latest", old.IdempotencyKey, old.TicketID, "codex")
+			latest.State = StateSucceeded
+			latest.UpdatedAt = old.UpdatedAt.Add(time.Nanosecond)
+			require.NoError(t, store.Save(ctx, latest))
+
+			next := New("next", ticketID+"-1", ticketID, "codex")
+			limit := 1
+			if ticketID == old.TicketID {
+				limit = 2
+			}
+			claimed, err := store.Claim(ctx, next, limit)
+			require.NoError(t, err)
+			assert.True(t, claimed)
+		})
+	}
+}

@@ -160,10 +160,10 @@ This requires a mounted, writable path. The Helm chart's `persistence.enabled: t
 
 On startup the controller reads the store back for two things:
 
-- **Running jobs.** Every `Running` TaskRun whose Kubernetes Job still exists is tracked again. The controller re-reads the agent's log from the start, so the result, including the merge request URL, is collected and the ticket completed as if there had been no restart. A `Running` TaskRun whose Job no longer exists is left unchanged. Tournament runs are not restored, because tournament progress is held in memory.
+- **Running jobs.** Osmia recovers the latest run per idempotency key. A Job that still exists is tracked again even if its story was deleted. The controller re-reads the agent's log from the start to collect the result. If the Job is missing, Osmia fails the run, logs its ID and reports the failure on the associated ticket where applicable. Superseded rows stay in history and do not take admission slots. Surviving tournament Jobs still use capacity until they finish, because tournament progress is held in memory.
 - **Watched PRs and MRs** (see [Review response](../getting-started/configuration.md#review-response)).
 
-TaskRuns waiting for an approval, and queued or retrying runs that had not started a Job, are not restored yet. With the in-memory store there is nothing to read back, so a restart forgets every in-flight TaskRun. See [ADR 0001](../adr/0001-taskrun-store-sqlite-not-crd.md) for the reasoning behind choosing SQLite over a `TaskRun` CRD.
+Osmia can reclaim pending approvals when capacity is available. An unconfirmed Job create holds its claim during the settle window so that recovery can adopt a Job whose create response was lost. With the in-memory store a restart forgets every in-flight TaskRun. See [ADR 0001](../adr/0001-taskrun-store-sqlite-not-crd.md) for the reasoning behind choosing SQLite over a `TaskRun` CRD.
 
 ## Real-time monitoring
 

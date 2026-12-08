@@ -177,6 +177,16 @@ func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	return out
 }
 
+// RequeueFollowUps keeps deferred requests ahead of newly discovered work.
+func (p *Poller) RequeueFollowUps(requests []FollowUpRequest) {
+	if len(requests) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.followUps = append(requests, p.followUps...)
+}
+
 // FinishFollowUp releases the reservation and consumes feedback handed to a job
 // or permanently declined. A retry leaves the feedback eligible for the next poll.
 func (p *Poller) FinishFollowUp(req FollowUpRequest, retry bool) {

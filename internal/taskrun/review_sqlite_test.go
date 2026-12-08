@@ -34,7 +34,7 @@ func TestSQLiteReviewClaimSerialisesCompetingTransactions(t *testing.T) {
 			run.ReviewPRURL, run.JobName = "mr", id
 			run.ReviewFeedbackIDs = []string{id}
 			<-start
-			_, err := store.ClaimReview(ctx, run, 1)
+			_, err := store.ClaimReview(ctx, run, 1, 5)
 			outcomes <- err
 		}()
 	}
@@ -112,4 +112,52 @@ func TestSQLiteReviewNoticeLeavesStoreAvailableDuringPost(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+func TestReviewAndReleaseShareLiveAdmission(t *testing.T) {
+	for _, name := range []string{"memory", "sqlite"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			var store TaskRunStore = NewMemoryStore()
+			if name == "sqlite" {
+				db, err := NewSQLiteStore(ctx, filepath.Join(t.TempDir(), "runs.db"), testLogger())
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, db.Close()) })
+				store = db
+			}
+
+			shadow := New("shadow", "shadow", "story", "codex")
+			shadow.Shadow, shadow.State, shadow.ConcurrencyKey = true, StateRunning, "shared"
+			require.NoError(t, store.Save(ctx, shadow))
+
+			followUp := New("review", "review", "revision", "codex")
+			followUp.ParentTicketID, followUp.ConcurrencyKey = "story", "shared"
+			followUp.ReviewPRURL, followUp.JobName = "mr", "review-job"
+			_, err := store.ClaimReview(ctx, followUp, 3, 1)
+			require.NoError(t, err)
+
+			release := New("release", "release", "release-story", "command")
+			release.State, release.ConcurrencyKey = StateLaunching, "shared"
+			claimRelease := func(limit int) error {
+				return store.UpdateMergeReleaseTrain(ctx, MergeReleaseDestination{}, limit,
+					func([]*TaskRun) ([]*TaskRun, *TaskRun, error) { return nil, release, nil })
+			}
+			require.ErrorIs(t, claimRelease(1), ErrAdmissionBlocked)
+			require.ErrorIs(t, claimRelease(2), ErrAdmissionBlocked)
+
+			_, err = store.ResolveReviewClaim(ctx, followUp.ID, StateQueued, StateFailed, true)
+			require.NoError(t, err)
+			require.NoError(t, claimRelease(1))
+
+			story := New("story", "story", "new-story", "codex")
+			story.ConcurrencyKey = "shared"
+			claimed, err := store.Claim(ctx, story, 2)
+			require.NoError(t, err)
+			assert.False(t, claimed)
+			story.ConcurrencyKey = "other"
+			claimed, err = store.Claim(ctx, story, 1)
+			require.NoError(t, err)
+			assert.False(t, claimed)
+		})
+	}
 }

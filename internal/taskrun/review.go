@@ -63,17 +63,20 @@ func (tr *TaskRun) CountsAsReviewAttempt() bool {
 }
 
 // ClaimReview checks the budget and active run before recording the claim.
-func (m *MemoryStore) ClaimReview(_ context.Context, run *TaskRun, limit int) (ReviewClaim, error) {
+func (m *MemoryStore) ClaimReview(_ context.Context, run *TaskRun, limit, maxActive int) (ReviewClaim, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	runs := make([]*TaskRun, 0, len(m.store))
 	for _, previous := range m.store {
-		runs = append(runs, previous)
+		runs = append(runs, &previous)
 	}
 	claim, err := checkReviewClaim(runs, run, limit)
 	if err == nil && claim.Exhausted == nil {
-		saved := *run
-		m.store[run.ID] = &saved
+		if !m.canClaimLocked(run, maxActive) {
+			return ReviewClaim{}, ErrAdmissionBlocked
+		}
+		run.Claimed = true
+		m.store[run.ID] = *run
 	}
 	return claim, err
 }
@@ -82,11 +85,12 @@ func (m *MemoryStore) ClaimReview(_ context.Context, run *TaskRun, limit int) (R
 func (m *MemoryStore) BeginReviewSubmission(_ context.Context, id string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	tr := m.store[id]
-	if tr == nil || tr.State != StateQueued || tr.ReviewSubmissionStarted {
+	tr, exists := m.store[id]
+	if !exists || tr.State != StateQueued || tr.ReviewSubmissionStarted {
 		return false, nil
 	}
 	tr.ReviewSubmissionStarted = true
+	m.store[id] = tr
 	return true, nil
 }
 
@@ -94,13 +98,13 @@ func (m *MemoryStore) BeginReviewSubmission(_ context.Context, id string) (bool,
 func (m *MemoryStore) ResolveReviewClaim(_ context.Context, id string, from, state State, released bool) (*TaskRun, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	tr := m.store[id]
-	if tr == nil || tr.State != from {
+	tr, exists := m.store[id]
+	if !exists || tr.State != from {
 		return nil, nil
 	}
-	resolved := *tr
+	resolved := tr
 	resolved.resolveReview(state, released)
-	m.store[id] = &resolved
+	m.store[id] = resolved
 	return &resolved, nil
 }
 

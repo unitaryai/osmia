@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/unitaryai/osmia/internal/reviewpoller"
+	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
@@ -50,7 +51,22 @@ func (r *Reconciler) AdmitIncidentEvent(ctx context.Context, evt webhook.Inciden
 	if err != nil || inProgress {
 		return err
 	}
-	return r.ProcessIncidentEvent(ctx, evt)
+	err = r.processIncidentEvent(ctx, evt, true)
+	if errors.Is(err, taskrun.ErrAdmissionBlocked) {
+		return webhook.ErrTicketsAtCapacity
+	}
+	return err
+}
+
+func (r *Reconciler) reserveWebhookRun(ctx context.Context, tr *taskrun.TaskRun) error {
+	claimed, err := r.claimTicketRun(ctx, tr)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return taskrun.ErrAdmissionBlocked
+	}
+	return nil
 }
 
 // checkAdmission decides whether the work tracked under idempotencyKey may
@@ -116,7 +132,7 @@ func (r *Reconciler) admitFollowUps(ctx context.Context, reqs []reviewpoller.Fol
 	r.pendingFollowUps = nil
 	for i, req := range queue {
 		if active, limit := r.activeJobCount(), r.maxConcurrentJobs(); !r.jobsRecovered.Load() || active >= limit {
-			r.pendingFollowUps = queue[i:]
+			r.pendingFollowUps = append(r.pendingFollowUps, queue[i:]...)
 			r.logger.InfoContext(ctx, "holding review follow-ups for a later poll",
 				"held", len(r.pendingFollowUps),
 				"active", active,
@@ -124,7 +140,9 @@ func (r *Reconciler) admitFollowUps(ctx context.Context, reqs []reviewpoller.Fol
 			)
 			return
 		}
-		r.processFollowUpTask(ctx, req)
+		if _, deferred := r.processQueuedFollowUp(ctx, req); deferred {
+			r.pendingFollowUps = append(r.pendingFollowUps, req)
+		}
 	}
 }
 

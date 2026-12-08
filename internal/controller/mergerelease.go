@@ -112,6 +112,8 @@ func (r *Reconciler) newMergeReleaseClaim(origin *taskrun.TaskRun, key string) (
 	tagTaskRun(tr, origin.UseCase)
 	tr.CurrentEngine, tr.MaxRetries = command.Name, 0
 	tr.RepoURL = origin.RepoURL
+	tr.ConcurrencyKey = origin.ConcurrencyKey
+	tr.ParentTicketID = origin.ParentTicketID
 	tr.MergeRelease = &taskrun.MergeRelease{
 		SHA: origin.ObservedMerge.SHA, OriginID: origin.ID,
 		Request: *origin.VerifiedMergeRequest, MergedAt: origin.ObservedMerge.MergedAt, JobFinalizerPending: true,

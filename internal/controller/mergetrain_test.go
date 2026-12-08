@@ -17,10 +17,13 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/watchdog"
+	"github.com/unitaryai/osmia/internal/webhook"
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
@@ -294,4 +297,107 @@ func (f *releaseFixture) assertTrainComment(older, newer scm.PullRequest, messag
 		return len(comments) == 1 && strings.Contains(comments[0], newer.MergeSHA) &&
 			strings.Contains(comments[0], newer.URL) && strings.Contains(comments[0], message)
 	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func saveObservedReleaseOrigin(t *testing.T, store taskrun.TaskRunStore) *taskrun.TaskRun {
+	t.Helper()
+	origin := succeeded("origin", releaseRequest, releaseAttemptFinish)
+	origin.RepoURL = releaseRepo
+	origin.VerifiedMergeRequest = &taskrun.VerifiedMergeRequest{
+		URL: releaseRequest, Backend: "gitlab", Instance: "https://scm.example/api/v4",
+		ProjectID: 12, Number: 42, TargetBranch: "main",
+	}
+	origin.MergeReleaseWatch = taskrun.MergeReleasePending
+	origin.ObservedMerge = &taskrun.ObservedMerge{SHA: releaseSHA, MergedAt: releaseAttemptFinish}
+	require.NoError(t, store.Save(t.Context(), origin))
+	return origin
+}
+
+type pausedWebhookEngine struct {
+	mockEngine
+	entered, proceed chan struct{}
+}
+
+func (e *pausedWebhookEngine) BuildExecutionSpec(task engine.Task, cfg engine.EngineConfig) (*engine.ExecutionSpec, error) {
+	close(e.entered)
+	<-e.proceed
+	return e.mockEngine.BuildExecutionSpec(task, cfg)
+}
+
+func TestReleaseCannotClaimSlotDuringWebhookAdmission(t *testing.T) {
+	for _, kind := range []string{"incident", "review"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.cfg.GuardRails.MaxConcurrentJobs = 1
+			f.cfg.ReviewTasks = reviewTestConfig().ReviewTasks
+			f.cfg.Callbacks = reviewTestConfig().Callbacks
+			store := f.openStore()
+			origin := saveObservedReleaseOrigin(t, store)
+			eng := &pausedWebhookEngine{mockEngine: mockEngine{name: "claude-code"}, entered: make(chan struct{}), proceed: make(chan struct{})}
+			r := NewReconciler(f.cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(f.kube),
+				WithNamespace(releaseNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)), WithEngine(eng))
+			r.jobsRecovered.Store(true)
+
+			admitted := make(chan error, 1)
+			go func() {
+				if kind == "incident" {
+					admitted <- r.AdmitIncidentEvent(t.Context(), incidentTestEvent("01HZRACE"))
+					return
+				}
+				_, err := r.SubmitReviewTask(t.Context(), webhook.ReviewTaskRequest{
+					RequestID: "review", Engine: "claude-code", RepoURL: releaseRepo,
+					CheckoutRef: "main", Prompt: "Review the change", CallbackURL: "http://127.0.0.1/callback",
+				})
+				admitted <- err
+			}()
+			select {
+			case <-eng.entered:
+			case err := <-admitted:
+				t.Fatalf("webhook returned before building: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("webhook did not reach the engine")
+			}
+			err := r.reconcileMergeReleaseTrain(t.Context(), origin.VerifiedMergeRequest.Destination())
+			close(eng.proceed)
+			require.NoError(t, <-admitted)
+			require.NoError(t, err)
+
+			runs, err := store.List(t.Context())
+			require.NoError(t, err)
+			require.Len(t, runs, 2, "only the origin and the admitted webhook should exist")
+			jobs, err := f.jobs().List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Len(t, jobs.Items, 1)
+		})
+	}
+}
+
+func TestReleaseFromLegacyOriginWaitsForUseCase(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	store := f.openStore()
+	origin := saveObservedReleaseOrigin(t, store)
+	active := runningRun("active", "active", "running-job", time.Now())
+	active.ConcurrencyKey = "shared"
+	require.NoError(t, store.Save(t.Context(), active))
+	r := NewReconciler(f.cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(f.kube),
+		WithNamespace(releaseNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)),
+		WithTicketing(fetchingShortcut{newMockTicketing(nil), "shared"}))
+	destination := origin.VerifiedMergeRequest.Destination()
+
+	require.NoError(t, r.reconcileMergeReleaseTrain(t.Context(), destination))
+	assert.Zero(t, f.releaseCreateCount())
+
+	active.State = taskrun.StateSucceeded
+	require.NoError(t, store.Save(t.Context(), active))
+	require.NoError(t, r.reconcileMergeReleaseTrain(t.Context(), destination))
+	runs, err := store.ListByTicketID(t.Context(), origin.TicketID)
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	for _, run := range runs {
+		if run.MergeRelease != nil {
+			assert.Equal(t, "shared", run.ConcurrencyKey)
+		}
+	}
+	assert.Equal(t, 1, f.releaseCreateCount())
 }

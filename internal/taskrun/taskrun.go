@@ -40,7 +40,7 @@ var validTransitions = map[State][]State{
 	StateReserved:   {StateRunning, StateFailed},
 	StateLaunching:  {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
-	StateNeedsHuman: {StateRunning, StateFailed},
+	StateNeedsHuman: {StateRunning, StateRetrying, StateFailed},
 	StateFailed:     {StateRetrying},
 	// Retrying can also fail, when the retry or fallback Job cannot be
 	// started.
@@ -96,6 +96,8 @@ type TaskRun struct {
 	ID             string   `json:"id"`
 	IdempotencyKey string   `json:"idempotency_key"`
 	TicketID       string   `json:"ticket_id"`
+	ConcurrencyKey string   `json:"concurrency_key,omitempty"`
+	Claimed        bool     `json:"claimed,omitempty"`
 	Shadow         bool     `json:"shadow,omitempty"`
 	Engine         string   `json:"engine"`
 	CurrentEngine  string   `json:"current_engine"`
@@ -109,12 +111,22 @@ type TaskRun struct {
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 	Result      *engine.TaskResult `json:"result,omitempty"`
+	// PendingJobName identifies a submitted Job whose launch is not yet confirmed.
+	PendingJobName string `json:"pending_job_name,omitempty"`
+	// PendingMarkInProgress records a ticket update still due after adopting a Job.
+	PendingMarkInProgress bool `json:"pending_mark_in_progress,omitempty"`
+	// PendingStartComment limits the pending progress update to the comment.
+	PendingStartComment bool `json:"pending_start_comment,omitempty"`
+	// PendingMissingJobReport records a failure update still due after releasing the claim.
+	PendingMissingJobReport bool `json:"pending_missing_job_report,omitempty"`
+	// JobCreateDeadline anchors the wait for an unconfirmed Job.
+	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
+	// WatchdogTerminationReason records why the current Job is being deleted.
+	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
 	// ResultEngine is the engine that reported the merge request retained on this run.
 	ResultEngine string `json:"result_engine,omitempty"`
 	// MergeRequestEngines retains the first reporter for each MR across attempts.
 	MergeRequestEngines map[string]string `json:"merge_request_engines,omitempty"`
-	// PendingJobName identifies the replacement Job while the run is Retrying.
-	PendingJobName string `json:"pending_job_name,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,
@@ -341,6 +353,12 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 		MaxRetries:          1,
 		HeartbeatTTLSeconds: 300,
 	}
+}
+
+// ClearPendingJob removes the launch record after the Job is confirmed or abandoned.
+func (tr *TaskRun) ClearPendingJob() {
+	tr.PendingJobName = ""
+	tr.JobCreateDeadline = time.Time{}
 }
 
 // Transition attempts to move the TaskRun to the given target state.

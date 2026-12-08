@@ -297,6 +297,10 @@ func (r *Reconciler) adoptTaskSecret(ctx context.Context, taskRunID string, job 
 		return nil
 	}
 
+	return r.setTaskSecretOwner(ctx, taskRunID, job)
+}
+
+func (r *Reconciler) setTaskSecretOwner(ctx context.Context, taskRunID string, job *batchv1.Job) error {
 	ctx, cancel := detachedCleanupContext(ctx)
 	defer cancel()
 
@@ -306,6 +310,12 @@ func (r *Reconciler) adoptTaskSecret(ctx context.Context, taskRunID string, job 
 	secret, err := secrets.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("fetching task secret %s: %w", name, err)
+	}
+
+	for _, owner := range secret.OwnerReferences {
+		if owner.Kind == "Job" && owner.Name == job.Name && owner.UID == job.UID {
+			return nil
+		}
 	}
 
 	secret.OwnerReferences = append(secret.OwnerReferences, metav1.OwnerReference{

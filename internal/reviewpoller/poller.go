@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,12 +17,15 @@ import (
 // Poller monitors open pull/merge requests created by Osmia and emits
 // FollowUpRequests when actionable review comments are found.
 type Poller struct {
-	scmBackend scm.Backend       // non-nil when using a single backend
-	scmRouter  *scmrouter.Router // non-nil when using multi-backend routing
-	classifier Classifier
-	cfg        config.ReviewResponseConfig
-	logger     *slog.Logger
+	scmBackend       scm.Backend       // non-nil when using a single backend
+	scmRouter        *scmrouter.Router // non-nil when using multi-backend routing
+	classifier       Classifier
+	validateFollowUp func(context.Context, *FollowUpRequest) (retry bool, err error)
+	recordDeclined   func(context.Context, string, []string) error
+	cfg              config.ReviewResponseConfig
+	logger           *slog.Logger
 
+	pollMu    sync.Mutex
 	mu        sync.Mutex
 	tracked   map[string]*TrackedPR // keyed by PR URL
 	followUps []FollowUpRequest
@@ -58,6 +62,18 @@ func (p *Poller) WithSCMRouter(r *scmrouter.Router) *Poller {
 	return p
 }
 
+// WithFollowUpValidator checks a request before it is queued. It can replace
+// ticket metadata with verified values. A retryable refusal leaves feedback eligible.
+// Configure it before starting the poller.
+func (p *Poller) WithFollowUpValidator(validate func(context.Context, *FollowUpRequest) (retry bool, err error)) {
+	p.validateFollowUp = validate
+}
+
+// WithDeclinedCommentRecorder persists permanently declined comments before they are consumed.
+func (p *Poller) WithDeclinedCommentRecorder(record func(context.Context, string, []string) error) {
+	p.recordDeclined = record
+}
+
 // Register begins monitoring a pull/merge request for review comments. If
 // the PR URL is already tracked this call is a no-op.
 func (p *Poller) Register(prURL, ticketID, originalTitle, originalDescription, repoURL string) {
@@ -84,11 +100,8 @@ func (p *Poller) Register(prURL, ticketID, originalTitle, originalDescription, r
 	)
 }
 
-// Restore resumes monitoring a PR after a controller restart. Unlike
-// Register it carries the PR's follow-up count and the point up to which its
-// comments were already handled, both of which would otherwise be lost with
-// the poller's in-memory state. It is a no-op if the PR is already tracked,
-// so a PR registered by a task completing during startup is not overwritten.
+// Restore resumes monitoring a PR and carries forward the feedback already
+// delivered. A PR already registered during startup keeps its live state.
 func (p *Poller) Restore(r RestoredPR) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -103,20 +116,23 @@ func (p *Poller) Restore(r RestoredPR) {
 		OriginalTitle:       r.OriginalTitle,
 		OriginalDescription: r.OriginalDescription,
 		RepoURL:             r.RepoURL,
-		FollowUpCount:       r.FollowUpCount,
 		ProcessedIDs:        make(map[string]bool),
 		// Settling exists to let review bots finish posting after a PR is
 		// opened. That happened before the restart, so measure it from then
 		// rather than delaying a restored PR by a fresh settling period.
-		RegisteredAt:   r.HandledUntil,
-		IgnoreBefore:   r.HandledUntil,
-		LastFollowUpAt: r.LastFollowUpAt,
+		RegisteredAt:      r.HandledUntil,
+		IgnoreBefore:      r.HandledUntil,
+		LastFollowUpAt:    r.LastFollowUpAt,
+		HandledPipelineID: r.HandledPipelineID,
+	}
+
+	for _, id := range r.ProcessedIDs {
+		p.tracked[r.PRURL].ProcessedIDs[id] = true
 	}
 
 	p.logger.Info("restored PR for review monitoring after restart",
 		"pr_url", r.PRURL,
 		"ticket_id", r.TicketID,
-		"follow_up_count", r.FollowUpCount,
 		"ignore_comments_before", r.HandledUntil,
 	)
 }
@@ -131,6 +147,7 @@ func (p *Poller) IsTracked(prURL string) bool {
 
 // DrainFollowUps returns and clears the accumulated list of follow-up
 // requests. The caller is responsible for submitting jobs for each request.
+// It must call FinishFollowUp for each request to release that PR for polling.
 func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -141,6 +158,43 @@ func (p *Poller) DrainFollowUps() []FollowUpRequest {
 	out := p.followUps
 	p.followUps = nil
 	return out
+}
+
+// FinishFollowUp releases the reservation and consumes feedback handed to a job
+// or permanently declined. A retry leaves the feedback eligible for the next poll.
+func (p *Poller) FinishFollowUp(req FollowUpRequest, retry bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pr := p.tracked[req.PRURL]
+	if pr == nil {
+		return
+	}
+	if !retry {
+		markFeedbackProcessed(pr, req)
+	}
+	pr.pending = false
+}
+
+// FollowUpLaunched records the launch before acknowledgements can block.
+func (p *Poller) FollowUpLaunched(prURL string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pr := p.tracked[prURL]; pr != nil {
+		pr.LastFollowUpAt = time.Now()
+	}
+}
+
+// AcknowledgeFollowUp replies to the comments delivered to a job.
+func (p *Poller) AcknowledgeFollowUp(ctx context.Context, backend scm.Backend, req FollowUpRequest) {
+	if !req.ReplyToComments {
+		return
+	}
+	for _, comment := range req.Comments {
+		if err := backend.ReplyToComment(ctx, req.PRURL, comment.ID, comment.ThreadID,
+			"👋 Osmia is addressing this feedback."); err != nil {
+			p.logger.Warn("failed to reply to comment", "pr_url", req.PRURL, "comment_id", comment.ID, "error", err)
+		}
+	}
 }
 
 // Start runs the polling loop in the current goroutine until ctx is cancelled.
@@ -161,14 +215,17 @@ func (p *Poller) Start(ctx context.Context) {
 			p.logger.Info("review poller stopped")
 			return
 		case <-ticker.C:
-			p.poll(ctx)
+			p.PollOnce(ctx)
 		}
 	}
 }
 
-// poll inspects all tracked PRs once, classifying new comments and emitting
+// PollOnce inspects all tracked PRs once, classifying new comments and emitting
 // follow-up requests as needed.
-func (p *Poller) poll(ctx context.Context) {
+func (p *Poller) PollOnce(ctx context.Context) {
+	p.pollMu.Lock()
+	defer p.pollMu.Unlock()
+
 	p.mu.Lock()
 	// Snapshot the tracked map so we can release the lock during I/O.
 	snapshot := make(map[string]*TrackedPR, len(p.tracked))
@@ -199,7 +256,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		}
 	}
 
-	backend, err := p.scmFor(pr.RepoURL)
+	backend, err := p.scmFor(prURL)
 	if err != nil {
 		p.logger.Warn("no SCM backend for PR, skipping",
 			"pr_url", prURL,
@@ -222,9 +279,16 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		return
 	}
 
+	p.mu.Lock()
+	pending := pr.pending
+	p.mu.Unlock()
+	if pending {
+		return
+	}
+
 	actionable, err := p.actionableComments(ctx, backend, prURL, pr)
 	if err != nil {
-		p.logger.Warn("failed to list review comments", "pr_url", prURL, "error", err)
+		p.logger.Warn("could not process review comments", "pr_url", prURL, "error", err)
 		return
 	}
 	pipeline := p.failedPipeline(ctx, backend, prURL, pr)
@@ -232,26 +296,38 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 		return
 	}
 
-	if !p.takeFollowUpSlot(prURL, pr, pipeline) {
-		return
-	}
-
-	replyIDs, threadIDs := p.acknowledgeComments(ctx, backend, prURL, actionable)
-
 	req := FollowUpRequest{
 		PRURL:               pr.PRURL,
+		BranchName:          status.BranchName,
+		SourceRepoURL:       status.SourceRepoURL,
 		TicketID:            pr.TicketID,
 		OriginalTitle:       pr.OriginalTitle,
 		OriginalDescription: pr.OriginalDescription,
-		RepoURL:             pr.RepoURL,
 		Comments:            actionable,
-		EnrichedDescription: buildEnrichedDescription(pr.OriginalDescription, actionable, pipeline),
-		ReplyCommentIDs:     replyIDs,
-		ThreadIDs:           threadIDs,
 		FailedPipeline:      pipeline,
 	}
+	const maxFeedbackBytes = 100 * 1024
+	if size := len(req.FeedbackText()); size > maxFeedbackBytes {
+		p.markDeclinedBatch(ctx, pr, req)
+		p.logger.Warn("review feedback exceeds size limit, skipping follow-up", "pr_url", prURL, "bytes", size, "limit_bytes", maxFeedbackBytes)
+		return
+	}
+
+	if p.validateFollowUp != nil {
+		retry, err := p.validateFollowUp(ctx, &req)
+		if err != nil {
+			if !retry {
+				p.markDeclinedBatch(ctx, pr, req)
+			}
+			p.logger.Warn("review follow-up declined", "pr_url", prURL, "error", err)
+			return
+		}
+	}
+
+	req.ReplyToComments = p.cfg.ReplyToComments
 
 	p.mu.Lock()
+	pr.pending = true
 	p.followUps = append(p.followUps, req)
 	p.mu.Unlock()
 
@@ -263,8 +339,7 @@ func (p *Poller) pollPR(ctx context.Context, prURL string, pr *TrackedPR) {
 	)
 }
 
-// actionableComments lists the PR's comments, marks every new one as
-// processed, and returns those that ask for a change.
+// Keep actionable comments eligible until their dispatch outcome is known.
 func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, prURL string, pr *TrackedPR) ([]ClassifiedComment, error) {
 	comments, err := backend.ListReviewComments(ctx, prURL)
 	if err != nil {
@@ -310,28 +385,36 @@ func (p *Poller) actionableComments(ctx context.Context, backend scm.Backend, pr
 		// MaxFollowUpJobs runs out. Applies to inline replies as well as
 		// top-level notes.
 		if self != "" && strings.EqualFold(comment.Author, self) {
-			p.markProcessed(pr, comment.ID)
+			if err := p.declineComment(ctx, pr, comment.ID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		if p.cfg.BotAuthors != nil && !slices.ContainsFunc(p.cfg.BotAuthors, func(author string) bool {
+			return strings.EqualFold(comment.Author, author)
+		}) {
+			if err := p.declineComment(ctx, pr, comment.ID); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
 		classified, err := p.classifier.Classify(ctx, comment)
-		// Mark as processed regardless of the outcome, so a comment that
-		// fails to classify is not retried forever.
-		p.markProcessed(pr, comment.ID)
 		if err != nil {
 			p.logger.Warn("comment classification failed",
 				"pr_url", prURL,
 				"comment_id", comment.ID,
 				"error", err,
 			)
+			p.markProcessed(pr, comment.ID)
 			continue
 		}
 
-		if classified.Classification != ClassificationRequiresAction {
-			continue
-		}
-
-		if !meetsMinSeverity(classified.Severity, minSeverity) {
+		if classified.Classification != ClassificationRequiresAction || !meetsMinSeverity(classified.Severity, minSeverity) {
+			if err := p.declineComment(ctx, pr, comment.ID); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -380,54 +463,36 @@ func (p *Poller) failedPipeline(ctx context.Context, backend scm.Backend, prURL 
 	return pipeline
 }
 
-// takeFollowUpSlot spends one of the PR's follow-up jobs and records the
-// pipeline, if any, as handled. It returns false when the PR has used them
-// all. The pipeline is recorded as handled either way, so an exhausted
-// budget is logged once per failed run rather than on every poll.
-func (p *Poller) takeFollowUpSlot(prURL string, pr *TrackedPR, pipeline *scm.Pipeline) bool {
-	maxFollowUps := p.cfg.MaxFollowUpJobs
-	if maxFollowUps <= 0 {
-		maxFollowUps = 3
+func (p *Poller) markDeclinedBatch(ctx context.Context, pr *TrackedPR, req FollowUpRequest) {
+	if p.recordDeclined != nil && len(req.Comments) > 0 {
+		if err := p.recordDeclined(ctx, pr.PRURL, req.CommentIDs()); err != nil {
+			p.logger.Warn("could not record declined review feedback", "pr_url", pr.PRURL, "error", err)
+			return
+		}
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if pipeline != nil {
-		pr.HandledPipelineID = pipeline.ID
-	}
-	if pr.FollowUpCount >= maxFollowUps {
-		p.logger.Info("max follow-up limit reached for PR, skipping batch",
-			"pr_url", prURL,
-			"follow_up_count", pr.FollowUpCount,
-			"max", maxFollowUps,
-			"failed_pipeline", pipeline != nil,
-		)
-		return false
-	}
-	pr.FollowUpCount++
-	pr.LastFollowUpAt = time.Now()
-	return true
+	markFeedbackProcessed(pr, req)
 }
 
-// acknowledgeComments replies to each actionable comment when configured to,
-// and returns the comment and thread IDs to follow up on completion.
-func (p *Poller) acknowledgeComments(ctx context.Context, backend scm.Backend, prURL string, actionable []ClassifiedComment) (replyIDs, threadIDs []string) {
-	for _, c := range actionable {
-		if p.cfg.ReplyToComments {
-			if replyErr := backend.ReplyToComment(ctx, prURL, c.ID, c.ThreadID,
-				"👋 Osmia is addressing this feedback."); replyErr != nil {
-				p.logger.Warn("failed to reply to comment",
-					"pr_url", prURL,
-					"comment_id", c.ID,
-					"error", replyErr,
-				)
-			}
-			replyIDs = append(replyIDs, c.ID)
-		}
-		// Always append to maintain 1:1 correspondence with replyIDs.
-		threadIDs = append(threadIDs, c.ThreadID)
+func markFeedbackProcessed(pr *TrackedPR, req FollowUpRequest) {
+	for _, comment := range req.Comments {
+		pr.ProcessedIDs[comment.ID] = true
 	}
-	return replyIDs, threadIDs
+	if req.FailedPipeline != nil {
+		pr.HandledPipelineID = req.FailedPipeline.ID
+	}
+}
+
+func (p *Poller) declineComment(ctx context.Context, pr *TrackedPR, id string) error {
+	if p.recordDeclined != nil {
+		if err := p.recordDeclined(ctx, pr.PRURL, []string{id}); err != nil {
+			return fmt.Errorf("recording declined review comment: %w", err)
+		}
+	}
+	p.markProcessed(pr, id)
+	return nil
 }
 
 // markProcessed records a comment as handled.
@@ -504,31 +569,42 @@ func (p *Poller) scmFor(repoURL string) (scm.Backend, error) {
 	return nil, fmt.Errorf("no SCM backend configured")
 }
 
-// buildEnrichedDescription constructs the follow-up task description: the
-// original ticket description, then the failed pipeline and the review
-// comments that triggered the follow-up.
-func buildEnrichedDescription(originalDescription string, comments []ClassifiedComment, pipeline *scm.Pipeline) string {
+// Description renders the original description with the review feedback.
+func (req FollowUpRequest) Description() string {
 	var sb strings.Builder
-	sb.WriteString(originalDescription)
+	sb.WriteString(req.OriginalDescription)
 
-	if pipeline != nil {
-		writeFailedPipeline(&sb, pipeline)
+	if req.FailedPipeline != nil {
+		writeFailedPipeline(&sb, req.FailedPipeline)
 	}
-	// A request always has comments or a pipeline; with neither, keep the
-	// comments heading so the description still reads as a review follow-up.
-	if len(comments) > 0 || pipeline == nil {
-		writeReviewComments(&sb, comments)
+	if len(req.Comments) > 0 || req.FailedPipeline == nil {
+		writeReviewComments(&sb, req.Comments)
 	}
 
 	switch {
-	case pipeline != nil && len(comments) > 0:
+	case req.FailedPipeline != nil && len(req.Comments) > 0:
 		sb.WriteString("\nPlease fix the failing CI jobs and address all of the above review comments.")
-	case pipeline != nil:
+	case req.FailedPipeline != nil:
 		sb.WriteString("\nPlease fix the failing CI jobs above, then push to the same branch.")
 	default:
 		sb.WriteString("\nPlease address all of the above review comments.")
 	}
 	return sb.String()
+}
+
+// FeedbackText returns review comment bodies and any failed pipeline details.
+func (req FollowUpRequest) FeedbackText() string {
+	var text strings.Builder
+	for i, comment := range req.Comments {
+		if i > 0 {
+			text.WriteString("\n\n")
+		}
+		text.WriteString(comment.Body)
+	}
+	if req.FailedPipeline != nil {
+		writeFailedPipeline(&text, req.FailedPipeline)
+	}
+	return text.String()
 }
 
 // writeReviewComments appends the review comments section.

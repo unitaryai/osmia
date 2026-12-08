@@ -99,7 +99,9 @@ type ReviewResponseConfig struct {
 	// MinSeverity sets the minimum comment severity that triggers a follow-up.
 	// Must be one of "info", "warning", or "error". Default: "warning".
 	MinSeverity string `yaml:"min_severity"`
-	// MaxFollowUpJobs is the maximum number of follow-up jobs per PR. Default: 3.
+	// BotAuthors restricts actionable review comments to these usernames when set.
+	BotAuthors []string `yaml:"bot_authors"`
+	// MaxFollowUpJobs is the default per-PR revision budget. Default: 3.
 	MaxFollowUpJobs int `yaml:"max_follow_up_jobs"`
 	// ReplyToComments causes Osmia to reply to actionable comments
 	// acknowledging that it is addressing them. Default: true.
@@ -121,13 +123,35 @@ type ReviewResponseConfig struct {
 	// so that actionable review feedback is not lost. Merged with built-in
 	// defaults (e.g. "osmia", "dependabot"). Case-insensitive.
 	IgnoreSummaryAuthors []string `yaml:"ignore_summary_authors,omitempty"`
-	// FixFailedPipelines makes Osmia start a follow-up job when the CI
-	// pipeline on a pull request it opened fails, passing the failed jobs and
-	// the end of their logs. These follow-ups count against MaxFollowUpJobs,
-	// so a pipeline that fails for reasons the agent cannot fix stops being
-	// retried. Needs an SCM backend that reports pipeline status (GitHub and
-	// GitLab do). Default: false.
+	// FixFailedPipelines passes failed jobs and log tails to a follow-up.
+	// It requires SCM pipeline support. Pipeline-only jobs share the revision budget.
 	FixFailedPipelines bool `yaml:"fix_failed_pipelines"`
+}
+
+// UnmarshalYAML distinguishes an omitted bot author list from a null value.
+func (c *ReviewResponseConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain ReviewResponseConfig
+	if err := value.Decode((*plain)(c)); err != nil {
+		return err
+	}
+
+	var fields struct {
+		BotAuthors yaml.Node `yaml:"bot_authors"`
+	}
+	if err := value.Decode(&fields); err != nil {
+		return err
+	}
+	node := &fields.BotAuthors
+	for node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node.Kind == 0 {
+		return nil
+	}
+	if node.Kind != yaml.SequenceNode || len(node.Content) != len(c.BotAuthors) {
+		return fmt.Errorf("review_response.bot_authors must be a list of non-blank usernames")
+	}
+	return nil
 }
 
 // CompetitiveExecutionConfig configures competitive execution with tournament selection.
@@ -415,17 +439,6 @@ func (e EnginesConfig) DefaultChain() []string {
 		first = claudeCodeEngine
 	}
 	return append([]string{first}, e.FallbackEngines...)
-}
-
-// PromptEngineChain selects available engines that accept role-specific prompts.
-func PromptEngineChain(names []string, available func(string) bool) []string {
-	var eligible []string
-	for _, name := range names {
-		if name != command.Name && available(name) {
-			eligible = append(eligible, name)
-		}
-	}
-	return eligible
 }
 
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {

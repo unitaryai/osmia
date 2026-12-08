@@ -105,6 +105,10 @@ type TaskRun struct {
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 	Result      *engine.TaskResult `json:"result,omitempty"`
+	// ResultEngine is the engine that reported the merge request retained on this run.
+	ResultEngine string `json:"result_engine,omitempty"`
+	// MergeRequestEngines retains the first reporter for each MR across attempts.
+	MergeRequestEngines map[string]string `json:"merge_request_engines,omitempty"`
 	// PendingJobName identifies the replacement Job while the run is Retrying.
 	PendingJobName string `json:"pending_job_name,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
@@ -169,6 +173,20 @@ type TaskRun struct {
 	ReviewThreadID string `json:"review_thread_id,omitempty"`
 	// ReviewPRURL is the PR/MR URL used for SCM reply and thread resolution.
 	ReviewPRURL string `json:"review_pr_url,omitempty"`
+	// ReviewFeedbackIDs records every comment delivered, independently of reply settings.
+	ReviewFeedbackIDs []string `json:"review_feedback_ids,omitempty"`
+	// ReviewPipelineID identifies any failed pipeline delivered with the run.
+	ReviewPipelineID string `json:"review_pipeline_id,omitempty"`
+	// ReviewSubmissionStarted marks a claim that may have reached Kubernetes.
+	ReviewSubmissionStarted bool `json:"review_submission_started,omitempty"`
+	// ReviewLaunchDeadline bounds a revision claim's Kubernetes submission.
+	ReviewLaunchDeadline *time.Time `json:"review_launch_deadline,omitempty"`
+	// ReviewLaunchedAt is when Osmia confirmed Kubernetes accepted the Job.
+	ReviewLaunchedAt *time.Time `json:"review_launched_at,omitempty"`
+	// ReviewClaimReleased marks a claim abandoned before any Job could start.
+	ReviewClaimReleased bool `json:"review_claim_released,omitempty"`
+	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
+	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
 
 	// TicketTitle, TicketURL, TicketDescription, RepoURL and TicketLabels record the
 	// ticket this run was launched for. The review poller needs them to

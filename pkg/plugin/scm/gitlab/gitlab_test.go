@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -259,6 +260,7 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 			State:        "merged",
 			SourceBranch: "feature/x",
 			TargetBranch: "main",
+			SHA:          "source-sha",
 		})
 	}))
 	defer srv.Close()
@@ -269,6 +271,37 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 
 	assert.Equal(t, 42, pr.Number)
 	assert.Equal(t, "merged", pr.State)
+	assert.Equal(t, "source-sha", pr.HeadSHA)
+}
+
+func TestGitLabSCMBackend_GetPullRequestSourceRepository(t *testing.T) {
+	for _, tt := range []struct {
+		name, sourceID, wantRepo string
+	}{
+		{"same project", "123", "https://gitlab.com/acme/widgets"},
+		{"fork", "456", "https://gitlab.com/fork/widgets"},
+		{"unavailable", "null", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.EscapedPath() {
+				case "/api/v4/projects/acme%2Fwidgets/merge_requests/42":
+					_, _ = fmt.Fprintf(w, `{"iid":42,"state":"opened","source_branch":"feature/x","web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42","source_project_id":%s,"target_project_id":123}`, tt.sourceID)
+				case "/api/v4/projects/456":
+					_, _ = w.Write([]byte(`{"web_url":"https://gitlab.com/fork/widgets"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			b := NewGitLabSCMBackend("tok", testLogger(), WithBaseURL(srv.URL))
+			pr, err := b.GetPullRequestStatus(context.Background(), "https://gitlab.com/acme/widgets/-/merge_requests/42")
+			require.NoError(t, err)
+			assert.Equal(t, "feature/x", pr.BranchName)
+			assert.Equal(t, tt.wantRepo, pr.SourceRepoURL)
+		})
+	}
 }
 
 func TestGitLabSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

@@ -187,7 +187,7 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 							Name:            containerName,
 							Image:           spec.Image,
 							ImagePullPolicy: jobbuilder.PullPolicyFor(spec.Image),
-							Command:         spec.Command,
+							Command:         jobbuilder.KubernetesCommand(spec),
 							Env:             envVars,
 							EnvFrom:         envFromSources,
 							Resources:       resources,

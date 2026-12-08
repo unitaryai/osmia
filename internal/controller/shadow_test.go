@@ -29,6 +29,7 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/review"
+	"github.com/unitaryai/osmia/pkg/plugin/scm"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
@@ -290,53 +291,81 @@ func TestShadowJobMissingAfterRestart(t *testing.T) {
 }
 
 func TestShadowStartupWaitsForLiveJobWithoutAdoptingIt(t *testing.T) {
-	store := newShadowTestStore(t)
-	k8s := fake.NewSimpleClientset()
-	backend := newMockTicketing(nil)
-	live := newShadowTestReconciler(backend, store, k8s)
-	live.config.Shadow = false
-	live.config.GuardRails.ApprovalGates = nil
-	require.NoError(t, live.ProcessTicket(t.Context(), ticketing.Ticket{
-		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
-	}))
-	restarted := newShadowTestReconciler(backend, store, k8s)
-	restarted.config.GuardRails.ApprovalGates = nil
-	restarted.config.GuardRails.MaxConcurrentJobs = 1
-	next := ticketing.Ticket{
-		ID: "43", Title: "Next ticket", RepoURL: "https://github.com/org/repo",
+	for _, tt := range []struct {
+		name  string
+		state taskrun.State
+	}{
+		{name: "running ticket job", state: taskrun.StateRunning},
+		{name: "submitted follow-up with a queued claim", state: taskrun.StateQueued},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newShadowTestStore(t)
+			k8s := fake.NewSimpleClientset()
+			backend := newMockTicketing(nil)
+			live := newShadowTestReconciler(backend, store, k8s)
+			live.config.Shadow = false
+			live.config.GuardRails.ApprovalGates = nil
+			require.NoError(t, live.ProcessTicket(t.Context(), ticketing.Ticket{
+				ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+			}))
+			runs, err := store.List(t.Context())
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			if tt.state == taskrun.StateQueued {
+				runs[0].State = tt.state
+				runs[0].ReviewPRURL = mr256
+				require.NoError(t, store.Save(t.Context(), runs[0]))
+			}
+			restarted := newShadowTestReconciler(backend, store, k8s)
+			restarted.config.GuardRails.ApprovalGates = nil
+			restarted.config.GuardRails.MaxConcurrentJobs = 1
+			next := ticketing.Ticket{
+				ID: "43", Title: "Next ticket", RepoURL: "https://github.com/org/repo",
+			}
+			recovered := restarted.tick(t.Context(), false)
+			require.ErrorIs(t, restarted.AdmitWebhookTicket(t.Context(), "github", next), webhook.ErrTicketsNotReady)
+			require.False(t, recovered)
+			setShadowJobOutcome(t, k8s, batchv1.JobComplete, "")
+			require.True(t, restarted.tick(t.Context(), false))
+			assert.Empty(t, backend.markedComplete)
+			runs, err = store.List(t.Context())
+			require.NoError(t, err)
+			require.Len(t, runs, 1)
+			assert.Equal(t, tt.state, runs[0].State)
+			require.NoError(t, restarted.AdmitWebhookTicket(t.Context(), "github", next))
+		})
 	}
-	recovered := restarted.tick(t.Context(), false)
-	require.ErrorIs(t, restarted.AdmitWebhookTicket(t.Context(), "github", next), webhook.ErrTicketsNotReady)
-	require.False(t, recovered)
-	setShadowJobOutcome(t, k8s, batchv1.JobComplete, "")
-	require.True(t, restarted.tick(t.Context(), false))
-	assert.Empty(t, backend.markedComplete)
-	runs, err := store.List(t.Context())
-	require.NoError(t, err)
-	require.Len(t, runs, 1)
-	assert.Equal(t, taskrun.StateRunning, runs[0].State)
-	require.NoError(t, restarted.AdmitWebhookTicket(t.Context(), "github", next))
 }
 
 func TestShadowSkipsReviewCommentOnOldPR(t *testing.T) {
+	const branch = "feature/widget"
 	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
-	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithReviewPoller(poller))
+	backend := &commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: repo}}
+	r := newShadowTestReconciler(newMockTicketing(nil), store, k8s, WithReviewPoller(poller), WithSCMBackend(backend))
 	origin := succeeded("original", mr256, time.Now().Add(-time.Hour))
+	origin.Engine, origin.CurrentEngine = "codex", "codex"
+	origin.RepoURL, origin.Result.BranchName = repo, branch
 	require.NoError(t, store.Save(t.Context(), origin))
 
 	r.restoreReviewTracking(t.Context())
 	assert.False(t, poller.IsTracked(mr256))
 
 	// Exercise dispatch with the request an actionable comment would produce.
-	r.processFollowUpTask(t.Context(), reviewpoller.FollowUpRequest{
-		PRURL: mr256, TicketID: origin.TicketID, RepoURL: repo,
-		EnrichedDescription: "Please fix the error handling", ReplyCommentIDs: []string{"1"},
-	})
+	req := reviewpoller.FollowUpRequest{
+		PRURL: mr256, BranchName: branch, SourceRepoURL: repo, ReplyToComments: true,
+		Comments: []reviewpoller.ClassifiedComment{{ReviewComment: scm.ReviewComment{
+			ID: "1", Body: "Please fix the error handling",
+		}}},
+	}
+	_, err := r.validateReviewFollowUp(t.Context(), &req)
+	require.NoError(t, err)
+	assert.False(t, r.processFollowUpTask(t.Context(), req))
 	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, jobs.Items)
+	assert.Empty(t, backend.replies)
 }
 
 func TestSandboxPromptRendersModelRefOnlyInShadow(t *testing.T) {

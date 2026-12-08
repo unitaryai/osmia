@@ -811,7 +811,6 @@ func main() {
 			}
 		}
 		opts = append(opts, controller.WithReviewPoller(poller))
-		go poller.Start(ctx)
 		logger.Info("review response poller enabled",
 			"poll_interval_minutes", cfg.ReviewResponse.PollIntervalMinutes,
 			"min_severity", cfg.ReviewResponse.MinSeverity,

@@ -25,6 +25,7 @@ var restoreNow = time.Date(2026, 10, 27, 11, 16, 0, 0, time.UTC)
 // succeeded builds a persisted, succeeded originating TaskRun that opened prURL.
 func succeeded(id, prURL string, finished time.Time) *taskrun.TaskRun {
 	tr := taskrun.New(id, id, "T-1", "claude-code")
+	tr.CurrentEngine = tr.Engine
 	tr.State = taskrun.StateSucceeded
 	tr.CreatedAt = finished.Add(-10 * time.Minute)
 	tr.UpdatedAt = finished
@@ -60,12 +61,11 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 			OriginalTitle:       "UC2: fail a policy",
 			OriginalDescription: "## Problem",
 			RepoURL:             repo,
-			FollowUpCount:       0,
 			HandledUntil:        finished,
 		}, got[0])
 	})
 
-	t.Run("follow-ups carry over the budget and move the handled point forward", func(t *testing.T) {
+	t.Run("legacy follow-ups move the handled point forward", func(t *testing.T) {
 		second := finished.Add(40 * time.Minute)
 		runs := []*taskrun.TaskRun{
 			succeeded("tr-1", mr256, finished),
@@ -76,7 +76,6 @@ func TestReviewTrackingFromTaskRuns(t *testing.T) {
 		got := reviewTrackingFromTaskRuns(runs, restoreNow)
 
 		require.Len(t, got, 1)
-		assert.Equal(t, 2, got[0].FollowUpCount)
 		assert.Equal(t, second, got[0].HandledUntil)
 		assert.Equal(t, second, got[0].LastFollowUpAt, "failed pipelines are judged against the last real follow-up")
 	})

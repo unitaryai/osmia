@@ -939,7 +939,9 @@ Cline does not support a hooks system. Guard rails are appended directly to the 
 
 ### Command
 
-The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Review follow-ups and tournament judging require a prompt-driven engine.
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Tournament judging requires a prompt-driven engine.
+
+Command-engine review follow-ups run the same command with `OSMIA_FOLLOW_UP=true`, the MR URL in `OSMIA_PRIOR_MR_URL`, its source branch in `OSMIA_BRANCH`, and the source commit verified at dispatch in `OSMIA_HEAD_SHA`. Read the feedback from the read-only file at `OSMIA_REVIEW_COMMENTS_PATH`. The tool should check that the MR is still open and its source head still matches the supplied SHA before publishing.
 
 In shadow mode the controller requires `engines.command.shadow_command` and uses that argument list with `OSMIA_SHADOW=true`. Configure a command that performs no external writes and emits the same final NDJSON result as a live job. Live jobs use `command` and leave `OSMIA_SHADOW` unset.
 

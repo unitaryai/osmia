@@ -15,6 +15,7 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/webhook"
+	"github.com/unitaryai/osmia/pkg/plugin/scm"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -159,19 +160,29 @@ func TestAdmitTicketInProgressAtCapacity(t *testing.T) {
 func TestAdmitFollowUpsAtCapacity(t *testing.T) {
 	cfg := reviewTestConfig()
 	cfg.GuardRails.MaxConcurrentJobs = 1
-	h := newReviewHarness(t, cfg)
+	backend := &commandReviewSCM{
+		status: scm.PullRequest{State: "open", BranchName: "feature/fix", SourceRepoURL: reviewTestRepo},
+	}
+	h := newReviewHarness(t, cfg, WithSCMBackend(backend))
 	h.accepted(h.submit(h.validReviewFields()))
-	followUp := func(ticketID string) reviewpoller.FollowUpRequest {
+	followUp := func(ticketID, prURL string) reviewpoller.FollowUpRequest {
 		return reviewpoller.FollowUpRequest{
-			TicketID:            ticketID,
-			OriginalTitle:       "Fix " + ticketID,
-			EnrichedDescription: "Address the review comments.",
-			RepoURL:             "https://git.example.com/acme/app.git",
-			PRURL:               "https://git.example.com/acme/app/pull/7",
+			TicketID:      ticketID,
+			OriginalTitle: "Fix " + ticketID,
+			SourceRepoURL: reviewTestRepo,
+			PRURL:         prURL,
+			BranchName:    "feature/fix",
+			EngineName:    "claude-code",
+			Comments: []reviewpoller.ClassifiedComment{
+				{ReviewComment: scm.ReviewComment{ID: "1", Body: "Address the review comments."}},
+			},
 		}
 	}
 
-	h.r.admitFollowUps(context.Background(), []reviewpoller.FollowUpRequest{followUp("T-1"), followUp("T-2")})
+	h.r.admitFollowUps(context.Background(), []reviewpoller.FollowUpRequest{
+		followUp("T-1", reviewTestMR),
+		followUp("T-2", reviewTestRepo+"/-/merge_requests/8"),
+	})
 
 	assert.Len(t, h.engine.tasks, 1, "only the review task is launched")
 	require.Len(t, h.r.pendingFollowUps, 2)

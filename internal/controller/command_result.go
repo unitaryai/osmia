@@ -52,7 +52,7 @@ func (r *Reconciler) completeCommandAttempt(ctx context.Context, tr *taskrun.Tas
 	}
 	failureReason := jobFailureReason(condition, "")
 	r.mu.Lock()
-	tr.Result = outcome.result
+	recordAttemptResult(tr, outcome.result)
 	r.mu.Unlock()
 	if err != nil {
 		r.cancelStreamReader(tr.ID)

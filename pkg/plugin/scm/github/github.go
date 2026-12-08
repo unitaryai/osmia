@@ -100,8 +100,11 @@ type ghPR struct {
 
 // ghHead is the head/base branch info from a PR response.
 type ghHead struct {
-	Ref string `json:"ref"`
-	SHA string `json:"sha"`
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo struct {
+		HTMLURL string `json:"html_url"`
+	} `json:"repo"`
 }
 
 // CreateBranch creates a new branch in the repository from the specified
@@ -359,11 +362,12 @@ func (b *GitHubSCMBackend) ReplyToComment(ctx context.Context, prURL string, com
 	}
 
 	// Try the review comment reply endpoint first.
-	reviewReplyURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments/%s/replies",
-		b.baseURL, owner, repo, number, commentID)
-	replyErr := b.doPost(ctx, reviewReplyURL, map[string]string{"body": body})
-	if replyErr == nil {
-		return nil
+	if commentID != "" {
+		reviewReplyURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments/%s/replies",
+			b.baseURL, owner, repo, number, commentID)
+		if err := b.doPost(ctx, reviewReplyURL, map[string]string{"body": body}); err == nil {
+			return nil
+		}
 	}
 
 	// Fall back to posting a general issue comment.
@@ -424,14 +428,16 @@ func prFromGH(pr ghPR) *scm.PullRequest {
 		state = "merged"
 	}
 	return &scm.PullRequest{
-		ID:          strconv.Itoa(pr.Number),
-		Number:      pr.Number,
-		Title:       pr.Title,
-		Description: pr.Body,
-		URL:         pr.HTMLURL,
-		BranchName:  pr.Head.Ref,
-		BaseBranch:  pr.Base.Ref,
-		State:       state,
+		ID:            strconv.Itoa(pr.Number),
+		Number:        pr.Number,
+		Title:         pr.Title,
+		Description:   pr.Body,
+		URL:           pr.HTMLURL,
+		BranchName:    pr.Head.Ref,
+		HeadSHA:       pr.Head.SHA,
+		SourceRepoURL: pr.Head.Repo.HTMLURL,
+		BaseBranch:    pr.Base.Ref,
+		State:         state,
 	}
 }
 

@@ -5,6 +5,8 @@ package jobbuilder
 import (
 	"cmp"
 	"fmt"
+	"slices"
+	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -148,7 +150,7 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 							Name:            containerName,
 							Image:           spec.Image,
 							ImagePullPolicy: PullPolicyFor(spec.Image),
-							Command:         spec.Command,
+							Command:         KubernetesCommand(spec),
 							Env:             envVars,
 							EnvFrom:         envFromSources,
 							Resources:       resources,
@@ -171,6 +173,18 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	}
 
 	return job, nil
+}
+
+// KubernetesCommand escapes literal arguments before Kubernetes expands dollar references.
+func KubernetesCommand(spec *engine.ExecutionSpec) []string {
+	if !spec.LiteralCommand {
+		return spec.Command
+	}
+	command := slices.Clone(spec.Command)
+	for i, arg := range command {
+		command[i] = strings.ReplaceAll(arg, "$", "$$")
+	}
+	return command
 }
 
 func containerSecurityContext(user int64, group *int64) *corev1.SecurityContext {

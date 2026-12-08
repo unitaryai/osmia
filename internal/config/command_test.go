@@ -31,6 +31,8 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
 		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
 		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_SHADOW"},
+		{"literal follow-up flag override", validCommand + "    env: {OSMIA_FOLLOW_UP: override}\n", "env.OSMIA_FOLLOW_UP"},
+		{"secret follow-up head override", validCommand + "    secret_key_refs: {OSMIA_HEAD_SHA: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_HEAD_SHA"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "osmia.yaml")
@@ -94,12 +96,11 @@ func TestLoadRejectsInvalidRepositorySecrets(t *testing.T) {
 
 func TestValidatePromptEngineRoles(t *testing.T) {
 	for _, tt := range []struct {
-		name, fallback, judge string
-		review, competitive   bool
-		wantError             bool
+		name, judge         string
+		review, competitive bool
+		wantError           bool
 	}{
-		{name: "review without eligible engine", fallback: "codex", review: true, wantError: true},
-		{name: "review with eligible fallback", fallback: "claude-code", review: true},
+		{name: "review with command engine only", review: true},
 		{name: "command judge", judge: "command", competitive: true, wantError: true},
 		{name: "judge without a decision stream", judge: "aider", competitive: true, wantError: true},
 		{name: "judge with a decision stream", judge: "claude-code", competitive: true},
@@ -116,9 +117,6 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 				ReviewResponse:       ReviewResponseConfig{Enabled: tt.review},
 				CompetitiveExecution: CompetitiveExecutionConfig{Enabled: tt.competitive, JudgeEngine: tt.judge},
 			}
-			if tt.fallback != "" {
-				cfg.Engines.FallbackEngines = []string{tt.fallback}
-			}
 			err := cfg.Validate()
 			if tt.wantError {
 				require.Error(t, err)
@@ -127,6 +125,33 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadCommandReviewResponseWithShadowAndSidecars(t *testing.T) {
+	const yaml = `shadow: true
+taskrun_store:
+  backend: sqlite
+review_response:
+  enabled: true
+engines:
+  default: command
+  command:
+    image: tool:v1
+    command: [tool, apply]
+    shadow_command: [tool, check]
+    sidecars:
+      - name: session
+        run_as_user: 10001
+`
+	path := filepath.Join(t.TempDir(), "osmia.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.True(t, cfg.Shadow)
+	require.True(t, cfg.ReviewResponse.Enabled)
+	require.Equal(t, []string{"tool", "check"}, cfg.Engines.Command.ShadowCommand)
+	require.Len(t, cfg.Engines.Command.Sidecars, 1)
+	require.Equal(t, "session", cfg.Engines.Command.Sidecars[0].Name)
 }
 
 func TestLoadRejectsCompetitiveExecutionWithRepositorySecretRefs(t *testing.T) {

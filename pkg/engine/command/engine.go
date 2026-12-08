@@ -70,7 +70,9 @@ func (c Config) Validate() error {
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
 	}
-	for _, name := range append(engine.TaskEnvironmentKeys(), ShadowEnv) {
+	reserved := append(engine.TaskEnvironmentKeys(), ShadowEnv)
+	reserved = append(reserved, slices.Sorted(maps.Keys(followUpEnvironment(engine.Task{})))...)
+	for _, name := range reserved {
 		if _, exists := c.Env[name]; exists {
 			return fmt.Errorf("env.%s is reserved for the task", name)
 		}
@@ -206,6 +208,9 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 	}
 
 	env := task.Environment()
+	if task.ReviewCommentsPath != "" {
+		maps.Copy(env, followUpEnvironment(task))
+	}
 	maps.Copy(env, e.config.Env)
 
 	deadline := e.config.ActiveDeadlineSeconds
@@ -224,4 +229,15 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Sidecars:              sidecars,
 		ActiveDeadlineSeconds: deadline,
 	}, nil
+}
+
+func followUpEnvironment(task engine.Task) map[string]string {
+	// Kubernetes expands dollar references in literal environment values.
+	return map[string]string{
+		"OSMIA_BRANCH":               strings.ReplaceAll(task.PriorBranchName, "$", "$$"),
+		"OSMIA_FOLLOW_UP":            "true",
+		"OSMIA_HEAD_SHA":             strings.ReplaceAll(task.ReviewHeadSHA, "$", "$$"),
+		"OSMIA_PRIOR_MR_URL":         strings.ReplaceAll(task.PriorMergeRequestURL, "$", "$$"),
+		"OSMIA_REVIEW_COMMENTS_PATH": task.ReviewCommentsPath,
+	}
 }

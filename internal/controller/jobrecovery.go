@@ -80,7 +80,7 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 
 func (r *Reconciler) liveJobsDrained(ctx context.Context, runs []*taskrun.TaskRun) bool {
 	for _, tr := range runs {
-		if tr.Shadow || (tr.State != taskrun.StateRunning && tr.State != taskrun.StateRetrying) {
+		if tr.Shadow || recoveryJobName(tr) == "" {
 			continue
 		}
 		if !r.liveJobDrained(ctx, tr.JobName) ||
@@ -151,6 +151,14 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 			continue
 		}
 
+		if tr.State == taskrun.StateQueued {
+			if err := r.recoverReviewClaim(ctx, tr); err != nil {
+				r.logger.WarnContext(ctx, "could not recover review claim", "task_run_id", tr.ID, "error", err)
+				counts.failed++
+			}
+			continue
+		}
+
 		jobName := recoveryJobName(tr)
 		exists, err := r.jobExists(ctx, jobName)
 		switch {
@@ -174,7 +182,12 @@ func (r *Reconciler) adoptRunningJobs(ctx context.Context, runs []*taskrun.TaskR
 					continue
 				}
 			}
-			// A missing Running Job may belong to an old run whose ticket was already handled.
+			if tr.State == taskrun.StateRunning && tr.ReviewPRURL != "" {
+				if err := r.retireMissingReviewJob(ctx, tr); err != nil {
+					r.logger.WarnContext(ctx, "could not retire missing review job", "task_run_id", tr.ID, "error", err)
+					counts.failed++
+				}
+			}
 			counts.jobGone++
 			continue
 		}
@@ -274,7 +287,8 @@ func runningTaskRunsToRestore(runs []*taskrun.TaskRun) []*taskrun.TaskRun {
 
 	out := make([]*taskrun.TaskRun, 0, len(latest))
 	for _, tr := range latest {
-		if recoveryJobName(tr) != "" || (tr.Shadow && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateReserved)) {
+		if recoveryJobName(tr) != "" ||
+			(tr.Shadow && (tr.State == taskrun.StateRunning || tr.State == taskrun.StateReserved)) {
 			out = append(out, tr)
 		}
 	}
@@ -286,7 +300,8 @@ func recoveryJobName(tr *taskrun.TaskRun) string {
 	if tr.State == taskrun.StateRetrying && tr.PendingJobName != "" {
 		return tr.PendingJobName
 	}
-	if tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying {
+	if tr.State == taskrun.StateRunning || tr.State == taskrun.StateRetrying ||
+		(tr.State == taskrun.StateQueued && tr.ReviewPRURL != "") {
 		return tr.JobName
 	}
 	return ""

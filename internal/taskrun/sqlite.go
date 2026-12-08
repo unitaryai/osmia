@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"time"
 
 	_ "modernc.org/sqlite" // Pure Go SQLite driver.
@@ -74,7 +75,11 @@ func decodeStoredTaskRun(data []byte) (*TaskRun, error) {
 // runs auto-migration to ensure the task_runs table exists. Use ":memory:"
 // for an in-memory database (useful for tests).
 func NewSQLiteStore(ctx context.Context, path string, logger *slog.Logger) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite", path)
+	dsn := url.URL{Scheme: "file", Path: path, OmitHost: true, RawQuery: "_txlock=immediate"}
+	if path == ":memory:" {
+		dsn.Path, dsn.Opaque = "", ":memory:"
+	}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("opening sqlite database: %w", err)
 	}
@@ -114,6 +119,9 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		createTaskRunsIdempotencyIdx,
 		createTaskRunsTicketIdx,
 		createTaskRunsStateIdx,
+		createReviewNoticesTable,
+		createReviewNoticeClaimsTable,
+		createDeclinedReviewCommentsTable,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -147,7 +155,7 @@ const updateTaskRun = `DO UPDATE SET
 
 // ReserveShadow claims the ticket atomically and can replace a recorded intake failure.
 func (s *SQLiteStore) ReserveShadow(ctx context.Context, tr *TaskRun) (bool, error) {
-	result, err := s.write(ctx, tr, updateTaskRun+`, created_at = excluded.created_at WHERE `+shadowIntakeFailure)
+	result, err := writeTaskRun(ctx, s.db, tr, updateTaskRun+`, created_at = excluded.created_at WHERE `+shadowIntakeFailure)
 	if err != nil {
 		return false, err
 	}
@@ -160,11 +168,19 @@ func (s *SQLiteStore) ReserveShadow(ctx context.Context, tr *TaskRun) (bool, err
 
 // Save persists a TaskRun by upserting its row, keyed by ID.
 func (s *SQLiteStore) Save(ctx context.Context, tr *TaskRun) error {
-	_, err := s.write(ctx, tr, updateTaskRun)
+	return saveTaskRun(ctx, s.db, tr)
+}
+
+type taskRunExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func saveTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun) error {
+	_, err := writeTaskRun(ctx, executor, tr, updateTaskRun)
 	return err
 }
 
-func (s *SQLiteStore) write(ctx context.Context, tr *TaskRun, onConflict string) (sql.Result, error) {
+func writeTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, onConflict string) (sql.Result, error) {
 	if tr == nil {
 		return nil, fmt.Errorf("cannot save nil task run")
 	}
@@ -174,7 +190,7 @@ func (s *SQLiteStore) write(ctx context.Context, tr *TaskRun, onConflict string)
 		return nil, fmt.Errorf("marshalling task run %q: %w", tr.ID, err)
 	}
 
-	result, err := s.db.ExecContext(ctx,
+	result, err := executor.ExecContext(ctx,
 		`INSERT INTO task_runs (id, idempotency_key, ticket_id, state, job_name, content_json, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) `+onConflict,

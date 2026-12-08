@@ -140,6 +140,12 @@ message GetPullRequestStatusResponse {
 
   // pull_request_url is the web URL of the pull/merge request.
   string pull_request_url = 5;
+
+  // source_branch belongs to source_repo_url.
+  string source_branch = 6;
+
+  // source_repo_url is the repository that owns the source branch.
+  string source_repo_url = 7;
 }
 
 // PullRequestState represents the lifecycle state of a pull/merge request.

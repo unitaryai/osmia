@@ -474,6 +474,7 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 	spec := &engine.ExecutionSpec{
 		Image:                 image,
 		Command:               command,
+		LiteralCommand:        true,
 		Env:                   env,
 		SecretKeyRefs:         secretKeyRefs,
 		ResourceRequests:      config.ResourceRequests,
@@ -541,7 +542,7 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 		b.WriteString("Start by cloning that branch to recover the previous progress:\n")
 		b.WriteString("   ```\n")
 		b.WriteString("   git clone --branch ")
-		b.WriteString(task.PriorBranchName)
+		b.WriteString(quoteGitBranch(task.PriorBranchName))
 		b.WriteString(" --depth=50 ")
 		b.WriteString(task.RepoURL)
 		b.WriteString(" /workspace/repo\n")
@@ -603,13 +604,19 @@ func (e *ClaudeCodeEngine) BuildPrompt(task engine.Task) (string, error) {
 // configure git, clone (or resume) the repository, branch, push at
 // checkpoints, open or update the merge request, and report the result.
 func writeClonePushMRInstructions(b *strings.Builder, task engine.Task) {
-	branchName := task.ID
+	ticketRef := task.ID
 	if task.TicketID != "" {
 		prefix := task.BranchPrefix
 		if prefix == "" {
 			prefix = "osmia/"
 		}
-		branchName = prefix + task.TicketID
+		ticketRef = prefix + task.TicketID
+	}
+	branchName := ticketRef
+	pushCommand := "   git push origin " + branchName
+	if task.PriorBranchName != "" {
+		branchName = task.PriorBranchName
+		pushCommand = "   git push -- origin " + quoteGitBranch(branchName)
 	}
 
 	if task.PriorMergeRequestURL != "" {
@@ -632,15 +639,14 @@ func writeClonePushMRInstructions(b *strings.Builder, task engine.Task) {
 		b.WriteString("` at logical checkpoints:\n")
 		b.WriteString("   ```\n")
 		b.WriteString("   git add -A && git commit -m \"wip: <short description>\"\n")
-		b.WriteString("   git push origin ")
-		b.WriteString(branchName)
+		b.WriteString(pushCommand)
 		b.WriteString("\n")
 		b.WriteString("   ```\n\n")
-		writeMRStep(b, task, branchName, "3")
+		writeMRStep(b, task, branchName, ticketRef, "3")
 		b.WriteString("4. When the full task is complete, write /workspace/result.json containing:\n")
-		b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": \"")
-		b.WriteString(branchName)
-		b.WriteString("\", \"merge_request_url\": \"")
+		b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": ")
+		b.WriteString(strconv.Quote(branchName))
+		b.WriteString(", \"merge_request_url\": \"")
 		writeMRURLPlaceholder(b, task, "3")
 		b.WriteString("\"}`\n")
 	} else {
@@ -659,35 +665,38 @@ func writeClonePushMRInstructions(b *strings.Builder, task engine.Task) {
 			b.WriteString(task.RepoURL)
 			b.WriteString(" /workspace/repo\n")
 			b.WriteString("   ```\n\n")
+			b.WriteString("3. Create a branch for your changes (use the same branch on every retry so work is not lost):\n")
+			b.WriteString("   ```\n")
+			b.WriteString("   git checkout -b ")
+			b.WriteString(branchName)
+			b.WriteString("\n")
+			b.WriteString("   ```\n\n")
 		}
 
-		b.WriteString("3. Create a branch for your changes (use the same branch on every retry so work is not lost):\n")
-		b.WriteString("   ```\n")
-		b.WriteString("   git checkout -b ")
-		b.WriteString(branchName)
-		b.WriteString("\n")
-		b.WriteString("   ```\n\n")
 		b.WriteString("4. Commit and push your changes to that branch at logical checkpoints:\n")
 		b.WriteString("   ```\n")
 		b.WriteString("   git add -A && git commit -m \"wip: <short description>\"\n")
-		b.WriteString("   git push origin ")
-		b.WriteString(branchName)
+		b.WriteString(pushCommand)
 		b.WriteString("\n")
 		b.WriteString("   ```\n\n")
-		writeMRStep(b, task, branchName, "5")
+		writeMRStep(b, task, branchName, ticketRef, "5")
 		b.WriteString("6. When the full task is complete, write /workspace/result.json containing:\n")
-		b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": \"")
-		b.WriteString(branchName)
-		b.WriteString("\", \"merge_request_url\": \"")
+		b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\", \"branch_name\": ")
+		b.WriteString(strconv.Quote(branchName))
+		b.WriteString(", \"merge_request_url\": \"")
 		writeMRURLPlaceholder(b, task, "5")
 		b.WriteString("\"}`\n")
 	}
 }
 
+func quoteGitBranch(branch string) string {
+	return "'" + strings.ReplaceAll(branch, "'", "'\"'\"'") + "'"
+}
+
 // writeMRStep writes the merge request creation/update step. When a prior MR
 // exists, the agent is told to push to the existing branch; otherwise it gets
 // the standard "create a new MR" instructions with ticket reference guidance.
-func writeMRStep(b *strings.Builder, task engine.Task, branchName, stepNum string) {
+func writeMRStep(b *strings.Builder, task engine.Task, branchName, ticketRef, stepNum string) {
 	if task.PriorMergeRequestURL != "" {
 		b.WriteString(stepNum)
 		b.WriteString(". An MR already exists — do NOT create another one.\n")
@@ -702,7 +711,7 @@ func writeMRStep(b *strings.Builder, task engine.Task, branchName, stepNum strin
 	b.WriteString("   Write a clear, well-structured MR description covering: what changed, why, and how to verify.\n")
 	if task.TicketID != "" {
 		b.WriteString("   The MR title MUST end with ` [")
-		b.WriteString(branchName)
+		b.WriteString(ticketRef)
 		b.WriteString("]` so the ticket is traceable from the MR.\n")
 	}
 	if task.TicketURL != "" {
@@ -717,7 +726,7 @@ func writeMRStep(b *strings.Builder, task engine.Task, branchName, stepNum strin
 	b.WriteString("   glab mr create --fill --title \"<concise title>")
 	if task.TicketID != "" {
 		b.WriteString(" [")
-		b.WriteString(branchName)
+		b.WriteString(ticketRef)
 		b.WriteString("]")
 	}
 	b.WriteString("\" --description \"<full description>\"\n")

@@ -1370,3 +1370,31 @@ callbacks:
 		MaxFindingsBytes:      65536,
 	}, got.Callbacks)
 }
+
+func TestLoadReviewBotAuthors(t *testing.T) {
+	for _, tt := range []struct {
+		name, yaml string
+		want       []string
+		wantError  bool
+	}{
+		{name: "omitted", yaml: "  enabled: true\n"},
+		{name: "empty list", yaml: "  bot_authors: []\n", want: []string{}},
+		{name: "valid", yaml: "  bot_authors: [review-bot]\n", want: []string{"review-bot"}},
+		{name: "no value", yaml: "  bot_authors:\n", wantError: true},
+		{name: "blank entries", yaml: "  bot_authors: [review-bot, ' ', '']\n", wantError: true},
+		{name: "null entry", yaml: "  bot_authors: [review-bot, null]\n", wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			const base = "ticketing:\n  backend: github\nsecrets:\n  backend: env\nengines:\n  default: claude-code\nreview_response:\n"
+			require.NoError(t, os.WriteFile(file, []byte(base+tt.yaml), 0o600))
+			cfg, err := Load(file)
+			if tt.wantError {
+				require.ErrorContains(t, err, "review_response.bot_authors")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.ReviewResponse.BotAuthors)
+		})
+	}
+}

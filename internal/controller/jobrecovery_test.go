@@ -537,7 +537,7 @@ func (c recoveryLookupJobs) Get(ctx context.Context, name string, opts metav1.Ge
 func TestResolvePreStartApproval_RecordsTicket(t *testing.T) {
 	ctx := context.Background()
 	store := &snapshotStore{MemoryStore: taskrun.NewMemoryStore()}
-	ticket := ticketing.Ticket{ID: "TICKET-A", Title: "Gated work", Description: "Needs approval", RepoURL: "https://github.com/org/repo"}
+	ticket := ticketing.Ticket{ID: "TICKET-A", Title: "Gated work", Description: "Needs approval", RepoURL: "https://github.com/org/repo", Labels: []string{"osmia-plugins:build"}}
 	r := NewReconciler(testConfig(), testLogger(),
 		WithEngine(&mockEngine{name: "claude-code"}),
 		WithTicketing(newMockTicketing(nil)),
@@ -558,6 +558,7 @@ func TestResolvePreStartApproval_RecordsTicket(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Gated work", stored.TicketTitle)
 	assert.Equal(t, "Needs approval", stored.TicketDescription)
+	assert.Equal(t, ticket.Labels, stored.TicketLabels)
 	assert.Equal(t, "https://github.com/org/repo", stored.RepoURL)
 }
 

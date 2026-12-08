@@ -34,6 +34,7 @@ import (
 	"github.com/unitaryai/osmia/internal/watchdog"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
+	"github.com/unitaryai/osmia/pkg/plugin/scm"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -158,6 +159,10 @@ func TestCommandJobCompletion(t *testing.T) {
 		{name: "start error permits fallback after follow fails", jobFailed: true, followPods: strings.Replace(neverStartedCommandPod, waiting, `"terminated":{"reason":"StartError"}`, 1), wantRetry: true},
 		{name: "missing previously started pod blocks fallback", jobFailed: true, followPods: ownedCommandPod, pods: " ", wantFailure: true, wantReason: "job exited"},
 		{name: "legacy engine can succeed without a result", legacy: true},
+		{name: "reported failure with non-zero exit", log: `{"type":"result","success":false,"summary":"check failed"}`, wantFailure: true, wantReason: "check failed", jobFailed: true, noFallback: true},
+		{name: "completed before the reader started", log: "diagnostic on stderr\n" + commandSuccessLog},
+		{name: "crash-loop waiting status keeps the job failure", jobFailed: true, pods: strings.Replace(neverStartedCommandPod, "ImagePullBackOff", "CrashLoopBackOff", 1), wantFailure: true},
+		{name: "started command with unknown result fails without fallback", jobFailed: true, wantFailure: true},
 	}
 
 	for _, tt := range tests {
@@ -251,8 +256,8 @@ func TestCommandJobCompletion(t *testing.T) {
 				assert.Equal(t, taskrun.StateFailed, tr.State)
 				assert.Equal(t, tt.deadline, tr.DeadlineExceeded)
 				assert.Equal(t, []string{tr.TicketID}, tb.markedFailed)
+				require.Len(t, tb.failReasons, 1)
 				if tt.wantReason != "" {
-					require.Len(t, tb.failReasons, 1)
 					assert.Contains(t, tb.failReasons[0], tt.wantReason)
 					assert.Contains(t, tr.FailureReason, tt.wantReason)
 				}
@@ -452,6 +457,10 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			assert.Equal(t, []string{"TICKET-1"}, tb.markedComplete)
 			require.NotNil(t, tr.Result)
 			assert.Equal(t, commandSummary+"\n\n"+commandMRURL, tr.Result.Summary)
+			saved, err := r.taskRunStore.Get(ctx, tr.ID)
+			require.NoError(t, err)
+			assert.Equal(t, command.Name, saved.ResultEngine)
+			assert.Equal(t, "tool/check", saved.Result.BranchName)
 			assert.Empty(t, tr.Result.RawResult)
 			if tt.costLog != "" {
 				assert.Equal(t, 0.02, tr.Result.CostEstimateUSD)
@@ -475,20 +484,191 @@ func commandAPIResponse(status int, contentType, body string) *http.Response {
 func TestReviewFollowUpUsesEligibleFallback(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig()
-	cfg.Engines.Default = "command"
-	cfg.Engines.FallbackEngines = []string{"codex", "command"}
-	k8s := fake.NewSimpleClientset()
-	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}), WithJobBuilder(&mockJobBuilder{}),
-		WithK8sClient(k8s), WithNamespace("test-ns"))
+	cfg.Engines.Default = command.Name
+	cfg.Engines.FallbackEngines = []string{"codex", command.Name}
+
+	const branch = "feature/widget"
+	origin := succeeded("origin", reviewTestMR, time.Now().Add(-time.Minute))
+	origin.Engine, origin.CurrentEngine, origin.ResultEngine = command.Name, "codex", "codex"
+	origin.EngineAttempts = []string{command.Name, "codex"}
+	origin.MergeRequestEngines = map[string]string{reviewTestMR: "codex"}
+	origin.RepoURL, origin.Result.BranchName = reviewTestRepo, branch
+	store := taskrun.NewMemoryStore()
+	require.NoError(t, store.Save(ctx, origin))
+
+	backend := &commandReviewSCM{
+		status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: reviewTestRepo},
+		comments: []scm.ReviewComment{
+			{ID: "1", Author: "reviewer", Body: "Please fix the error handling.", Created: time.Now()},
+		},
+	}
+	poller := reviewpoller.New(cfg.ReviewResponse, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(backend)
+	r := NewReconciler(cfg, testLogger(), WithEngine(commandEngine()), WithEngine(&mockEngine{name: "codex"}),
+		WithTaskRunStore(store), WithJobBuilder(&mockJobBuilder{}), WithK8sClient(fake.NewSimpleClientset()),
+		WithNamespace("test-ns"), WithReviewPoller(poller), WithSCMBackend(backend))
 	defer r.stopEarly()
 
-	r.processFollowUpTask(ctx, reviewpoller.FollowUpRequest{TicketID: "TICKET-1", RepoURL: "https://gitlab.com/team/repo"})
+	r.restoreReviewTracking(ctx)
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	require.True(t, r.processFollowUpTask(ctx, requests[0]))
 
-	runs, err := r.taskRunStore.List(ctx)
+	runs, err := store.List(ctx)
 	require.NoError(t, err)
-	require.Len(t, runs, 1)
-	assert.Equal(t, []string{"codex"}, runs[0].EngineChain)
-	assert.Equal(t, "codex", runs[0].CurrentEngine)
+	require.Len(t, runs, 2)
+	followUp := runs[0]
+	if followUp.ID == origin.ID {
+		followUp = runs[1]
+	}
+	assert.Equal(t, []string{"codex"}, followUp.EngineChain)
+	assert.Equal(t, "codex", followUp.CurrentEngine)
+}
+
+func TestReviewFollowUpUsesOriginatingCommand(t *testing.T) {
+	const (
+		repoURL = "https://gitlab.com/team/repo"
+		mrURL   = repoURL + "/-/merge_requests/42"
+		branch  = "scm/review-branch"
+		body    = "Please fix the error handling.\nInclude the original error."
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	k8s := fake.NewSimpleClientset()
+	store, err := taskrun.NewSQLiteStore(ctx, ":memory:", testLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	origin := taskrun.New("origin", "origin-key", "TICKET-1", "codex")
+	origin.CurrentEngine = "codex"
+	origin.ResultEngine = command.Name
+	origin.MergeRequestEngines = map[string]string{mrURL: command.Name}
+	origin.EngineAttempts = []string{command.Name, "codex"}
+	origin.RepoURL = "git@gitlab.com:team/repo.git"
+	origin.Result = &engine.TaskResult{Success: true, MergeRequestURL: mrURL, BranchName: branch}
+	require.NoError(t, origin.Transition(taskrun.StateRunning))
+	require.NoError(t, origin.Transition(taskrun.StateSucceeded))
+	require.NoError(t, store.Save(ctx, origin))
+
+	shadow := succeeded("shadow", mrURL, time.Now())
+	shadow.Shadow = true
+	shadow.TicketID = "TICKET-2"
+	shadow.RepoURL, shadow.Result.BranchName = repoURL, branch
+	require.NoError(t, store.Save(ctx, shadow))
+
+	backend := commandReviewSCM{status: scm.PullRequest{State: "open", BranchName: branch, SourceRepoURL: repoURL, HeadSHA: "0123456789012345678901234567890123456789"}, comments: []scm.ReviewComment{{
+		ID: "comment-1", Author: "review-bot", FilePath: "main.go", Line: 3, Body: body, Created: time.Now(),
+	}}}
+	poller := reviewpoller.New(config.ReviewResponseConfig{}, reviewpoller.NewRuleBasedClassifier(nil), testLogger()).WithSCMBackend(&backend)
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.Engines.Command = &command.Config{
+		Image: "tool:v1", Command: []string{"tool"},
+		RepositorySecrets: map[string]string{repoURL: "repo-auth"},
+		Volumes:           []engine.VolumeMount{{Name: "review-comments"}},
+		Sidecars: []engine.Sidecar{{
+			Name: "session", RunAsUser: 10001,
+			VolumeMounts:  []engine.SidecarMount{{Name: "review-comments", MountPath: "/session"}},
+			SecretKeyRefs: map[string]engine.SecretKeyRef{"SESSION_TOKEN": {PerRepository: true, Key: "token"}},
+		}},
+	}
+	cfg.Execution.ServiceAccountName = "review-agent"
+	builder := jobbuilder.NewJobBuilder("test-ns", jobbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
+	r := NewReconciler(cfg, testLogger(), WithEngine(command.New(*cfg.Engines.Command)), WithEngine(&mockEngine{name: "codex"}),
+		WithJobBuilder(builder), WithK8sClient(k8s), WithNamespace("test-ns"),
+		WithTaskRunStore(store), WithTicketing(newMockTicketing(nil)), WithReviewPoller(poller), WithSCMBackend(&backend))
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, time.Millisecond) }()
+	t.Cleanup(func() {
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	require.Eventually(t, func() bool { return poller.IsTracked(mrURL) }, time.Second, 5*time.Millisecond)
+	poller.PollOnce(ctx)
+	require.Eventually(t, func() bool {
+		jobs, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+		return err == nil && len(jobs.Items) == 1
+	}, time.Second, 5*time.Millisecond)
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	pod := jobs.Items[0].Spec.Template
+	require.Equal(t, "review-agent", pod.Spec.ServiceAccountName)
+	require.NotNil(t, pod.Spec.AutomountServiceAccountToken)
+	require.False(t, *pod.Spec.AutomountServiceAccountToken)
+	require.Len(t, pod.Spec.InitContainers, 1)
+	sidecar := pod.Spec.InitContainers[0]
+	require.Equal(t, "session", sidecar.Name)
+	require.Len(t, sidecar.VolumeMounts, 1)
+	require.Equal(t, "review-comments", sidecar.VolumeMounts[0].Name)
+	require.Len(t, sidecar.Env, 1)
+	require.NotNil(t, sidecar.Env[0].ValueFrom)
+	ref := sidecar.Env[0].ValueFrom.SecretKeyRef
+	require.NotNil(t, ref)
+	require.True(t, ref.Name == "repo-auth" && ref.Key == "token", "sidecar must reference the repository's Secret")
+	require.Len(t, pod.Spec.Containers, 1)
+	agent := pod.Spec.Containers[0]
+	require.Equal(t, []string{"tool"}, agent.Command)
+	env := make(map[string]string)
+	for _, v := range agent.Env {
+		env[v.Name] = v.Value
+	}
+	// Check values without printing the container environment.
+	require.True(t, env["OSMIA_REPO_URL"] == repoURL, "follow-up must use the SCM-reported repository URL")
+	require.True(t, env["OSMIA_BRANCH"] == branch, "follow-up must receive the reported branch")
+	require.True(t, env["OSMIA_HEAD_SHA"] == backend.status.HeadSHA, "follow-up must receive the current SCM head")
+	require.True(t, env["OSMIA_PRIOR_MR_URL"] == mrURL, "follow-up must receive the original MR URL")
+	require.True(t, env["OSMIA_FOLLOW_UP"] == "true", "follow-up flag must be set")
+	path := env["OSMIA_REVIEW_COMMENTS_PATH"]
+	require.True(t, path != "", "review comments path must be set")
+	require.Len(t, agent.VolumeMounts, 1)
+	mount := agent.VolumeMounts[0]
+	assert.True(t, mount.MountPath == path && mount.ReadOnly, "comments path must be mounted read-only")
+	require.Len(t, pod.Spec.Volumes, 2)
+	require.Equal(t, sidecar.VolumeMounts[0].Name, pod.Spec.Volumes[0].Name)
+	require.NotNil(t, pod.Spec.Volumes[0].EmptyDir)
+	volume := pod.Spec.Volumes[1]
+	require.Equal(t, mount.Name, volume.Name)
+	require.NotEqual(t, sidecar.VolumeMounts[0].Name, volume.Name)
+	require.NotNil(t, volume.DownwardAPI)
+	require.Len(t, volume.DownwardAPI.Items, 1)
+	item := volume.DownwardAPI.Items[0]
+	require.Equal(t, mount.SubPath, item.Path)
+	key := strings.TrimSuffix(strings.TrimPrefix(item.FieldRef.FieldPath, "metadata.annotations['"), "']")
+	assert.Equal(t, body, pod.Annotations[key])
+}
+
+type commandReviewSCM struct {
+	scm.Backend
+	comments []scm.ReviewComment
+	status   scm.PullRequest
+	replies  []string
+	notes    []string
+	pipeline *scm.Pipeline
+	onReply  func()
+}
+
+func (b commandReviewSCM) ListReviewComments(context.Context, string) ([]scm.ReviewComment, error) {
+	return b.comments, nil
+}
+
+func (b commandReviewSCM) GetPullRequestStatus(context.Context, string) (*scm.PullRequest, error) {
+	return &b.status, nil
+}
+
+func (b *commandReviewSCM) ReplyToComment(_ context.Context, _, commentID, _, body string) error {
+	if commentID == "" {
+		b.notes = append(b.notes, body)
+		return nil
+	}
+	b.replies = append(b.replies, commentID)
+	if b.onReply != nil {
+		b.onReply()
+	}
+	return nil
+}
+
+func (b *commandReviewSCM) LatestPipeline(context.Context, string) (*scm.Pipeline, error) {
+	return b.pipeline, nil
 }
 
 func TestTournamentJudgeRefusesCommand(t *testing.T) {

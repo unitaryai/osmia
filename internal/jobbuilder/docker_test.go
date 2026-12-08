@@ -242,3 +242,12 @@ func TestDockerBuild_ActiveDeadline_ZeroOmitted(t *testing.T) {
 
 	assert.Nil(t, job.Spec.ActiveDeadlineSeconds)
 }
+
+func TestDockerBuildPreservesLiteralCommand(t *testing.T) {
+	spec := &engine.ExecutionSpec{Image: "agent", Command: []string{"agent", "review/$(HOME)"}, LiteralCommand: true}
+	standard, err := NewJobBuilder("default").Build("run", "claude-code", spec)
+	require.NoError(t, err)
+	local, err := NewDockerBuilder("default").Build("run", "claude-code", spec)
+	require.NoError(t, err)
+	assert.Equal(t, standard.Spec.Template.Spec.Containers[0].Command, local.Spec.Template.Spec.Containers[0].Command)
+}

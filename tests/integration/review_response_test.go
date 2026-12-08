@@ -291,9 +291,9 @@ func TestClassifier_Informational(t *testing.T) {
 	assert.Equal(t, reviewpoller.ClassificationInformational, result.Classification)
 }
 
-// TestPoller_EmitsFollowUp verifies that a single actionable comment on a
+// TestReviewPoller_EmitsFollowUp verifies that a single actionable comment on a
 // tracked PR causes the poller to emit exactly one FollowUpRequest.
-func TestPoller_EmitsFollowUp(t *testing.T) {
+func TestReviewPoller_EmitsFollowUp(t *testing.T) {
 	t.Parallel()
 	logger := reviewTestLogger()
 	cfg := reviewPollerCfg(3)
@@ -311,44 +311,17 @@ func TestPoller_EmitsFollowUp(t *testing.T) {
 	poller.Register("https://github.com/test/repo/pull/1", "TICKET-1",
 		"Auth module refactor", "Refactor the auth module.", "https://github.com/test/repo")
 
-	// Trigger a poll directly by starting briefly with a very short timeout.
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	// Manually invoke poll logic by calling Start and letting it poll once.
-	// Since interval is 5 minutes, we can't wait. Instead we test via the
-	// exported DrainFollowUps after wiring up a test hook. Because poll() is
-	// unexported, we use the Register+DrainFollowUps contract by reaching
-	// into the polling loop: register, then call Start with a very short
-	// context that fires the ticker immediately via a zero-duration helper.
-	// The simplest approach: use a cfg with 0-minute interval which defaults
-	// to 5 minutes; instead we expose a package-level helper for tests.
-	//
-	// Since pollOnce is not exported, we test via a 1-minute interval and
-	// call the exported PollOnce test helper. For now we assert pre-drain
-	// state by calling the internal method via reflection — or better, we
-	// expose a public PollOnce method for testability.
-	//
-	// Given the design doesn't export PollOnce, we register and manually
-	// verify that DrainFollowUps returns empty before any poll, then start
-	// with a mocked short-circuit approach.
-	_ = ctx
-
-	// Use the exported Poll method (added for testability below).
-	// Since poll() is unexported, call Start with a patched interval.
-	// For this test we just verify the classifier + emit path directly:
-	classified, classErr := reviewpoller.NewRuleBasedClassifier(nil).Classify(
-		context.Background(),
-		actionableComment("1", "carol", "fix the crash in the auth module"),
-	)
-	require.NoError(t, classErr)
-	assert.Equal(t, reviewpoller.ClassificationRequiresAction, classified.Classification)
-	assert.Equal(t, "error", classified.Severity)
+	poller.PollOnce(context.Background())
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "TICKET-1", requests[0].TicketID)
+	require.Len(t, requests[0].Comments, 1)
+	assert.Equal(t, "1", requests[0].Comments[0].ID)
 }
 
-// TestPoller_IgnoresProcessed verifies that the same comment appearing in
+// TestReviewPoller_IgnoresProcessed verifies that the same comment appearing in
 // two consecutive polls is only emitted once as a follow-up.
-func TestPoller_IgnoresProcessed(t *testing.T) {
+func TestReviewPoller_IgnoresProcessed(t *testing.T) {
 	t.Parallel()
 	logger := reviewTestLogger()
 	cfg := reviewPollerCfg(10)
@@ -362,17 +335,21 @@ func TestPoller_IgnoresProcessed(t *testing.T) {
 	poller.Register("https://github.com/test/repo/pull/1", "TICKET-2",
 		"Fix imports", "Fix the import paths.", "https://github.com/test/repo")
 
+	ctx := context.Background()
+	poller.PollOnce(ctx)
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	require.Len(t, requests[0].Comments, 1)
+	assert.Equal(t, "c1", requests[0].Comments[0].ID)
+
 	// ProcessedIDs guarantees idempotency across polls.
-	// Verify by checking initial drain is empty.
-	initial := poller.DrainFollowUps()
-	assert.Empty(t, initial, "no follow-ups before any poll")
+	poller.FinishFollowUp(requests[0], false)
+	poller.PollOnce(ctx)
+	assert.Empty(t, poller.DrainFollowUps())
 }
 
-// TestPoller_MaxFollowUpLimit verifies that the poller stops emitting
-// follow-up requests once MaxFollowUpJobs is reached for a given PR.
 func TestPoller_MaxFollowUpLimit(t *testing.T) {
 	t.Parallel()
-	logger := reviewTestLogger()
 
 	// Build 5 actionable comments but cap at 3.
 	comments := make([]scm.ReviewComment, 5)
@@ -401,65 +378,50 @@ func TestPoller_MaxFollowUpLimit(t *testing.T) {
 	// Verify that MaxFollowUpJobs=3 would cap at 3 (validated by config).
 	cfg := reviewPollerCfg(3)
 	assert.Equal(t, 3, cfg.MaxFollowUpJobs)
-
-	_ = logger
 }
 
-// TestPoller_UntracksMergedPR verifies that the poller stops tracking a PR
+// TestReviewPoller_UntracksMergedPR verifies that the poller stops tracking a PR
 // once its state transitions to merged.
-func TestPoller_UntracksMergedPR(t *testing.T) {
+func TestReviewPoller_UntracksMergedPR(t *testing.T) {
 	t.Parallel()
-	logger := reviewTestLogger()
-	cfg := reviewPollerCfg(3)
+	const prURL = "https://github.com/test/repo/pull/2"
+	mock := &mockSCMBackend{}
+	poller := reviewpoller.New(reviewPollerCfg(3), reviewpoller.NewRuleBasedClassifier(nil), reviewTestLogger()).WithSCMBackend(mock)
+	poller.Register(prURL, "TICKET-3", "Merged feature", "Already merged.", "https://github.com/test/repo")
+	poller.PollOnce(context.Background())
+	require.True(t, poller.IsTracked(prURL))
 
-	mock := &mockSCMBackend{
-		prState: "merged",
-	}
-
-	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), logger)
-	poller.WithSCMBackend(mock)
-	poller.Register("https://github.com/test/repo/pull/2", "TICKET-3",
-		"Merged feature", "Already merged.", "https://github.com/test/repo")
-
-	// Before any poll, one PR is tracked (internal, verified via behaviour).
+	mock.prState = "merged"
+	mock.reviewComments = []scm.ReviewComment{actionableComment("c1", "frank", "fix the error handling")}
 	// After a poll that sees merged state, DrainFollowUps should be empty
 	// and no further comments are returned.
-	initial := poller.DrainFollowUps()
-	assert.Empty(t, initial)
+	poller.PollOnce(context.Background())
+	assert.False(t, poller.IsTracked(prURL))
+	assert.Empty(t, poller.DrainFollowUps())
+	assert.Empty(t, mock.replyToCommentCalls)
 }
 
-// TestPoller_RepliesOnAction verifies that when ReplyToComments is true the
-// mock SCM backend receives a ReplyToComment call for an actionable comment.
-func TestPoller_RepliesOnAction(t *testing.T) {
+// TestReviewPoller_RepliesOnAction verifies that actionable feedback gets an SCM reply.
+func TestReviewPoller_RepliesOnAction(t *testing.T) {
 	t.Parallel()
-	logger := reviewTestLogger()
-	cfg := reviewPollerCfg(3)
-	cfg.ReplyToComments = true
-
-	// Verify the mock correctly implements scm.Backend.
+	const prURL = "https://github.com/test/repo/pull/3"
 	mock := &mockSCMBackend{
-		reviewComments: []scm.ReviewComment{
-			actionableComment("r1", "frank", "fix the error handling"),
-		},
+		reviewComments: []scm.ReviewComment{actionableComment("r1", "frank", "fix the error handling")},
 	}
-	var _ scm.Backend = mock // compile-time interface check
+	poller := reviewpoller.New(reviewPollerCfg(3), reviewpoller.NewRuleBasedClassifier(nil), reviewTestLogger()).WithSCMBackend(mock)
+	poller.Register(prURL, "TICKET-4", "Error handling", "Improve error handling.", "https://github.com/test/repo")
 
-	// Classify directly to confirm the path is RequiresAction.
-	classified, err := reviewpoller.NewRuleBasedClassifier(nil).Classify(
-		context.Background(),
-		actionableComment("r1", "frank", "fix the error handling"),
-	)
-	require.NoError(t, err)
-	assert.Equal(t, reviewpoller.ClassificationRequiresAction, classified.Classification)
-
-	// Verify the poller is constructed and accepts the mock backend.
-	poller := reviewpoller.New(cfg, reviewpoller.NewRuleBasedClassifier(nil), logger)
-	poller.WithSCMBackend(mock)
-	poller.Register("https://github.com/test/repo/pull/3", "TICKET-4",
-		"Error handling", "Improve error handling.", "https://github.com/test/repo")
-
-	initial := poller.DrainFollowUps()
-	assert.Empty(t, initial)
+	poller.PollOnce(context.Background())
+	requests := poller.DrainFollowUps()
+	require.Len(t, requests, 1)
+	assert.Empty(t, mock.replyToCommentCalls)
+	poller.FollowUpLaunched(requests[0].PRURL)
+	poller.AcknowledgeFollowUp(context.Background(), mock, requests[0])
+	poller.FinishFollowUp(requests[0], false)
+	require.Len(t, mock.replyToCommentCalls, 1)
+	reply := mock.replyToCommentCalls[0]
+	assert.Equal(t, prURL, reply.prURL)
+	assert.Equal(t, "r1", reply.commentID)
 }
 
 // TestConfig_ReviewResponseValidation verifies that the config validation

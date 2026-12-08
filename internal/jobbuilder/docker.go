@@ -105,7 +105,7 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 							Name:            containerName,
 							Image:           spec.Image,
 							ImagePullPolicy: PullPolicyFor(spec.Image),
-							Command:         spec.Command,
+							Command:         KubernetesCommand(spec),
 							Env:             envVars,
 							EnvFrom:         envFromSources,
 							Resources:       resources,

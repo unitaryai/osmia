@@ -140,6 +140,10 @@ type Task struct {
 	// instruct the agent to push additional commits to the existing branch
 	// rather than creating a new MR.
 	PriorMergeRequestURL string `json:"prior_merge_request_url,omitempty"`
+	// ReviewHeadSHA pins a review follow-up to the SCM-reported source commit.
+	ReviewHeadSHA string `json:"review_head_sha,omitempty"`
+	// ReviewCommentsPath identifies a review follow-up and its mounted feedback file.
+	ReviewCommentsPath string `json:"review_comments_path,omitempty"`
 	// SessionID, when non-empty, tells the engine to resume the named Claude
 	// Code session via --resume. Set by the controller on retry jobs when
 	// session persistence is enabled.
@@ -243,9 +247,11 @@ func IsModelCredentialEnv(name string) bool {
 // ExecutionSpec is an engine-agnostic description of what to run.
 // The core JobBuilder translates this into a K8s Job (or Docker run, etc).
 type ExecutionSpec struct {
-	Image   string            `json:"image"`
-	Command []string          `json:"command"`
-	Env     map[string]string `json:"env"`
+	Image   string   `json:"image"`
+	Command []string `json:"command"`
+	// LiteralCommand preserves dollar expressions in Kubernetes command arguments.
+	LiteralCommand bool              `json:"literal_command,omitempty"`
+	Env            map[string]string `json:"env"`
 	// Shadow is set by the controller after validating the shadow credentials.
 	Shadow bool `json:"-"`
 	// SecretEnv maps env var names to Kubernetes Secret names. The entire

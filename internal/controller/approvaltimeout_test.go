@@ -201,3 +201,51 @@ func TestUnansweredApprovalDoesNotWaitForeverOnNotification(t *testing.T) {
 	}
 	assert.Equal(t, taskrun.StateFailed, tr.State)
 }
+
+type slowApprovalHandback struct {
+	*mockTicketing
+	firstStarted chan struct{}
+}
+
+func (s *slowApprovalHandback) MarkFailed(ctx context.Context, id, reason string) error {
+	delay := 100 * time.Millisecond
+	if id == "first" {
+		close(s.firstStarted)
+		delay = 150 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return s.mockTicketing.MarkFailed(ctx, id, reason)
+	}
+}
+
+func TestConcurrentRejectionsEachGetFullHandbackTimeout(t *testing.T) {
+	ctx := t.Context()
+	backend := &slowApprovalHandback{mockTicketing: newMockTicketing(nil), firstStarted: make(chan struct{})}
+	r := NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(taskrun.NewMemoryStore()))
+	r.approvalCleanupTimeout = 200 * time.Millisecond
+	for _, id := range []string{"first", "second"} {
+		tr := taskrun.New(id, id, id, "claude-code")
+		require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+		tr.ApprovalGateType = "pre_start"
+		r.taskRuns[id] = tr
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- r.ResolveApproval(ctx, "first", false, "reviewer")
+	}()
+	select {
+	case err := <-firstDone:
+		t.Fatalf("first rejection returned before handback started: %v", err)
+	case <-backend.firstStarted:
+	}
+	secondErr := r.ResolveApproval(ctx, "second", false, "reviewer")
+	require.NoError(t, <-firstDone)
+	require.NoError(t, secondErr)
+	assert.Equal(t, []string{"first", "second"}, backend.markedFailed)
+}

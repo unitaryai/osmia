@@ -3190,9 +3190,9 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, threadRef s
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
 	timeout := r.approvalCleanupTimeoutOrDefault()
-	ticketCtx, cancel := context.WithTimeout(cleanupCtx, timeout)
 	// Finish an in-flight progress write before handing back the story.
 	r.ticketProgressMu.Lock()
+	ticketCtx, cancel := context.WithTimeout(cleanupCtx, timeout)
 	markErr := r.ticketing.MarkFailed(ticketCtx, ticketID, reason.full())
 	r.ticketProgressMu.Unlock()
 	cancel()

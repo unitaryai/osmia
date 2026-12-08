@@ -160,12 +160,17 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 
 	// The promoted timestamp has second precision. Read the fractional part
 	// from the JSON to order legacy rows updated in the same second.
+	// Keep legacy continuation holds reserved against new work while allowing
+	// them to reclaim capacity one at a time.
 	result, err := executor.ExecContext(ctx, `
 		WITH active AS (
 			SELECT ticket_id, idempotency_key, content_json FROM task_runs AS run
 			WHERE id != ? AND state NOT IN ('Succeeded', 'TimedOut')
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
 			  AND json_extract(content_json, '$.shadow') IS NOT 1
+			  AND NOT (? = 'NeedsHuman' AND state = 'NeedsHuman'
+			           AND json_extract(content_json, '$.approval_gate_type') IS 'continuation'
+			           AND json_extract(content_json, '$.claimed') IS NOT 1)
 			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1
 			       OR (job_name != '' AND (state = 'NeedsHuman' OR json_extract(content_json, '$.review_pr_url') != '')))
 			  AND (NULLIF(json_extract(content_json, '$.tournament_id'), '') IS NOT NULL OR id = (
@@ -200,7 +205,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 		WHERE task_runs.state = 'NeedsHuman' AND excluded.state = 'NeedsHuman'
 		  AND task_runs.ticket_id = excluded.ticket_id
 		  AND task_runs.idempotency_key = excluded.idempotency_key`,
-		tr.ID, tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
+		tr.ID, string(tr.State), tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
 		tr.CreatedAt.UTC().Format(time.RFC3339), tr.UpdatedAt.UTC().Format(time.RFC3339),
 		maxActive, tr.UseCase, tr.UseCase, tr.IdempotencyKey, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
 	if err != nil {

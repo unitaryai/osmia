@@ -263,11 +263,11 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		if missingJob {
 			r.recordMissingJob(ctx, &saved, jobName, "job no longer exists")
 		}
+		r.releaseUncoordinatedTournamentJob(tr.ID)
 		if err := r.saveFailedRun(ctx, &saved); err != nil {
 			return err
 		}
 		*tr = saved
-		r.releaseUncoordinatedTournamentJob(tr.ID)
 		return nil
 	}
 	if tr.TournamentID != "" {

@@ -771,6 +771,38 @@ func TestRecoveredTournamentReleasesAdmissionWhenJobCompletes(t *testing.T) {
 	assert.Equal(t, []string{waiting.ID}, ticketBackend.markedProgress)
 }
 
+func TestMissingTournamentJobReleasesAdmissionAfterTerminalSaveRetry(t *testing.T) {
+	ctx := t.Context()
+	store := &failedRunSaveInterrupt{MemoryStore: taskrun.NewMemoryStore()}
+	run := runningRun("tr-candidate", "k1", "candidate", time.Now())
+	run.TournamentID = "past-tournament"
+	require.NoError(t, store.Save(ctx, run))
+	client := fake.NewSimpleClientset(agentJob(run.JobName))
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	cfg.GuardRails.MaxConcurrentJobs = 1
+	backend := newMockTicketing(nil)
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(client),
+		WithNamespace(recoveryNamespace), WithEngine(&mockEngine{name: "codex"}),
+		WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)), WithTicketing(backend))
+
+	baseline := testutil.ToFloat64(metrics.ActiveJobs)
+	t.Cleanup(func() { r.releaseUncoordinatedTournamentJob(run.ID) })
+	require.True(t, r.recoverJobs(ctx))
+	next := keyedStory("next", "", time.Now())
+	require.ErrorIs(t, r.AdmitTicket(ctx, next), webhook.ErrTicketsAtCapacity)
+	require.NoError(t, client.BatchV1().Jobs(recoveryNamespace).Delete(ctx, run.JobName, metav1.DeleteOptions{}))
+
+	require.False(t, r.recoverJobs(ctx))
+	require.True(t, r.recoverJobs(ctx))
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	require.True(t, saved.IsTerminal())
+	assert.Equal(t, baseline, testutil.ToFloat64(metrics.ActiveJobs))
+	require.NoError(t, r.AdmitTicket(ctx, next))
+	assert.Equal(t, []string{next.ID}, backend.markedProgress)
+}
+
 type fetchingShortcut struct {
 	*mockTicketing
 	key string
@@ -870,6 +902,45 @@ func TestRecoveredApprovalWaitsForActiveStoryClaim(t *testing.T) {
 	assert.True(t, saved.Claimed)
 	assert.Equal(t, "shared", saved.ConcurrencyKey)
 	assert.Equal(t, taskrun.StateRunning, saved.State)
+}
+
+func TestRecoveryReclaimsLegacyContinuationApprovalsOneAtATime(t *testing.T) {
+	stores := map[string]func(*testing.T) taskrun.TaskRunStore{
+		"memory": func(*testing.T) taskrun.TaskRunStore { return taskrun.NewMemoryStore() },
+		"sqlite": func(t *testing.T) taskrun.TaskRunStore {
+			store, err := taskrun.NewSQLiteStore(t.Context(), ":memory:", testLogger())
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			return store
+		},
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store := open(t)
+			now := time.Now()
+			first := runningRun("approval-first", "first", "previous-first-job", now.Add(-time.Minute))
+			second := runningRun("approval-second", "second", "previous-second-job", now)
+			for _, tr := range []*taskrun.TaskRun{first, second} {
+				tr.State = taskrun.StateNeedsHuman
+				tr.ApprovalGateType = "continuation"
+				require.NoError(t, store.Save(ctx, tr))
+			}
+			cfg := testConfig()
+			cfg.GuardRails.MaxConcurrentJobs = 1
+			backend := newMockTicketing(nil)
+			r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+				WithK8sClient(fake.NewSimpleClientset()))
+
+			require.True(t, r.recoverJobs(ctx))
+			_, tracked := r.GetTaskRun(second.IdempotencyKey)
+			assert.False(t, tracked, "the second approval must wait for capacity")
+			require.NoError(t, r.ResolveApproval(ctx, first.ID, false, "reviewer"))
+			require.True(t, r.recoverJobs(ctx))
+			require.NoError(t, r.ResolveApproval(ctx, second.ID, false, "reviewer"))
+			assert.Equal(t, []string{first.TicketID, second.TicketID}, backend.markedFailed)
+		})
+	}
 }
 
 func TestRecoverUnconfirmedRerunReplacesOlderTerminalEntry(t *testing.T) {

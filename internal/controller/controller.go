@@ -99,7 +99,7 @@ type Reconciler struct {
 	// stream reader has forwarded every event it read. handleJobComplete
 	// waits on it so the agent's final result event is not lost.
 	streamDone      map[string]chan struct{}
-	commandResults  map[string]commandStreamResult
+	commandStreams  map[string]commandStreamState
 	claimedAttempts map[string]struct{}
 
 	// podLookupBackoff is the first wait between attempts to find a Job's
@@ -473,7 +473,7 @@ func NewReconciler(cfg *config.Config, logger *slog.Logger, opts ...ReconcilerOp
 		streamReaders:          make(map[string]context.CancelFunc),
 		streamDone:             make(map[string]chan struct{}),
 		claimedAttempts:        make(map[string]struct{}),
-		commandResults:         make(map[string]commandStreamResult),
+		commandStreams:         make(map[string]commandStreamState),
 		prmEvaluators:          make(map[string]*prm.Evaluator),
 		ticketCache:            make(map[string]ticketing.Ticket),
 		heartbeats:             make(map[string]*watchdog.Heartbeat),
@@ -2620,7 +2620,7 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 			if r.streamDone[tr.ID] == done && tr.JobName == jobName {
 				result := taskResultFromEvent(re, lastCost)
 				if format.FinalResult {
-					r.commandResults[tr.ID] = commandStreamResult{podUID: podUID, result: result}
+					r.commandStreams[tr.ID] = commandStreamState{podUID: podUID, result: result}
 				} else {
 					tr.Result = result
 				}
@@ -2701,6 +2701,9 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 				return
 			}
 			r.podNames[tr.ID] = podName
+			if started, _ := commandContainerStatus(pod); format.FinalResult && started {
+				r.commandStreams[tr.ID] = commandStreamState{podUID: podUID}
+			}
 			r.mu.Unlock()
 
 			if err := reader.ReadPodLogs(streamCtx, r.k8sClient, r.namespace, podName, "agent", eventCh); err != nil {
@@ -3652,12 +3655,11 @@ func (r *Reconciler) cleanupHintFile(ctx context.Context, taskRunID string) {
 	}
 }
 
-// cleanupPodName removes the cached pod name for a completed or failed task
-// run. Safe to call even when no pod name was cached.
+// cleanupPodName removes the cached pod name and command stream state.
 func (r *Reconciler) cleanupPodName(taskRunID string) {
 	r.mu.Lock()
 	delete(r.podNames, taskRunID)
-	delete(r.commandResults, taskRunID)
+	delete(r.commandStreams, taskRunID)
 	r.mu.Unlock()
 }
 
@@ -4131,10 +4133,8 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 	)
 }
 
-// handleJudgeComplete processes a completed tournament judge run. It parses
-// the JudgeDecision from the result summary (expected as a JSON object),
-// records the winner with the coordinator, and completes the ticket using
-// the winning candidate's result.
+// handleJudgeComplete records the judge's decision from the summary or
+// structured output and completes the ticket using the winning candidate's result.
 func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRun, tournamentID string) {
 	t := r.tournamentCoordinator.GetTournament(tournamentID)
 	if t == nil {
@@ -4154,7 +4154,12 @@ func (r *Reconciler) handleJudgeComplete(ctx context.Context, tr *taskrun.TaskRu
 	}
 	candidates := t.CompletedResults()
 	var decision tournament.JudgeDecision
-	if err := json.Unmarshal([]byte(summaryJSON), &decision); err != nil || decision.WinnerIndex == nil ||
+	err := json.Unmarshal([]byte(summaryJSON), &decision)
+	if (err != nil || decision.WinnerIndex == nil) && len(tr.Result.RawStructured) > 0 {
+		decision = tournament.JudgeDecision{}
+		err = json.Unmarshal(tr.Result.RawStructured, &decision)
+	}
+	if err != nil || decision.WinnerIndex == nil ||
 		*decision.WinnerIndex < 0 || *decision.WinnerIndex >= len(candidates) {
 		r.failJob(ctx, tr, "judge did not return a valid winner index", false)
 		return

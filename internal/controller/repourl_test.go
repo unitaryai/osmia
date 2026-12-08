@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -224,6 +226,109 @@ func TestPollRepoURL_AppliesGuardRails(t *testing.T) {
 				assert.Contains(t, tb.markedFailed, "TICKET-SLACK")
 				assert.True(t, saved.RepoURL == "", "refused repository URL must not be stored")
 			}
+		})
+	}
+}
+
+func TestRepoURLAndApprovalTimeoutsReportFailureOnce(t *testing.T) {
+	for _, name := range []string{"poller first", "watchdog first"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			ticket := ticketing.Ticket{ID: "TICKET-1"}
+			tr := taskrun.New("tr-1", "key-1", ticket.ID, "claude-code")
+			require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+			tr.ApprovalGateType = "missing_repo_url"
+
+			tb := newMockTicketing(nil)
+			notifier := &spyNotifier{}
+			r := NewReconciler(testConfig(), testLogger(),
+				WithTicketing(tb), WithNotifier(notifier), WithRepoURLPoller(stubRepoURLPoller{}))
+			r.taskRuns["key-1"] = tr
+
+			if name == "watchdog first" {
+				r.failUnansweredApproval(ctx, tr, "timed out")
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+			} else {
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+				r.failUnansweredApproval(ctx, tr, "timed out")
+			}
+
+			assert.True(t, tr.IsTerminal())
+			assert.Equal(t, []string{ticket.ID}, tb.markedFailed)
+			assert.Len(t, notifier.messages, 1)
+		})
+	}
+}
+
+type blockingRepoURLHandback struct {
+	*mockTicketing
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingRepoURLHandback) MarkFailed(ctx context.Context, _, _ string) error {
+	select {
+	case b.started <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-b.release:
+		return b.markFailedErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestPolledTicketWaitsForRepoURLFailureHandback(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "handback succeeds"},
+		{name: "handback fails", err: errors.New("ticketing unavailable")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			ticket := ticketing.Ticket{ID: "TICKET-1"}
+			key := ticketIdempotencyKey(ticket.ID)
+			tr := taskrun.New("tr-original", key, ticket.ID, "claude-code")
+			require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+			tr.ApprovalGateType = "missing_repo_url"
+
+			tb := &blockingRepoURLHandback{
+				mockTicketing: &mockTicketing{markFailedErr: tt.err},
+				started:       make(chan struct{}, 2),
+				release:       make(chan struct{}),
+			}
+			r := NewReconciler(testConfig(), testLogger(), WithTicketing(tb),
+				WithEngine(&mockEngine{name: "claude-code"}), WithRepoURLPoller(stubRepoURLPoller{}))
+			r.jobsRecovered.Store(true)
+			r.taskRuns[key] = tr
+
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				r.pollRepoURL(ctx, tr.ID, ticket, "")
+			}()
+			release := sync.OnceFunc(func() { close(tb.release) })
+			defer func() {
+				release()
+				<-finished
+			}()
+			select {
+			case <-tb.started:
+			case <-finished:
+				t.Fatal("repository URL poll ended without attempting handback")
+			}
+
+			r.admitPolledTickets(ctx, []ticketing.Ticket{ticket})
+			current, _ := r.GetTaskRun(key)
+			require.True(t, current == tr, "a poll must not start another run while handback is pending")
+
+			release()
+			<-finished
+			assert.False(t, r.runInProgress(key), "the handback must release admission")
 		})
 	}
 }

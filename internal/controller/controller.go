@@ -85,6 +85,7 @@ type Reconciler struct {
 	shadowDispatchMu      sync.Mutex
 	shadowRecoveryPending atomic.Bool
 	taskRuns              map[string]*taskrun.TaskRun // keyed by idempotency key
+	repoURLHandbacks      map[string]struct{}         // keyed by idempotency key, guarded by mu
 
 	// approvalCleanupTimeout bounds each external call made while failing an
 	// unanswered approval. Zero means defaultApprovalCleanupTimeout; tests
@@ -800,12 +801,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 		} else {
 			reason := "no repository URL found in ticket description and no interactive channel configured to ask"
 			r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
-			if markErr := backend.MarkFailed(ctx, ticket.ID, reason); markErr != nil {
-				r.logger.ErrorContext(ctx, "failed to mark ticket as failed",
-					"ticket_id", ticket.ID,
-					"error", markErr,
-				)
-			}
+			_ = r.markTicketFailed(ctx, ticket.ID, "", failureReason{summary: reason})
 			return fmt.Errorf("%s: %s", ticket.ID, reason)
 		}
 	}
@@ -819,7 +815,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 			"ticket_id", ticket.ID,
 			"reason", err,
 		)
-		return backend.MarkFailed(ctx, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
+		return r.markTicketFailed(ctx, ticket.ID, "", failureReason{summary: fmt.Sprintf("guard rail violation: %v", err)})
 	}
 
 	// Select engines using the configured selector (returns ordered fallback chain).
@@ -852,7 +848,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 					"ticket_id", ticket.ID,
 					"predicted_cost_high_usd", pred.EstimatedCostHigh,
 				)
-				return backend.MarkFailed(ctx, ticket.ID, "predicted cost exceeds configured maximum")
+				return r.markTicketFailed(ctx, ticket.ID, "", failureReason{summary: "predicted cost exceeds configured maximum"})
 			}
 		}
 	}
@@ -1292,9 +1288,11 @@ func (r *Reconciler) handleJobComplete(ctx context.Context, tr *taskrun.TaskRun)
 					"task_run_id", tr.ID,
 					"summary", gateResult.Summary,
 				)
-				if r.ticketing != nil {
-					_ = r.ticketing.MarkFailed(ctx, tr.TicketID, "code review gate did not pass: "+gateResult.Summary)
+				reason := failureReason{summary: "code review gate did not pass"}
+				if gateResult.Summary != "" {
+					reason.ticket = reason.summary + ": " + gateResult.Summary
 				}
+				_ = r.markTicketFailed(ctx, tr.TicketID, tr.NotificationThreadRef, reason)
 				return
 			}
 		}
@@ -1908,20 +1906,18 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 // reportFailedRunOnTicket marks the run's ticket failed with the reason,
 // updates the run's notification, and extracts what the run learned into
 // episodic memory.
-func (r *Reconciler) reportFailedRunOnTicket(ctx context.Context, tr *taskrun.TaskRun, reason string) {
-	if backend := r.ticketingForPolicy(tr.Shadow); backend != nil {
-		if err := backend.MarkFailed(ctx, tr.TicketID, reason); err != nil {
-			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
-				"ticket_id", tr.TicketID,
-				"error", err,
-			)
+func (r *Reconciler) reportFailedRunOnTicket(ctx context.Context, tr *taskrun.TaskRun, ticketReason string) {
+	if tr.Shadow {
+		_ = r.ticketingForPolicy(tr.Shadow).MarkFailed(ctx, tr.TicketID, ticketReason)
+	} else {
+		reason := failureReason{summary: ticketReason}
+		if strings.HasPrefix(ticketReason, agentFailureReason+": ") {
+			reason = failureReason{summary: agentFailureReason, ticket: ticketReason}
 		}
-	}
-
-	// Update the original notification message with failure status.
-	if !tr.Shadow {
-		r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
-			fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+		if err := r.markTicketFailed(ctx, tr.TicketID, tr.NotificationThreadRef, reason); err == nil {
+			r.updateNotificationStatus(ctx, tr.NotificationThreadRef,
+				fmt.Sprintf("\u274C *Osmia failed:* %s", tr.TicketID))
+		}
 	}
 
 	// Extract knowledge from the failed task into episodic memory.
@@ -2138,16 +2134,14 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 
 		metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 
-		failureReason := "rejected by " + responder
+		reason := failureReason{summary: "rejected by " + responder}
 		if target.ApprovalGateType == "continuation" {
-			failureReason = "continuation stopped by " + responder
+			reason.summary = "continuation stopped by " + responder
 			if target.Result != nil && target.Result.Summary != "" {
-				failureReason += "; progress: " + target.Result.Summary
+				reason.ticket = reason.summary + "; progress: " + target.Result.Summary
 			}
 		}
-		if r.ticketing != nil {
-			_ = r.ticketing.MarkFailed(ctx, target.TicketID, failureReason)
-		}
+		_ = r.markTicketFailed(ctx, target.TicketID, target.NotificationThreadRef, reason)
 
 		r.logger.InfoContext(ctx, "task run rejected",
 			"task_run_id", taskRunID,
@@ -2405,11 +2399,13 @@ func (r *Reconciler) agentReportedFailure(tr *taskrun.TaskRun) (string, bool) {
 	return reportedFailureReason(result), true
 }
 
+const agentFailureReason = "agent reported failure"
+
 func reportedFailureReason(result *engine.TaskResult) string {
 	if result.Summary == "" {
-		return "agent reported failure"
+		return agentFailureReason
 	}
-	return "agent reported failure: " + result.Summary
+	return agentFailureReason + ": " + result.Summary
 }
 
 // clearPreviousAttemptResult drops the result of the attempt a new Job
@@ -3225,6 +3221,50 @@ func (r *Reconciler) notifyStart(ctx context.Context, ticket ticketing.Ticket) s
 		}
 	}
 	return threadRef
+}
+
+type failureReason struct {
+	summary string
+	ticket  string
+}
+
+func (reason failureReason) full() string {
+	if reason.ticket != "" {
+		return reason.ticket
+	}
+	return reason.summary
+}
+
+// markTicketFailed records the failure before notifying channels.
+func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, threadRef string, reason failureReason) error {
+	if r.ticketing == nil {
+		return nil
+	}
+	cleanupCtx := context.WithoutCancel(ctx)
+	timeout := r.approvalCleanupTimeoutOrDefault()
+	ticketCtx, cancel := context.WithTimeout(cleanupCtx, timeout)
+	markErr := r.ticketing.MarkFailed(ticketCtx, ticketID, reason.full())
+	cancel()
+	if markErr != nil {
+		r.logger.ErrorContext(ctx, "failed to mark ticket failed", "ticket_id", ticketID, "error", markErr)
+		return markErr
+	}
+
+	r.mu.RLock()
+	ticket := r.ticketCache[ticketID]
+	r.mu.RUnlock()
+	ticket.ID = ticketID
+
+	message := fmt.Sprintf("❌ *Osmia failed:* %s\n\n*Reason:* %s", ticketID, reason.summary)
+	for _, n := range r.notifiers {
+		notifyCtx, cancel := context.WithTimeout(cleanupCtx, timeout)
+		err := n.Notify(notifyCtx, message, ticket, threadRef)
+		cancel()
+		if err != nil {
+			r.logger.ErrorContext(ctx, "failure notification failed", "channel", n.Name(), "ticket_id", ticketID, "error", err)
+		}
+	}
+	return nil
 }
 
 // updateNotificationStatus updates the original notification message in-place

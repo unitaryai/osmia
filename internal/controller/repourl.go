@@ -123,12 +123,12 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			reason = fmt.Sprintf("slack repo URL request failed: %v", err)
 		}
 		r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, reason)
+		r.failRepoURLTaskRun(ctx, taskRunID, reason)
 		return
 	}
 
 	if err := validateRepositoryURLForStorage(url); err != nil {
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, err.Error())
+		r.failRepoURLTaskRun(ctx, taskRunID, err.Error())
 		return
 	}
 
@@ -146,7 +146,7 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			"ticket_id", ticket.ID,
 			"reason", err,
 		)
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
+		r.failRepoURLTaskRun(ctx, taskRunID, fmt.Sprintf("guard rail violation: %v", err))
 		return
 	}
 
@@ -196,31 +196,35 @@ func validateRepositoryURLForStorage(raw string) error {
 // TaskRun terminal. Otherwise IsTerminal reports it as retryable, so
 // activeJobCount counts it against MaxConcurrentJobs although no job exists,
 // and enough of them stop the controller polling for new tickets.
-func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID, reason string) {
-	if r.ticketing != nil {
-		if markErr := r.ticketing.MarkFailed(ctx, ticketID, reason); markErr != nil {
-			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
-				"ticket_id", ticketID,
-				"error", markErr,
-			)
-		}
-	}
-
-	var failed *taskrun.TaskRun
+func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason string) {
 	r.mu.Lock()
+	var target *taskrun.TaskRun
 	for _, tr := range r.taskRuns {
 		if tr.ID == taskRunID {
-			_ = tr.Transition(taskrun.StateFailed)
-			tr.RetryCount = tr.MaxRetries
-			failed = tr
+			target = tr
 			break
 		}
 	}
+	if target == nil || !r.failWaitingTaskRunLocked(ctx, target) {
+		r.mu.Unlock()
+		return
+	}
+	key := target.IdempotencyKey
+	if r.repoURLHandbacks == nil {
+		r.repoURLHandbacks = make(map[string]struct{})
+	}
+	r.repoURLHandbacks[key] = struct{}{}
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.repoURLHandbacks, key)
+		r.mu.Unlock()
+	}()
 
-	if failed != nil && r.taskRunStore != nil {
-		if err := r.saveFailedRun(ctx, failed); err != nil {
-			r.logger.ErrorContext(ctx, "failed to save task run after repository URL failure", "task_run_id", failed.ID, "error", err)
+	if r.taskRunStore != nil {
+		if err := r.saveFailedRun(ctx, target); err != nil {
+			r.logger.ErrorContext(ctx, "failed to save task run after repository URL failure", "task_run_id", target.ID, "error", err)
 		}
 	}
+	_ = r.markTicketFailed(ctx, target.TicketID, target.NotificationThreadRef, failureReason{summary: reason})
 }

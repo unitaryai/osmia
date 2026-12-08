@@ -3,6 +3,7 @@ package shortcut
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -872,30 +873,156 @@ func TestShortcutBackend_MarkComplete(t *testing.T) {
 	assert.Equal(t, int64(400), statePayload["workflow_state_id"])
 }
 
-func TestShortcutBackend_MarkFailed(t *testing.T) {
-	var labelPayload map[string]string
-	var commentPayload map[string]string
-
+func TestShortcutBackend_Init_HandbackRequiresBotMention(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/labels"):
-			_ = json.NewDecoder(r.Body).Decode(&labelPayload)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
-			_ = json.NewDecoder(r.Body).Decode(&commentPayload)
-			w.WriteHeader(http.StatusCreated)
+		if r.URL.Path != "/workflows" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
+	for name, option := range map[string]Option{
+		"failure owner": WithFailureOwner("pat"),
+		"failure state": WithFailureStateName("Needs a person"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL), option)
+			require.Error(t, b.Init(t.Context()))
+		})
+	}
+}
+
+func TestShortcutBackend_Init_RejectsMissingFailureState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/workflows":
+			_, _ = w.Write([]byte(`[
+				{"name":"Engineering","states":[{"id":100,"name":"Ready"},{"id":101,"name":"Needs a person"}]},
+				{"name":"Operations","states":[{"id":200,"name":"Ready"}]}
+			]`))
+		case "/members":
+			_, _ = w.Write([]byte(`[{"id":"11111111-1111-4111-8111-111111111111","profile":{"mention_name":"robodev"}}]`))
 		default:
-			w.WriteHeader(http.StatusOK)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, state := range []string{"Typo", "Needs a person"} {
+		t.Run(state, func(t *testing.T) {
+			b := NewShortcutBackend("tok", 0, testLogger(), WithBaseURL(srv.URL),
+				WithOwnerMentionName("robodev"), WithWorkflowStateName("Ready"), WithFailureStateName(state))
+			require.ErrorContains(t, b.Init(t.Context()), state)
+		})
+	}
+}
+
+func TestShortcutBackend_MarkFailed_DoesNotCommentWhenUpdateFails(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := r.Method + " " + r.URL.Path
+		calls = append(calls, call)
+		if call == "PUT /stories/bulk" {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		}
 	}))
 	defer srv.Close()
 
 	b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL))
-	err := b.MarkFailed(context.Background(), "7", "timeout exceeded")
-	require.NoError(t, err)
+	for range 2 {
+		require.Error(t, b.MarkFailed(t.Context(), "7", "timeout exceeded"))
+	}
+	assert.Equal(t, []string{"PUT /stories/bulk", "PUT /stories/bulk"}, calls)
+}
 
-	assert.Equal(t, "osmia-failed", labelPayload["name"])
-	assert.Contains(t, commentPayload["text"], "timeout exceeded")
+func TestShortcutBackend_MarkFailed(t *testing.T) {
+	const botID = "11111111-1111-4111-8111-111111111111"
+	const personID = "22222222-2222-4222-8222-222222222222"
+	const failureState = "Needs a person"
+	tests := []struct {
+		name, owner, state, update string
+		storyStateID               int
+	}{
+		{
+			name:   "without handback options",
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}]}`,
+		},
+		{
+			name:   "mention name and state",
+			owner:  "@Pat",
+			state:  failureState,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"],"workflow_state_id":600}`,
+		},
+		{
+			name:   "member UUID only",
+			owner:  personID,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"owner_ids_add":["` + personID + `"]}`,
+		},
+		{
+			name:   "state only",
+			state:  failureState,
+			update: `{"story_ids":[7],"labels_add":[{"name":"osmia-failed"}],"owner_ids_remove":["` + botID + `"],"workflow_state_id":600}`,
+		},
+		{
+			name:         "story moved to unknown workflow",
+			owner:        "pat",
+			state:        failureState,
+			storyStateID: 700,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storyStateID := tt.storyStateID
+			if storyStateID == 0 {
+				storyStateID = 500
+			}
+			var update json.RawMessage
+			var comment map[string]string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /workflows":
+					_, _ = w.Write([]byte(`[
+						{"id":1,"states":[{"id":400,"name":"` + failureState + `"}]},
+						{"id":2,"states":[{"id":500,"name":"In Development"},{"id":600,"name":"` + failureState + `"}]}
+					]`))
+				case "GET /members":
+					_, _ = w.Write([]byte(`[
+						{"id":"` + botID + `","profile":{"mention_name":"robodev"}},
+						{"id":"` + personID + `","profile":{"mention_name":"pat"}}
+					]`))
+				case "GET /stories/7":
+					_, _ = fmt.Fprintf(w, `{"id":7,"workflow_state_id":%d}`, storyStateID)
+				case "PUT /stories/bulk":
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&update))
+				case "POST /stories/7/comments":
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&comment))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			b := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL(srv.URL),
+				WithOwnerMentionName("robodev"), WithFailureOwner(tt.owner), WithFailureStateName(tt.state))
+			ctx := t.Context()
+			require.NoError(t, b.Init(ctx))
+			err := b.MarkFailed(ctx, "7", "timeout exceeded")
+			if tt.storyStateID != 0 {
+				require.Error(t, err)
+				assert.Empty(t, update)
+				assert.Empty(t, comment)
+				return
+			}
+			require.NoError(t, err)
+
+			assert.JSONEq(t, tt.update, string(update))
+			assert.Contains(t, comment["text"], "timeout exceeded")
+		})
+	}
 }
 
 func TestShortcutBackend_AddComment(t *testing.T) {

@@ -106,7 +106,10 @@ type ShortcutBackend struct {
 	ownerMemberID           string            // resolved Shortcut member UUID for owner filtering
 	labels                  []string
 	excludeLabels           []string
-	completedStateName      string       // if set, MarkComplete moves stories here instead of the first done-type state
+	completedStateName      string // if set, MarkComplete moves stories here instead of the first done-type state
+	failureOwner            string
+	failureOwnerID          string
+	failureStateName        string
 	workflows               []scWorkflow // cached at Init; used for per-story state lookups
 	triggerMappingByStateID map[int64]int
 }
@@ -189,6 +192,20 @@ func WithOwnerMentionName(name string) Option {
 	}
 }
 
+// WithFailureOwner sets the Shortcut mention name or member UUID to assign on failure.
+func WithFailureOwner(owner string) Option {
+	return func(b *ShortcutBackend) {
+		b.failureOwner = strings.TrimPrefix(owner, "@")
+	}
+}
+
+// WithFailureStateName sets the state to move failed stories to within their workflow.
+func WithFailureStateName(name string) Option {
+	return func(b *ShortcutBackend) {
+		b.failureStateName = name
+	}
+}
+
 // WithLabels sets the labels a story must all carry to be picked up. Each is
 // added to the search query and checked again on every story returned.
 func WithLabels(labels []string) Option {
@@ -239,6 +256,10 @@ func NewShortcutBackend(token string, workflowStateID int64, logger *slog.Logger
 // Each trigger state name is resolved across all workflows. Init synthesises a
 // mapping when the legacy single-state configuration is used.
 func (b *ShortcutBackend) Init(ctx context.Context) error {
+	if b.handbackEnabled() && b.ownerMentionName == "" {
+		return errors.New("failure handback requires owner_mention_name for the Osmia bot")
+	}
+
 	// Always fetch and cache workflows — needed both for state name resolution
 	// and for per-story runtime lookups in MarkInProgress/MarkComplete.
 	var err error
@@ -301,17 +322,10 @@ func (b *ShortcutBackend) Init(ctx context.Context) error {
 		}
 	}
 
-	if b.ownerMentionName != "" {
-		if err := b.resolveMemberID(ctx); err != nil {
-			return fmt.Errorf("resolving owner %q: %w", b.ownerMentionName, err)
-		}
-		b.logger.Info("resolved owner member",
-			slog.String("mention_name", b.ownerMentionName),
-			slog.String("member_id", b.ownerMemberID),
-		)
+	if err := b.validateFailureState(); err != nil {
+		return fmt.Errorf("validating failure_state_name: %w", err)
 	}
-
-	return nil
+	return b.initOwners(ctx)
 }
 
 func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
@@ -321,6 +335,26 @@ func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
 			b.triggerMappingByStateID[id] = mappingIndex
 		}
 	}
+}
+
+func (b *ShortcutBackend) validateFailureState() error {
+	if b.failureStateName == "" {
+		return nil
+	}
+	if len(b.triggerMappingByStateID) == 0 {
+		_, err := findStateIDs(b.workflows, b.failureStateName)
+		return err
+	}
+	for stateID := range b.triggerMappingByStateID {
+		wf := b.workflowForState(stateID)
+		if wf == nil {
+			return fmt.Errorf("no workflow contains trigger state ID %d", stateID)
+		}
+		if _, err := findStateInWorkflow(wf, b.failureStateName); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // InProgressStateID returns zero; state resolution is now done per-story at
@@ -418,28 +452,48 @@ func findStateIDs(workflows []scWorkflow, name string) ([]int64, error) {
 		name, strings.Join(available, ", "))
 }
 
-// resolveMemberID fetches all members and finds the one whose mention_name
-// matches b.ownerMentionName, populating b.ownerMemberID.
-func (b *ShortcutBackend) resolveMemberID(ctx context.Context) error {
+func (b *ShortcutBackend) initOwners(ctx context.Context) error {
+	if b.ownerMentionName == "" {
+		return nil
+	}
 	body, err := b.doGet(ctx, b.baseURL+"/members")
 	if err != nil {
 		return fmt.Errorf("fetching members: %w", err)
 	}
-
 	var members []scMember
 	if err := json.Unmarshal(body, &members); err != nil {
 		return fmt.Errorf("decoding members response: %w", err)
 	}
 
-	nameLower := strings.ToLower(b.ownerMentionName)
-	for _, m := range members {
-		if strings.ToLower(m.Profile.MentionName) == nameLower {
-			b.ownerMemberID = m.ID
-			return nil
+	ownerMemberID := memberID(members, b.ownerMentionName, false)
+	if ownerMemberID == "" {
+		return fmt.Errorf("no member with mention_name %q found", b.ownerMentionName)
+	}
+	b.ownerMemberID = ownerMemberID
+	b.logger.Info("resolved owner member",
+		slog.String("mention_name", b.ownerMentionName),
+		slog.String("member_id", b.ownerMemberID),
+	)
+
+	if b.failureOwner != "" {
+		b.failureOwnerID = memberID(members, b.failureOwner, true)
+		if b.failureOwnerID == "" {
+			return fmt.Errorf("no member with mention name or UUID %q found", b.failureOwner)
+		}
+		if strings.EqualFold(b.failureOwnerID, b.ownerMemberID) {
+			return fmt.Errorf("failure owner %q is the Osmia bot", b.failureOwner)
 		}
 	}
+	return nil
+}
 
-	return fmt.Errorf("no member with mention_name %q found", b.ownerMentionName)
+func memberID(members []scMember, name string, allowID bool) string {
+	for _, m := range members {
+		if strings.EqualFold(m.Profile.MentionName, name) || (allowID && strings.EqualFold(m.ID, name)) {
+			return m.ID
+		}
+	}
+	return ""
 }
 
 // searchResponse is the wrapper returned by the Shortcut search API.
@@ -679,14 +733,22 @@ func (b *ShortcutBackend) storyWorkflow(ctx context.Context, ticketID string) (*
 	if err != nil {
 		return nil, err
 	}
+	wf := b.workflowForState(story.WorkflowStateID)
+	if wf == nil {
+		return nil, fmt.Errorf("no cached workflow contains state ID %d (story %s)", story.WorkflowStateID, ticketID)
+	}
+	return wf, nil
+}
+
+func (b *ShortcutBackend) workflowForState(stateID int64) *scWorkflow {
 	for i := range b.workflows {
-		for _, s := range b.workflows[i].States {
-			if s.ID == story.WorkflowStateID {
-				return &b.workflows[i], nil
+		for _, state := range b.workflows[i].States {
+			if state.ID == stateID {
+				return &b.workflows[i]
 			}
 		}
 	}
-	return nil, fmt.Errorf("no cached workflow contains state ID %d (story %s)", story.WorkflowStateID, ticketID)
+	return nil
 }
 
 func (b *ShortcutBackend) fetchStory(ctx context.Context, ticketID string) (scStory, error) {
@@ -853,15 +915,53 @@ func (b *ShortcutBackend) MarkComplete(ctx context.Context, ticketID string, res
 	return nil
 }
 
-// MarkFailed adds a "osmia-failed" label and posts the failure reason
-// as a comment.
+// MarkFailed labels the story, applies any configured handback, and posts the failure reason.
 func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reason string) error {
-	if err := b.addLabel(ctx, ticketID, "osmia-failed"); err != nil {
-		return fmt.Errorf("adding failed label: %w", err)
+	storyID, err := strconv.ParseInt(ticketID, 10, 64)
+	if err != nil || storyID <= 0 {
+		return fmt.Errorf("invalid Shortcut story ID %q", ticketID)
 	}
-	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
-	if err := b.AddComment(ctx, ticketID, comment); err != nil {
-		return fmt.Errorf("adding failure comment: %w", err)
+	if err := b.updateFailedStory(ctx, storyID); err != nil {
+		return err
+	}
+	return b.AddComment(ctx, ticketID, fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason))
+}
+
+func (b *ShortcutBackend) handbackEnabled() bool {
+	return b.failureOwner != "" || b.failureStateName != ""
+}
+
+func (b *ShortcutBackend) updateFailedStory(ctx context.Context, storyID int64) error {
+	payload := map[string]any{
+		"story_ids":  []int64{storyID},
+		"labels_add": []scLabel{{Name: "osmia-failed"}},
+	}
+	if b.handbackEnabled() {
+		if b.ownerMemberID == "" {
+			return errors.New("initialise the Shortcut backend before handing back a story")
+		}
+		payload["owner_ids_remove"] = []string{b.ownerMemberID}
+		if b.failureOwnerID != "" {
+			payload["owner_ids_add"] = []string{b.failureOwnerID}
+		}
+	}
+
+	if b.failureStateName != "" {
+		wf, err := b.storyWorkflow(ctx, strconv.FormatInt(storyID, 10))
+		if err != nil {
+			return err
+		}
+		stateID, err := findStateInWorkflow(wf, b.failureStateName)
+		if err != nil {
+			return err
+		}
+		payload["workflow_state_id"] = stateID
+	}
+
+	// The bulk endpoint adds and removes specific labels and owners without
+	// overwriting changes made by other Shortcut users.
+	if err := b.doPut(ctx, b.baseURL+"/stories/bulk", payload); err != nil {
+		return fmt.Errorf("updating failed story %d: %w", storyID, err)
 	}
 	return nil
 }

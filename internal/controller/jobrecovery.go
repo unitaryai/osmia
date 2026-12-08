@@ -31,11 +31,7 @@ type jobRecoveryCounts struct {
 func (r *Reconciler) recoverJobs(ctx context.Context) bool {
 	recovered := r.restoreRunningJobs(ctx)
 	r.jobsRecovered.Store(recovered)
-	if !recovered {
-		return false
-	}
-
-	return true
+	return recovered
 }
 
 // restoreRunningJobs re-adopts existing Jobs and settles abandoned claims.

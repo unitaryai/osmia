@@ -1903,6 +1903,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#incidentio-concurrent-job-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        incident.io: concurrent job limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#fields-surfaced-to-the-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2712,6 +2723,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#incidentio-concurrent-job-limit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        incident.io: concurrent job limit
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#fields-surfaced-to-the-agent" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2914,6 +2936,8 @@ that were launched the first time are skipped as in progress.</p>
 <p>A sender that does not redeliver events after a <code>429</code> or <code>503</code> loses those
 tickets, unless the configured ticketing backend also returns them when it
 is next polled.</p>
+<p>incident.io events are admitted against the same limit. See
+<a href="#incidentio-concurrent-job-limit">incident.io: concurrent job limit</a>.</p>
 <hr />
 <h2 id="github">GitHub<a class="headerlink" href="#github" title="Permanent link">&para;</a></h2>
 <h3 id="endpoint">Endpoint<a class="headerlink" href="#endpoint" title="Permanent link">&para;</a></h3>
@@ -3223,7 +3247,8 @@ when its keys already have the right names:</p>
 <hr />
 <h2 id="incidentio">incident.io<a class="headerlink" href="#incidentio" title="Permanent link">&para;</a></h2>
 <p>The incident.io endpoint routes webhook events through a parallel
-reconciler entry point (<code>Reconciler.ProcessIncidentEvent</code>) rather than
+reconciler entry point (<code>Reconciler.AdmitIncidentEvent</code>, which checks the
+concurrent job limit and calls <code>Reconciler.ProcessIncidentEvent</code>) rather than
 the SCM ticketing pipeline that backs the other endpoints, so the
 controller does not require a repository or merge-request lifecycle for
 these events. The endpoint is intended for triage and similar use cases
@@ -3270,6 +3295,45 @@ incident.io emits). Configure via <code>webhook.incident_io</code>:</p>
 </table>
 <p>Other event types are rejected with 400. To extend this, add a constant and a case in
 <code>internal/webhook/incident.go</code>.</p>
+<h3 id="incidentio-concurrent-job-limit">incident.io: concurrent job limit<a class="headerlink" href="#incidentio-concurrent-job-limit" title="Permanent link">&para;</a></h3>
+<p>Incident events are admitted against <code>guardrails.max_concurrent_jobs</code>,
+sharing the limit with tickets and review tasks:</p>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>200 OK</code></td>
+<td>The event was accepted. An event whose run is still in progress (same incident and event type) is accepted without starting another run, even at the limit.</td>
+</tr>
+<tr>
+<td><code>429 Too Many Requests</code></td>
+<td>The controller is already running <code>guardrails.max_concurrent_jobs</code> jobs. The answer carries <code>Retry-After: 60</code>. Nothing is queued.</td>
+</tr>
+<tr>
+<td><code>503 Service Unavailable</code></td>
+<td>The controller has just started and is still adopting the Jobs a previous process left running. The answer carries <code>Retry-After: 30</code>.</td>
+</tr>
+<tr>
+<td><code>500 Internal Server Error</code></td>
+<td>The event could not be processed for another reason.</td>
+</tr>
+</tbody>
+</table>
+<p>A refused incident is not lost: incident.io retries any non-2xx answer
+with backoff over the following 24 hours (see incident.io's
+<a href="https://docs.incident.io/api-reference/webhooks">webhook documentation</a>).
+Its documentation describes its own backoff and does not mention
+<code>Retry-After</code>, so treat the header as advisory: a refused incident's triage
+run can start some time after the incident was opened. An
+event still refused after 24 hours is dropped, and can be replayed from
+incident.io's webhook settings. incident.io disables an endpoint whose
+deliveries keep failing for five days, so a limit that is reached for long
+periods needs raising rather than leaving incidents to retry.</p>
 <h3 id="fields-surfaced-to-the-agent">Fields surfaced to the agent<a class="headerlink" href="#fields-surfaced-to-the-agent" title="Permanent link">&para;</a></h3>
 <p>On dispatch, <code>ProcessIncidentEvent</code> builds the agent's <code>engine.Task</code> from
 the parsed <code>IncidentV2</code>. Beyond the incident's name (<code>Task.Title</code>),

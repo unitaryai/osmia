@@ -26,6 +26,7 @@ const (
 	shadowPodTerminationWait    = time.Minute
 	shadowPodTerminationFailure = "shadow result missing: pod did not finish terminating"
 	shadowLogReadTimeout        = 10 * time.Second
+	shadowLogRetryWindow        = time.Minute
 )
 
 var errShadowPodTerminating = errors.New("owned shadow job pod is still terminating")
@@ -92,17 +93,18 @@ func (r *Reconciler) readShadowResult(ctx context.Context, engineName string, jo
 		defer cancel()
 		stream, err := pods.GetLogs(podName, &corev1.PodLogOptions{Container: "agent"}).Stream(logCtx)
 		if err == nil {
-			result, telemetry, err := readClaudeShadowResult(logCtx, r.logger, stream)
-			if err != nil {
-				return nil, "", err
-			}
-			if result != nil {
-				applyShadowTelemetry(result, telemetry)
+			var result *engine.TaskResult
+			result, cost, err = readClaudeShadowResult(logCtx, r.logger, stream)
+			if err == nil && result != nil {
+				applyShadowTelemetry(result, cost)
 				return result, "", nil
 			}
-			cost = telemetry
-		} else if !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
-			return nil, "", fmt.Errorf("reading Claude shadow pod logs: %w", err)
+		}
+		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
+			if ctx.Err() != nil || time.Since(condition.LastTransitionTime.Time) < shadowLogRetryWindow {
+				return nil, "", fmt.Errorf("reading Claude shadow pod logs: %w", err)
+			}
+			r.logger.WarnContext(ctx, "shadow log collection deadline elapsed; using pod termination message", "job", job.Name, "error", err)
 		}
 	}
 	if strings.TrimSpace(terminated.Message) == "" {

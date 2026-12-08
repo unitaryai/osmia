@@ -27,6 +27,7 @@ import (
 const (
 	defaultBaseURL = "https://api.app.shortcut.com/api/v3"
 	backendName    = "shortcut"
+	requestTimeout = 10 * time.Second
 )
 
 // Compile-time check that ShortcutBackend implements ticketing.Backend.
@@ -551,7 +552,9 @@ func (b *ShortcutBackend) visitStoryPages(ctx context.Context, start string, fol
 			return false, gotPage, fmt.Errorf("shortcut search repeated a page")
 		}
 		seen[pageURL] = struct{}{}
-		body, err := b.doGet(ctx, pageURL)
+		pageCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+		body, err := b.doGet(pageCtx, pageURL)
+		cancel()
 		if err != nil {
 			return false, gotPage, err
 		}
@@ -583,6 +586,8 @@ func (b *ShortcutBackend) WorkspaceID(ctx context.Context) (string, error) {
 	if b.workspaceID != "" {
 		return b.workspaceID, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	body, err := b.doGet(ctx, b.baseURL+"/member")
 	if err != nil {
 		return "", fmt.Errorf("reading shortcut workspace: %w", err)
@@ -608,7 +613,7 @@ func (b *ShortcutBackend) ReadyTicket(ctx context.Context, storyID int) (*ticket
 	if storyID <= 0 {
 		return nil, fmt.Errorf("invalid shortcut story id")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
 	story, err := b.fetchStory(ctx, strconv.Itoa(storyID))

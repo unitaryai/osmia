@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sort"
 
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -66,7 +68,30 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 		"skipped_tournament", counts.tournament,
 		"lookup_failed", counts.failed,
 	)
-	return counts.failed == 0
+	return counts.failed == 0 && (!r.config.Shadow || r.liveJobsDrained(ctx, runs))
+}
+
+func (r *Reconciler) liveJobsDrained(ctx context.Context, runs []*taskrun.TaskRun) bool {
+	for _, tr := range runs {
+		if tr.Shadow || tr.State != taskrun.StateRunning || tr.JobName == "" {
+			continue
+		}
+		job, err := r.k8sClient.BatchV1().Jobs(r.namespace).Get(ctx, tr.JobName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			r.logger.WarnContext(ctx, "could not check live job before shadow admission; will retry", "job", tr.JobName, "error", err)
+			return false
+		}
+		if !slices.ContainsFunc(job.Status.Conditions, func(condition batchv1.JobCondition) bool {
+			return condition.Status == corev1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed)
+		}) {
+			r.logger.InfoContext(ctx, "waiting for live job before admitting shadow work", "job", tr.JobName)
+			return false
+		}
+	}
+	return true
 }
 
 // adoptRunningJobs re-adopts each restorable run whose Job still exists and
@@ -165,6 +190,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			ExternalURL: tr.TicketURL,
 			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}

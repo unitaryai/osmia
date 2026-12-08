@@ -54,6 +54,8 @@ taskrun_store:
 
 Shadow mode reads real tickets through polling and webhooks. The controller logs skipped ticketing writes and only recovers shadow Jobs while shadow mode is enabled. Review monitoring and follow-ups are disabled, including for PRs and MRs opened before the switch to shadow mode. Shadow runs skip approval holds, code review, PR/MR monitoring and competitive execution. Shadow mode requires incident triage intake to be disabled.
 
+When switching to shadow mode, the controller waits for live Jobs recorded in its task-run store to finish or be removed before admitting new shadow work.
+
 The controller refuses to start in shadow mode when any notifier is configured. Remove all entries from `notifications.channels` before enabling shadow mode.
 
 The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Prompt-driven engines in shadow mode support public repositories only. Use a public HTTP(S) clone URL. Shadow mode refuses non-model secret references for prompt-driven engines. SSH clone URLs containing a username and scp-style clone URLs fail repository URL validation. Shadow sandbox jobs receive only filtered model secret references.

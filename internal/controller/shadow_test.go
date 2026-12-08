@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/sandboxbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/review"
@@ -206,7 +208,7 @@ func setShadowJobOutcome(t *testing.T, k8s *fake.Clientset, condition batchv1.Jo
 	job, err = jobs.Update(ctx, job, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	addShadowPod(t, k8s, job, "real-agent", true, result, condition)
-	job.Status.Conditions = []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue}}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now()}}
 	_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
 	require.NoError(t, err)
 }
@@ -287,7 +289,7 @@ func TestShadowJobMissingAfterRestart(t *testing.T) {
 	require.NotNil(t, run.Result)
 }
 
-func TestShadowStartupSkipsLiveRun(t *testing.T) {
+func TestShadowStartupWaitsForLiveJobWithoutAdoptingIt(t *testing.T) {
 	store := newShadowTestStore(t)
 	k8s := fake.NewSimpleClientset()
 	backend := newMockTicketing(nil)
@@ -297,15 +299,23 @@ func TestShadowStartupSkipsLiveRun(t *testing.T) {
 	require.NoError(t, live.ProcessTicket(t.Context(), ticketing.Ticket{
 		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
 	}))
-	setShadowJobOutcome(t, k8s, batchv1.JobComplete, "")
 	restarted := newShadowTestReconciler(backend, store, k8s)
 	restarted.config.GuardRails.ApprovalGates = nil
+	restarted.config.GuardRails.MaxConcurrentJobs = 1
+	next := ticketing.Ticket{
+		ID: "43", Title: "Next ticket", RepoURL: "https://github.com/org/repo",
+	}
+	recovered := restarted.tick(t.Context(), false)
+	require.ErrorIs(t, restarted.AdmitWebhookTicket(t.Context(), "github", next), webhook.ErrTicketsNotReady)
+	require.False(t, recovered)
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, "")
 	require.True(t, restarted.tick(t.Context(), false))
 	assert.Empty(t, backend.markedComplete)
 	runs, err := store.List(t.Context())
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, taskrun.StateRunning, runs[0].State)
+	require.NoError(t, restarted.AdmitWebhookTicket(t.Context(), "github", next))
 }
 
 func TestShadowSkipsReviewCommentOnOldPR(t *testing.T) {
@@ -573,7 +583,8 @@ func TestShadowRecoversJobWhenCreateResponseIsLost(t *testing.T) {
 
 func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	const firstStory = "https://app.shortcut.com/team/story/1/first"
-	cursors := make(chan string, 3)
+	var requestMu sync.Mutex
+	var requests []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v3/member":
@@ -584,7 +595,9 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 			return
 		}
 		cursor := r.URL.Query().Get("cursor")
-		cursors <- cursor
+		requestMu.Lock()
+		requests = append(requests, cursor)
+		requestMu.Unlock()
 		switch cursor {
 		case "":
 			_, _ = fmt.Fprintf(w, `{"data":[{"id":1,"workflow_state_id":500,"app_url":%q}],"next":"/api/v3/search/stories?cursor=second"}`, firstStory)
@@ -610,12 +623,9 @@ func TestShadowShortcutPollsUntilLaunchSlotFilled(t *testing.T) {
 	require.True(t, r.tick(t.Context(), true))
 	require.True(t, r.tick(t.Context(), true))
 
-	close(cursors)
-	var requests []string
-	for cursor := range cursors {
-		requests = append(requests, cursor)
-	}
+	requestMu.Lock()
 	assert.Equal(t, []string{"", "second"}, requests)
+	requestMu.Unlock()
 	runs, err := store.ListByTicketID(t.Context(), "2")
 	require.NoError(t, err)
 	require.Len(t, runs, 1)

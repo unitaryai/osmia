@@ -1,18 +1,22 @@
 package controller
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -23,19 +27,23 @@ import (
 )
 
 func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
-	const structured = `{"success":false,"summary":"structured result","tests_failed":1}`
+	const structured = `{"success":false,"summary":"structured result","tests_failed":1,"result":{"checks":3}}`
 	const fallback = `{"success":false,"summary":"termination result","checks":3}`
 	for _, tc := range []struct {
 		name, extraLog, termination, wantSummary string
 	}{
 		{"structured", `{"type":"result","total_cost_usd":0.05,"usage":{"input_tokens":120,"output_tokens":45},"structured_output":` + structured + "}", `{"success":true,"summary":"wrong termination result"}`, "structured result"},
 		{"fallback", `{"type":"result","structured_output":{"summary":"missing success"}}`, fallback, "termination result"},
+		{"expired", "", fallback, "termination result"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var resultReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Query().Get("follow") != "true" && resultReads.Add(1) == 1 {
 					http.Error(w, "temporary log API failure", http.StatusServiceUnavailable)
+					return
+				}
+				if tc.name == "expired" {
 					return
 				}
 				_, _ = fmt.Fprintln(w, `{"type":"result","is_error":false,"result":"CLI exited cleanly"}`)
@@ -52,7 +60,7 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 			logClient := kubernetes.NewForConfigOrDie(&rest.Config{
 				Host: server.URL,
 				WrapTransport: func(transport http.RoundTripper) http.RoundTripper {
-					return shadowDeadlineTransport{transport, &boundedRead}
+					return shadowDeadlineTransport{transport, &boundedRead, tc.name == "expired"}
 				},
 			})
 			reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s,
@@ -70,16 +78,26 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 			require.Len(t, runs, 1)
 			require.Equal(t, taskrun.StateRunning, runs[0].State)
 
+			if tc.name == "expired" {
+				jobs := k8s.BatchV1().Jobs("test-ns")
+				job, err := jobs.Get(t.Context(), runs[0].JobName, metav1.GetOptions{})
+				require.NoError(t, err)
+				job.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+				_, err = jobs.UpdateStatus(t.Context(), job, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
 			require.True(t, reconciler.tick(t.Context(), true))
 			run, err := store.Get(t.Context(), runs[0].ID)
 			require.NoError(t, err)
 			assert.Equal(t, taskrun.StateFailed, run.State)
 			require.NotNil(t, run.Result)
 			assert.Equal(t, tc.wantSummary, run.Result.Summary)
-			assert.InDelta(t, 0.05, run.Result.CostEstimateUSD, 0.0001)
-			require.NotNil(t, run.Result.TokenUsage)
-			assert.Equal(t, 120, run.Result.TokenUsage.InputTokens)
-			assert.Equal(t, 45, run.Result.TokenUsage.OutputTokens)
+			if tc.name != "expired" {
+				assert.InDelta(t, 0.05, run.Result.CostEstimateUSD, 0.0001)
+				require.NotNil(t, run.Result.TokenUsage)
+				assert.Equal(t, 120, run.Result.TokenUsage.InputTokens)
+				assert.Equal(t, 45, run.Result.TokenUsage.OutputTokens)
+			}
 			if tc.name == "structured" {
 				assert.JSONEq(t, structured, string(run.Result.RawStructured))
 				assert.Empty(t, run.Result.RawResult)
@@ -122,13 +140,20 @@ func (c shadowPodClient) GetLogs(name string, opts *v1.PodLogOptions) *rest.Requ
 
 type shadowDeadlineTransport struct {
 	http.RoundTripper
-	bounded *atomic.Bool
+	bounded  *atomic.Bool
+	failRead bool
 }
 
 func (t shadowDeadlineTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	if request.URL.Query().Get("follow") != "true" {
 		deadline, ok := request.Context().Deadline()
 		t.bounded.Store(ok && time.Until(deadline) <= shadowLogReadTimeout)
+		response, err := t.RoundTripper.RoundTrip(request)
+		if err == nil && response.StatusCode == http.StatusOK && t.failRead {
+			_ = response.Body.Close()
+			response.Body = io.NopCloser(iotest.ErrReader(context.DeadlineExceeded))
+		}
+		return response, err
 	}
 	return t.RoundTripper.RoundTrip(request)
 }

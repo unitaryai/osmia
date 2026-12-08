@@ -85,6 +85,7 @@ func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	store := taskrun.NewMemoryStore()
 	live := runningRun("tr-live", "k-live", "job-live", time.Now())
+	live.TicketURL = "https://example.org/tickets/k-live"
 	require.NoError(t, store.Save(ctx, live))
 
 	r := NewReconciler(&config.Config{}, testLogger(),
@@ -105,7 +106,9 @@ func TestRestoreRunningJobs_SurvivesRestart(t *testing.T) {
 		Title:       "Title of k-live",
 		Description: "Description of k-live",
 		RepoURL:     "https://github.com/acme/widgets",
+		ExternalURL: live.TicketURL,
 	}, r.ticketCache["ticket-k-live"])
+	assert.Equal(t, live.TicketURL, r.taskForRun(got).TicketURL)
 }
 
 func TestAdoptRunningJobs(t *testing.T) {

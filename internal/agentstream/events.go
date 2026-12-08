@@ -83,18 +83,9 @@ type ResultEvent struct {
 
 	// StructuredOutput holds the schema-conforming result when --json-schema
 	// is used. Claude Code puts structured data here instead of in result.
-	StructuredOutput *ResultEvent `json:"structured_output,omitempty"`
+	StructuredOutput *json.RawMessage `json:"structured_output,omitempty"`
 
-	// RawStructured preserves the whole structured_output object as raw JSON,
-	// including every field that has no counterpart on this struct. The merge
-	// below reads structured_output through ResultEvent's own typed fields, so
-	// anything a caller's schema declares beyond them is discarded; capturing
-	// the raw object first is what lets a flow define its own output schema
-	// without widening ResultEvent for every flow that ever will.
-	//
-	// It is deliberately not serialised: this struct is the wire format for a
-	// line the agent emitted, and re-emitting the payload twice would double
-	// the size of every result event for consumers that do not want it.
+	// RawStructured holds the original structured_output for schema-specific consumers.
 	RawStructured json.RawMessage `json:"-"`
 
 	// RawLine holds the original result line when the reader retains it.
@@ -180,6 +171,7 @@ func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*S
 		if err := json.Unmarshal(line, &re); err != nil {
 			return nil, fmt.Errorf("invalid result event: %w", err)
 		}
+		ev.Parsed = &re
 		// Normalise Claude Code stream-json format into our internal format.
 		// Claude Code emits is_error + result; our custom format uses success + summary.
 		// The presence of a non-empty RawResult field signals Claude Code origin.
@@ -193,17 +185,21 @@ func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*S
 		// result in structured_output instead of result. Merge those fields
 		// into the top-level ResultEvent so callers see a consistent view.
 		if re.StructuredOutput != nil {
-			// Capture the full structured_output object before the typed
-			// merge below nulls it, since that merge keeps only the fields
-			// ResultEvent happens to declare.
-			var rawEnvelope struct {
-				StructuredOutput json.RawMessage `json:"structured_output"`
+			re.RawStructured = *re.StructuredOutput
+			re.StructuredOutput = nil
+			var so struct {
+				Success         bool   `json:"success"`
+				Summary         string `json:"summary"`
+				MergeRequestURL string `json:"merge_request_url"`
+				BranchName      string `json:"branch_name"`
+				TestsPassed     int    `json:"tests_passed"`
+				TestsFailed     int    `json:"tests_failed"`
+				TestsAdded      int    `json:"tests_added"`
 			}
-			if err := json.Unmarshal(line, &rawEnvelope); err == nil && len(rawEnvelope.StructuredOutput) > 0 {
-				re.RawStructured = rawEnvelope.StructuredOutput
+			if err := json.Unmarshal(re.RawStructured, &so); err != nil {
+				break
 			}
 
-			so := re.StructuredOutput
 			re.Success = so.Success
 			if so.Summary != "" {
 				re.Summary = so.Summary
@@ -223,10 +219,7 @@ func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*S
 			if so.TestsAdded > 0 {
 				re.TestsAdded = so.TestsAdded
 			}
-			re.StructuredOutput = nil // avoid circular reference
 		}
-		ev.Parsed = &re
-
 	case EventSystem:
 		var se SystemEvent
 		if err := json.Unmarshal(line, &se); err != nil {

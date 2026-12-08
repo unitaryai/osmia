@@ -127,6 +127,10 @@ func main() {
 		logger.Error("failed to create kubernetes client", "error", err)
 		os.Exit(1)
 	}
+	if err := checkSidecarAPIServerVersion(cfg.Engines, k8sClient.Discovery()); err != nil {
+		logger.Error("sidecar API server version check failed", "error", err)
+		os.Exit(1)
+	}
 	logger.Info("kubernetes client initialised")
 
 	// Collect reconciler options.

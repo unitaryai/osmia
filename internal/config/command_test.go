@@ -37,6 +37,32 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
+	const commandConfig = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
+	const sidecar = "    sidecars:\n      - name: session\n"
+	const validSidecar = sidecar + "        run_as_user: 10001\n"
+
+	for _, tt := range []struct{ name, backend, extra string }{
+		{"unknown sidecar volume", "job", validSidecar + "        volume_mounts: [{name: missing, mount_path: /run/session}]\n"},
+		{"root sidecar", "job", sidecar + "        run_as_user: 0\n"},
+		{"duplicate sidecar name", "job", validSidecar + "      - {name: session, run_as_user: 10002}\n"},
+		{"whole Secret import", "job", validSidecar + "        secret_env: {SESSION_CONFIG: session-config}\n"},
+		{"PVC volume", "job", "    volumes: [{name: data, mount_path: /data, pvc_name: data-claim}]\n"},
+		{"volume subpath", "job", "    volumes: [{name: data, mount_path: /data, sub_path: folder}]\n"},
+		{"local sidecars", "local", validSidecar},
+		{"sandbox ConfigMap", "sandbox", "    volumes: [{name: config, mount_path: /config, configmap_name: config}]\n"},
+		{"sandbox unmounted volume", "sandbox", "    volumes: [{name: data}]\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			yaml := "execution:\n  backend: " + tt.backend + "\n" + commandConfig + tt.extra
+			require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+			_, err := Load(path)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestValidatePromptEngineRoles(t *testing.T) {
 	for _, tt := range []struct {
 		name, fallback, judge string

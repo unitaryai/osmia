@@ -243,6 +243,68 @@ Kubernetes expands `$(NAME)` in the command and its arguments using the containe
 
 See the [command result format](../plugins/engines.md#command).
 
+#### Command engine sidecars
+
+Sidecars require `execution.backend: job`, a Kubernetes API server on version
+1.29 or later, and eligible worker nodes on version 1.29 or later with native
+sidecars enabled (the `SidecarContainers` feature gate where available). The
+controller checks the API server version at startup. Installations without
+sidecars still support Kubernetes 1.28.
+
+!!! warning "Worker node version"
+    The start-up check covers the API server only. Version skew allows a 1.28
+    worker node under a 1.29 API server, and such a node ignores
+    `restartPolicy: Always` on init containers: the sidecar then runs as a
+    plain init container, blocks the agent from starting, and the pod hangs
+    until its deadline. Keep every node that can run agent pods on 1.29 or
+    later.
+
+!!! warning "AWS role"
+    Every container in the pod, sidecars included, receives the pod's IRSA
+    role; `automountServiceAccountToken: false` does not stop the EKS webhook
+    injecting it. Either give the pod role nothing a sidecar must not have, or
+    exclude the sidecar with the `eks.amazonaws.com/skip-containers` pod
+    annotation through `execution.pod_annotations`.
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/driver:v1
+    command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
+    secret_key_refs:
+      DRIVER_TOKEN: {secret_name: driver-auth, key: token}
+    volumes:
+      - {name: session-socket, mount_path: /run/session}
+    sidecars:
+      - name: session
+        image: registry.example.com/tools/session:v1
+        command:
+          - /bin/sh
+          - -ec
+          - |
+            umask 0007
+            exec /usr/local/bin/session --socket /run/session/session.sock
+        run_as_user: 10001
+        run_as_group: 10000
+        volume_mounts:
+          - {name: session-socket, mount_path: /run/session}
+```
+
+The driver's UID and the pod's `fsGroup` are both 10000. The session creates
+a group-writable socket owned by GID 10000. The driver should wait until it can connect.
+
+Volumes default to `emptyDir`. Set `configmap_name` for a read-only ConfigMap.
+Omit a volume's `mount_path` to mount it only through sidecar `volume_mounts`.
+Sidecar mounts can set `read_only: true`. The sandbox backend supports only
+mounted `emptyDir` command volumes.
+
+Each sidecar needs a unique name and positive `run_as_user`. It can set
+`run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit `image`
+to use the driver image. Environment variables and `secret_key_refs` apply to
+the declaring container. Pods with sidecars disable the default Kubernetes
+service account token mount. Containers share the pod network and any IAM role
+available through IRSA or EKS Pod Identity.
+
 ### Engine image updates
 
 Agent jobs re-check the registry for the engine image every time they start, unless the image is pinned by digest. A tag such as `main` is rewritten on every build, and without this a node that had downloaded an earlier `main` would keep running it, so which version a job got depended on which node it landed on. Layers the node already has are not downloaded again, so an unchanged tag costs one small registry request.

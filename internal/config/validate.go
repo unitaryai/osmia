@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/unitaryai/osmia/internal/agentstream/adapters"
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
@@ -224,11 +225,20 @@ func trimClaudeCodeModelSettings(cc *ClaudeCodeEngineConfig) {
 // It is called automatically by Load after unmarshalling.
 func (c *Config) Validate() error {
 	if cfg := c.Engines.Command; cfg != nil {
+		if err := validateCommandBackend(cfg, c.Execution.Backend); err != nil {
+			return err
+		}
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("engines.command: %w", err)
 		}
-		if err := validateCommandResources(cfg); err != nil {
+		if err := validateCommandResources("engines.command", cfg.ResourceRequests, cfg.ResourceLimits); err != nil {
 			return err
+		}
+		for _, sidecar := range cfg.Sidecars {
+			prefix := fmt.Sprintf("engines.command.sidecars[%s]", sidecar.Name)
+			if err := validateCommandResources(prefix, sidecar.ResourceRequests, sidecar.ResourceLimits); err != nil {
+				return err
+			}
 		}
 	} else if c.Engines.Default == command.Name ||
 		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
@@ -436,19 +446,33 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateCommandResources(cfg *command.Config) error {
+func validateCommandBackend(cfg *command.Config, backend string) error {
+	if len(cfg.Sidecars) > 0 && backend != "" && backend != "job" {
+		return fmt.Errorf("engines.command.sidecars require execution.backend: job, got %q", backend)
+	}
+	if backend == "sandbox" {
+		for _, volume := range cfg.Volumes {
+			if volume.ConfigMapName != "" || volume.MountPath == "" {
+				return fmt.Errorf("execution.backend: sandbox requires mounted emptyDir command volumes")
+			}
+		}
+	}
+	return nil
+}
+
+func validateCommandResources(prefix string, requests, limits engine.Resources) error {
 	for _, setting := range []struct{ field, value string }{
-		{"resource_requests.cpu", cfg.ResourceRequests.CPU},
-		{"resource_requests.memory", cfg.ResourceRequests.Memory},
-		{"resource_limits.cpu", cfg.ResourceLimits.CPU},
-		{"resource_limits.memory", cfg.ResourceLimits.Memory},
+		{"resource_requests.cpu", requests.CPU},
+		{"resource_requests.memory", requests.Memory},
+		{"resource_limits.cpu", limits.CPU},
+		{"resource_limits.memory", limits.Memory},
 	} {
 		if setting.value == "" {
 			continue
 		}
 		quantity, err := resource.ParseQuantity(setting.value)
 		if err != nil || quantity.Sign() < 0 {
-			return fmt.Errorf("engines.command.%s must be a non-negative resource quantity", setting.field)
+			return fmt.Errorf("%s.%s must be a non-negative resource quantity", prefix, setting.field)
 		}
 	}
 	return nil

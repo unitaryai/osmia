@@ -1736,7 +1736,7 @@ func (r *Reconciler) failJob(ctx context.Context, tr *taskrun.TaskRun, reason st
 func (r *Reconciler) deleteUnrecordedJob(ctx context.Context, tr *taskrun.TaskRun, jobName string) {
 	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	propagation := metav1.DeletePropagationForeground
+	propagation := metav1.DeletePropagationBackground
 	err := r.k8sClient.BatchV1().Jobs(r.namespace).Delete(deleteCtx, jobName, metav1.DeleteOptions{PropagationPolicy: &propagation})
 	if err != nil && !apierrors.IsNotFound(err) {
 		r.logger.ErrorContext(ctx, "failed to delete a job whose create returned an error",

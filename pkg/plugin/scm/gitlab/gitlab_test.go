@@ -274,6 +274,27 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 	assert.Equal(t, "2026-01-02T04:04:05Z", pr.MergedAt.Format(time.RFC3339))
 }
 
+func TestGitLabSCMBackend_GetPullRequestStatusFastForward(t *testing.T) {
+	const sha = "3da976964f82cbd6d5265620659ac89a8dce38d4"
+	for _, tt := range []struct{ state, wantSHA string }{
+		{"merged", sha},
+		{"opened", ""},
+	} {
+		t.Run(tt.state, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(glMR{IID: 42, State: tt.state, SHA: sha})
+			}))
+			defer srv.Close()
+
+			b := NewGitLabSCMBackend("tok", testLogger(), WithBaseURL(srv.URL))
+			pr, err := b.GetPullRequestStatus(context.Background(), "https://gitlab.com/acme/widgets/-/merge_requests/42")
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSHA, pr.MergeSHA)
+		})
+	}
+}
+
 func TestGitLabSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

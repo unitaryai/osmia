@@ -67,7 +67,7 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 	}
 	backend, err := r.scmFor(candidate.repo.String())
 	if err != nil {
-		return nil, fmt.Errorf("%w: no scm backend available", errMergeVerificationPending)
+		return nil, fmt.Errorf("no scm backend available")
 	}
 	instance := scm.Instance(backend)
 	if instance == "" {
@@ -82,7 +82,7 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 		if errors.As(err, &response) {
 			code := response.StatusCode
 			if code >= 400 && code < 500 && code != http.StatusRequestTimeout &&
-				code != http.StatusTooManyRequests && code != http.StatusForbidden {
+				code != http.StatusTooManyRequests {
 				return nil, fmt.Errorf("the scm request lookup was rejected with http %d", code)
 			}
 			return nil, fmt.Errorf("%w: the scm request lookup returned http %d", errMergeVerificationPending, code)
@@ -209,6 +209,7 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 			return false, err
 		}
 		if err != nil {
+			completed.CommentPending = "release not armed: " + err.Error()
 			r.logger.WarnContext(ctx, "merge release watch rejected", "task_run_id", tr.ID, "reason", err)
 		}
 		if verified != nil {

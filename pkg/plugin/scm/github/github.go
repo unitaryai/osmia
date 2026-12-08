@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -186,16 +185,7 @@ func (b *GitHubSCMBackend) CreatePullRequest(ctx context.Context, input scm.Crea
 
 // GetPullRequestStatus retrieves the current status of a pull request by URL.
 func (b *GitHubSCMBackend) GetPullRequestStatus(ctx context.Context, prURL string) (*scm.PullRequest, error) {
-	lookupURL := prURL
-	web, webErr := url.Parse(prURL)
-	api, apiErr := url.Parse(b.baseURL)
-	if webErr == nil && apiErr == nil && web.Hostname() != "" &&
-		(strings.EqualFold(web.Hostname(), "github.com") || strings.EqualFold(web.Hostname(), api.Hostname())) {
-		// The API endpoint remains installation-configured. Only the path identifies the request.
-		web.Host = "github.com"
-		lookupURL = web.String()
-	}
-	owner, repo, number, err := parsePRURL(lookupURL)
+	owner, repo, number, err := parsePRURL(prURL)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", scm.ErrInvalidPullRequestURL, err)
 	}

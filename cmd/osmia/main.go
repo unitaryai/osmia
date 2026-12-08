@@ -1441,13 +1441,7 @@ func initSCMBackend(cfg *config.Config, k8sClient kubernetes.Interface, namespac
 		if err != nil {
 			return nil, fmt.Errorf("reading github SCM token: %w", err)
 		}
-		var opts []ghscm.Option
-		if baseURL, ok, err := configStringOptional(m, "base_url"); err != nil {
-			return nil, err
-		} else if ok {
-			opts = append(opts, ghscm.WithBaseURL(baseURL))
-		}
-		return ghscm.NewGitHubSCMBackend(token, logger, opts...), nil
+		return ghscm.NewGitHubSCMBackend(token, logger), nil
 	case "gitlab":
 		token, err := resolveSecretToken(context.Background(), k8sClient, namespace, tokenSecret, m, "GITLAB_TOKEN")
 		if err != nil {

@@ -14,6 +14,9 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
@@ -69,6 +72,37 @@ func TestReleaseTrainWaitsForPodsOfMissingJob(t *testing.T) {
 			assert.Equal(t, 2, f.releaseCreateCount())
 		})
 	}
+}
+
+func TestReleaseRecoveryLeavesSQLiteAvailableDuringKubernetesLookup(t *testing.T) {
+	f := newReleaseFixture(t)
+	store := f.openStore()
+	r, poller, _, stop := f.start(store)
+	f.watchOrigin(r, poller)
+	f.scm.merge()
+	poller.Poll(f.ctx)
+	job := f.releaseJob()
+	id := job.Labels[jobbuilder.LabelTaskRunID]
+	f.waitForRun(store, id, taskrun.StateRunning)
+	stop()
+	require.NoError(t, f.jobs().Delete(f.ctx, job.Name, metav1.DeleteOptions{}))
+
+	kube := f.kube.Interface.(*fake.Clientset)
+	for _, tt := range []struct{ verb, resource string }{{"get", "jobs"}, {"list", "pods"}} {
+		kube.PrependReactor(tt.verb, tt.resource, func(ktesting.Action) (bool, runtime.Object, error) {
+			ctx, cancel := context.WithTimeout(f.ctx, 100*time.Millisecond)
+			defer cancel()
+			_, err := store.Get(ctx, id)
+			assert.NoError(t, err, "reading SQLite during Kubernetes %s %s", tt.verb, tt.resource)
+			return false, nil, nil
+		})
+	}
+	run, err := store.Get(f.ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, r.restoreMergeRelease(f.ctx, run))
+	run, err = store.Get(f.ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateFailed, run.State)
 }
 
 func TestReleaseTrainRejectsClaimWithoutMergeTime(t *testing.T) {

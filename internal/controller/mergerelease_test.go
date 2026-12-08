@@ -18,9 +18,9 @@ import (
 
 func TestMergeReleaseOrigin(t *testing.T) {
 	for _, tt := range []struct {
-		name, branch, requestURL string
-		status                   func(*scm.PullRequest)
-		prior, wantWatch         bool
+		name, branch, requestURL, reason string
+		status                           func(*scm.PullRequest)
+		prior, wantWatch                 bool
 	}{
 		{name: "verified", wantWatch: true},
 		{name: "wrong reported repository", requestURL: "https://gitlab.com/other/repo/-/merge_requests/42"},
@@ -29,11 +29,11 @@ func TestMergeReleaseOrigin(t *testing.T) {
 		{name: "wrong SCM branch", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-2" }},
 		{name: "source repository is a fork", status: func(pr *scm.PullRequest) { pr.SourceProjectID = 13 }},
 		{name: "closed unmerged", status: func(pr *scm.PullRequest) { pr.State = "closed" }},
-		{name: "wrong author", status: func(pr *scm.PullRequest) { pr.Author = "osmia-scm" }},
-		{name: "old request", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptStart.Add(-time.Second) }},
+		{name: "wrong author", reason: "the scm request author is not allowed", status: func(pr *scm.PullRequest) { pr.Author = "osmia-scm" }},
+		{name: "old request", reason: "the scm request was not created during this attempt", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptStart.Add(-time.Second) }},
 		{name: "creation at the upper bound", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptFinish.Add(2 * time.Minute) }, wantWatch: true},
 		{name: "creation later than the upper bound", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptFinish.Add(2*time.Minute + time.Nanosecond) }},
-		{name: "retargeted before verification", status: func(pr *scm.PullRequest) { pr.BaseBranch = "other" }},
+		{name: "retargeted before verification", reason: "the scm request targets a different branch", status: func(pr *scm.PullRequest) { pr.BaseBranch = "other" }},
 		{name: "only an earlier attempt reported the request", prior: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -58,7 +58,13 @@ func TestMergeReleaseOrigin(t *testing.T) {
 			r, poller, tb, stop := f.start(store)
 			runID := f.finishOriginJob(r, tt.prior)
 			run := f.waitForRun(store, runID, taskrun.StateSucceeded)
+			if tt.reason != "" {
+				f.waitForComment(store, runID, 1, false)
+			}
 			stop()
+			if tt.reason != "" {
+				assert.Equal(t, []string{"release not armed: " + tt.reason}, tb.comments["T-1"])
+			}
 			assert.Equal(t, tt.wantWatch, poller.IsTracked(releaseRequest))
 			if tt.wantWatch {
 				assert.Equal(t, &taskrun.VerifiedMergeRequest{
@@ -109,6 +115,7 @@ func TestMergeRelease(t *testing.T) {
 		interrupt, deleted, retarget, comment bool
 	}{
 		{name: "merged", scmState: "merged", result: `{"type":"result","success":true,"summary":"released"}`, summary: "released", wantState: taskrun.StateSucceeded},
+		{name: "clean exit reporting failure", scmState: "merged", result: `{"type":"result","success":false,"summary":"registry unavailable"}`, summary: "registry unavailable", wantState: taskrun.StateFailed},
 		{name: "interrupted launch adopts the same Job", scmState: "merged", result: `{"type":"result","success":false,"summary":"release failed"}`, summary: "release failed", wantState: taskrun.StateFailed, interrupt: true},
 		{name: "interrupted launch with missing Job", scmState: "merged", summary: "release state unknown: check by hand", wantState: taskrun.StateFailed, interrupt: true, deleted: true},
 		{name: "retargeted", scmState: "merged", summary: "Release was not started because the MR target changed.", retarget: true},
@@ -217,6 +224,7 @@ func TestMergeRelease(t *testing.T) {
 				assert.Empty(t, delivered.CommentPending)
 			}
 			f.assertTicketComment(tb, tt.summary)
+			assert.Contains(t, tb.comments["T-1"][0], "Release "+releaseTestKey+" "+strings.ToLower(string(tt.wantState))+"\n")
 			assert.Empty(t, tb.markedFailed)
 			if tt.interrupt || tt.comment {
 				assert.Empty(t, tb.markedComplete)

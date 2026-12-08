@@ -16,7 +16,11 @@ const maxMergeReleaseCommentAttempts = 5
 
 func queueMergeReleaseComment(run *taskrun.TaskRun, key, summary string) {
 	run.CommentReleaseKey = key
-	run.CommentPending = fmt.Sprintf("Release %s\n\n%s", key, summary)
+	heading := "Release " + key
+	if run.MergeRelease != nil {
+		heading += " " + strings.ToLower(string(run.State))
+	}
+	run.CommentPending = heading + "\n\n" + summary
 }
 
 func (r *Reconciler) deliverMergeReleaseComment(ctx context.Context, run *taskrun.TaskRun) {

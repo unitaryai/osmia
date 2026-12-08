@@ -504,6 +504,9 @@ func prFromMR(mr glMR) *scm.PullRequest {
 		if mergeSHA == "" {
 			mergeSHA = mr.SquashSHA
 		}
+		if mergeSHA == "" {
+			mergeSHA = mr.SHA
+		}
 	}
 	return &scm.PullRequest{
 		ID:              strconv.Itoa(mr.IID),

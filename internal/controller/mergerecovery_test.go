@@ -92,6 +92,38 @@ func TestMergeReleaseOriginRetriesSCMFailures(t *testing.T) {
 	}
 }
 
+func TestMergeReleaseOriginRejectsUnavailableAccess(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason   string
+		backendMissing bool
+	}{
+		{name: "no backend", reason: "no scm backend available", backendMissing: true},
+		{name: "forbidden", reason: "the scm request lookup was rejected with http 403"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			var options []ReconcilerOption
+			if tt.backendMissing {
+				options = append(options, WithSCMBackend(nil))
+			} else {
+				f.scm.err = &scm.HTTPStatusError{StatusCode: http.StatusForbidden}
+			}
+			store := f.openStore()
+			r, poller, tb, stop := f.start(store, options...)
+			id := f.finishOriginJob(r, false)
+			run := f.waitForRun(store, id, taskrun.StateSucceeded)
+			f.waitForComment(store, id, 1, false)
+			stop()
+
+			assert.Empty(t, run.MergeVerificationURL)
+			assert.Nil(t, run.VerifiedMergeRequest)
+			assert.False(t, poller.IsTracked(releaseRequest))
+			assert.Equal(t, []string{"T-1"}, tb.markedComplete)
+			assert.Equal(t, []string{"release not armed: " + tt.reason}, tb.comments["T-1"])
+		})
+	}
+}
+
 func TestMergeReleaseOriginWaitsForTerminationTime(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.originFinishedAt = time.Time{}

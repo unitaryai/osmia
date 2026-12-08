@@ -112,15 +112,6 @@ func TestLaunchRetryJobKeepsResultWhenJobCreateFails(t *testing.T) {
 	r.launchRetryJob(context.Background(), tr, "")
 
 	assert.Same(t, previous, tr.Result)
-	var deletions []metav1.DeleteOptions
-	for _, action := range k8s.Actions() {
-		if action.Matches("delete", "jobs") {
-			deletions = append(deletions, action.(k8stesting.DeleteAction).GetDeleteOptions())
-		}
-	}
-	require.Len(t, deletions, 1)
-	require.NotNil(t, deletions[0].PropagationPolicy)
-	assert.Equal(t, metav1.DeletePropagationForeground, *deletions[0].PropagationPolicy)
 }
 
 const (

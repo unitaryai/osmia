@@ -21,7 +21,6 @@ import (
 // Config is the top-level configuration for the Osmia controller,
 // loaded from osmia-config.yaml.
 type Config struct {
-	Shadow               bool                       `yaml:"shadow"`
 	Ticketing            TicketingConfig            `yaml:"ticketing"`
 	Notifications        NotificationsConfig        `yaml:"notifications"`
 	Secrets              SecretsConfig              `yaml:"secrets"`

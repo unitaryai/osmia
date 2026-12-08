@@ -389,8 +389,8 @@ func (c *Config) Validate() error {
 		if c.Engines.Command == nil {
 			return fmt.Errorf("merge_release requires engines.command")
 		}
-		if c.Shadow {
-			return fmt.Errorf("merge_release cannot be enabled with shadow")
+		if c.Engines.Command.ActiveDeadlineSeconds <= 0 && c.GuardRails.MaxJobDurationMinutes <= 0 {
+			return fmt.Errorf("merge_release requires a positive job deadline in engines.command.active_deadline_seconds or guardrails.max_job_duration_minutes")
 		}
 		if err := command.ValidateArgv("merge_release.command", c.MergeRelease.Command); err != nil {
 			return err

@@ -251,8 +251,6 @@ func TestGitHubSCMBackend_GetPullRequestStatus(t *testing.T) {
 	assert.Equal(t, "publisher-bot", pr.Author)
 	assert.Equal(t, "2026-01-02T03:04:05Z", pr.CreatedAt.Format(time.RFC3339))
 	assert.Equal(t, "2026-01-02T04:04:05Z", pr.MergedAt.Format(time.RFC3339))
-	_, err = b.GetPullRequestStatus(context.Background(), srv.URL+"/acme/widgets/pull/42")
-	require.NoError(t, err)
 }
 
 func TestGitHubSCMBackend_GetPullRequestStatus_APIError(t *testing.T) {

@@ -1,0 +1,1 @@
+Require a Job deadline for merge release and show rejected verification and release outcomes on the originating ticket. Reject unavailable SCM access during verification and support GitLab fast-forward merges.

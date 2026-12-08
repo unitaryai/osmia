@@ -40,7 +40,7 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 }
 
 func TestLoadMergeRelease(t *testing.T) {
-	const commandEngine = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n"
+	const commandEngine = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n    active_deadline_seconds: 600\n"
 	const enabled = "merge_release:\n  enabled: true\n"
 	const releaseCommand = "  command: [tool, release]\n"
 	const authors = "  allowed_authors: [publisher-bot]\n"
@@ -53,7 +53,6 @@ func TestLoadMergeRelease(t *testing.T) {
 		{"missing authors", commandEngine + enabled + releaseCommand + target, "merge_release.allowed_authors"},
 		{"blank author", commandEngine + enabled + releaseCommand + target + "  allowed_authors: [' ']\n", "merge_release.allowed_authors"},
 		{"missing target", commandEngine + enabled + releaseCommand + authors, "merge_release.target_branch"},
-		{"with shadow", commandEngine + "shadow: true\n" + enabled + releaseCommand, "cannot be enabled with shadow"},
 		{"with a volatile store", commandEngine + enabled + release + "taskrun_store: {backend: memory}\n", "requires a durable taskrun store"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -103,6 +102,36 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 			err := cfg.Validate()
 			if tt.wantErrorField != "" {
 				require.ErrorContains(t, err, tt.wantErrorField)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMergeReleaseRequiresJobDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name                             string
+		commandSeconds, guardRailMinutes int
+	}{
+		{name: "no deadline"},
+		{name: "command deadline", commandSeconds: 60},
+		{name: "guard rail deadline", guardRailMinutes: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Engines: EnginesConfig{
+					Default: command.Name,
+					Command: &command.Config{Image: "tool:v1", Command: []string{"tool"}, ActiveDeadlineSeconds: tt.commandSeconds},
+				},
+				GuardRails: GuardRailsConfig{MaxJobDurationMinutes: tt.guardRailMinutes},
+				MergeRelease: MergeReleaseConfig{
+					Enabled: true, Command: []string{"tool", "release"}, AllowedAuthors: []string{"publisher-bot"}, TargetBranch: "main",
+				},
+			}
+			err := cfg.Validate()
+			if tt.commandSeconds == 0 && tt.guardRailMinutes == 0 {
+				require.ErrorContains(t, err, "merge_release requires a positive job deadline")
 			} else {
 				require.NoError(t, err)
 			}

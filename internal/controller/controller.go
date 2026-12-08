@@ -405,9 +405,8 @@ func (r *Reconciler) baseEngineConfig(ctx context.Context, engineName string) en
 }
 
 // prepareSession calls Prepare on the session store for the given TaskRun ID.
-// It is a no-op when no session store is configured. Must be called before
-// BuildExecutionSpec so that any required storage (e.g. a per-TaskRun PVC)
-// exists before the K8s Job references it.
+// It is a no-op when no session store is configured. Call it before creating
+// the Job so its backing storage exists.
 func (r *Reconciler) prepareSession(ctx context.Context, taskRunID string) error {
 	if r.sessionStore == nil {
 		return nil
@@ -820,6 +819,10 @@ func (r *Reconciler) ProcessTicket(ctx context.Context, ticket ticketing.Ticket)
 		usecase.NameTicketing,
 	)
 
+	if err := r.recordLaunchRepository(ctx, tr, ticket.RepoURL); err != nil {
+		return err
+	}
+
 	// Check pre-start approval gate: if configured, hold the TaskRun in
 	// NeedsHuman state instead of launching a job immediately.
 	if r.hasApprovalGate("pre_start") {
@@ -944,6 +947,9 @@ func (r *Reconciler) validateGuardRails(ticket ticketing.Ticket) error {
 			}
 		}
 		if !matched {
+			if err := validateRepositoryURLForStorage(ticket.RepoURL); err != nil {
+				return err
+			}
 			return fmt.Errorf("repository %q not in allowed list", ticket.RepoURL)
 		}
 	}
@@ -1691,7 +1697,7 @@ func (r *Reconciler) retryOrFinishFailedRun(ctx context.Context, tr *taskrun.Tas
 	tr.FailureReason = reason
 	r.mu.Unlock()
 
-	return r.finishFailedRun(ctx, tr, reason)
+	return r.finishFailedJobRun(ctx, tr, reason)
 }
 
 // deleteUnrecordedJob removes a Job whose create call returned an error.
@@ -1736,16 +1742,20 @@ func (r *Reconciler) failIfRelaunchDidNotStart(ctx context.Context, tr *taskrun.
 	tr.DeadlineExceeded = false
 	r.mu.Unlock()
 
+	return r.finishFailedJobRun(ctx, tr, reason)
+}
+
+func (r *Reconciler) finishFailedJobRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
+	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
+	if tracked == tr {
+		metrics.ActiveJobs.Dec()
+	}
 	return r.finishFailedRun(ctx, tr, reason)
 }
 
 // finishFailedRun saves terminal failure before recording its outcome.
 // A failed save leaves the ticket update for recovery.
 func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, reason string) error {
-	tracked, _ := r.GetTaskRun(tr.IdempotencyKey)
-	if tracked == tr {
-		metrics.ActiveJobs.Dec()
-	}
 	defer r.cleanupHeartbeat(tr.ID)
 	if err := r.saveFailedRun(ctx, tr); err != nil {
 		return fmt.Errorf("save failed task run: %w", err)
@@ -1803,7 +1813,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	}
 
 	task := r.taskForRun(tr)
-	if engineName == command.Name && tr.RepoURL != "" {
+	if engineName == command.Name {
 		task.RepoURL = tr.RepoURL
 	}
 	task.PriorMergeRequestURL = priorMergeRequestURL(tr)
@@ -1814,19 +1824,22 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
 
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		r.logger.ErrorContext(ctx, "failed to prepare session storage for fallback job",
-			"task_run_id", tr.ID,
+	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	if err != nil {
+		if r.failRepositorySecretLaunch(ctx, tr, err) {
+			return
+		}
+		r.logger.ErrorContext(ctx, "failed to build fallback execution spec",
+			"engine", engineName,
+			"task_run", tr.ID,
 			"error", err,
 		)
 		return
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to build fallback execution spec",
-			"engine", engineName,
-			"task_run", tr.ID,
+	if err := r.prepareSession(ctx, tr.ID); err != nil {
+		r.logger.ErrorContext(ctx, "failed to prepare session storage for fallback job",
+			"task_run_id", tr.ID,
 			"error", err,
 		)
 		return
@@ -2019,7 +2032,7 @@ func (r *Reconciler) ResolveApproval(ctx context.Context, taskRunID string, appr
 	case "continuation":
 		return r.resolveContinuationApproval(ctx, target)
 	case "missing_repo_url":
-		// The repo URL has already been written to the ticket cache by
+		// The repo URL has already been written to the TaskRun by
 		// pollRepoURL before calling ResolveApproval. Reuse the
 		// pre-start resolver to launch the job.
 		return r.resolvePreStartApproval(ctx, target)
@@ -2034,6 +2047,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	r.mu.RLock()
 	engineChain := r.engineChains[tr.IdempotencyKey]
 	cachedTicket, hasTicket := r.cachedTicketForRunLocked(tr)
+	cachedTicket.RepoURL = tr.RepoURL
 	r.mu.RUnlock()
 
 	if !hasTicket {
@@ -2068,9 +2082,8 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 		}
 	}
 
-	// The ticket is in the cache, checked above, so taskForRun takes the
-	// ticket fields from it.
 	task := r.taskForRun(tr)
+	task.RepoURL = cachedTicket.RepoURL
 	task.MemoryContext = memoryContext
 
 	// Record the ticket on the TaskRun, as launchTaskRun does, so a run
@@ -2088,13 +2101,14 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	tr.NotificationThreadRef = threadRef
 	injectThreadRef(&engineCfg, threadRef)
 
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		return fmt.Errorf("preparing session storage: %w", err)
-	}
-
 	spec, err := eng.BuildExecutionSpec(task, engineCfg)
 	if err != nil {
+		r.failRepositorySecretLaunch(ctx, tr, err)
 		return fmt.Errorf("building execution spec: %w", err)
+	}
+
+	if err := r.prepareSession(ctx, tr.ID); err != nil {
+		return fmt.Errorf("preparing session storage: %w", err)
 	}
 
 	if r.jobBuilder == nil {
@@ -2481,18 +2495,21 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 	engineCfg := r.baseEngineConfig(ctx, tr.CurrentEngine)
 	r.applyRunSettings(&engineCfg, tr, tr.CurrentEngine)
 
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		r.logger.ErrorContext(ctx, "failed to prepare session storage for continuation job",
+	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	if err != nil {
+		if r.failRepositorySecretLaunch(ctx, tr, err) {
+			return
+		}
+		r.logger.ErrorContext(ctx, "failed to build continuation execution spec",
+			"engine", tr.CurrentEngine,
 			"task_run_id", tr.ID,
 			"error", err,
 		)
 		return
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to build continuation execution spec",
-			"engine", tr.CurrentEngine,
+	if err := r.prepareSession(ctx, tr.ID); err != nil {
+		r.logger.ErrorContext(ctx, "failed to prepare session storage for continuation job",
 			"task_run_id", tr.ID,
 			"error", err,
 		)
@@ -3275,18 +3292,21 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
 
-	if err := r.prepareSession(ctx, tr.ID); err != nil {
-		r.logger.ErrorContext(ctx, "failed to prepare session storage for retry job",
+	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	if err != nil {
+		if r.failRepositorySecretLaunch(ctx, tr, err) {
+			return
+		}
+		r.logger.ErrorContext(ctx, "failed to build retry execution spec",
+			"engine", tr.CurrentEngine,
 			"task_run_id", tr.ID,
 			"error", err,
 		)
 		return
 	}
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to build retry execution spec",
-			"engine", tr.CurrentEngine,
+	if err := r.prepareSession(ctx, tr.ID); err != nil {
+		r.logger.ErrorContext(ctx, "failed to prepare session storage for retry job",
 			"task_run_id", tr.ID,
 			"error", err,
 		)
@@ -4031,6 +4051,7 @@ func (r *Reconciler) launchJudge(ctx context.Context, tournamentID string) {
 		return
 	}
 
+	// Determine the judge engine.
 	judgeEngineName := t.Config.JudgeEngine
 	judgeEng := r.engines[judgeEngineName]
 

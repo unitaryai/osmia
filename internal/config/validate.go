@@ -231,6 +231,9 @@ func (c *Config) Validate() error {
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("engines.command: %w", err)
 		}
+		if c.CompetitiveExecution.Enabled && cfg.UsesRepositorySecrets() {
+			return fmt.Errorf("competitive_execution cannot be enabled with per_repository secret references")
+		}
 		if err := validateCommandResources("engines.command", cfg.ResourceRequests, cfg.ResourceLimits); err != nil {
 			return err
 		}

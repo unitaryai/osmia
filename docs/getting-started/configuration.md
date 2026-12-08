@@ -230,14 +230,29 @@ engines:
     command: ["/usr/local/bin/repo-check", "check"]
     env:
       CHECK_MODE: strict
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
+      https://gitlab.example.com/team/second-repo: second-repo-auth
     secret_key_refs:
-      TOOL_TOKEN:
-        secret_name: repo-check-auth
+      GITLAB_TOKEN:
+        per_repository: true
         key: token
     active_deadline_seconds: 600
 ```
 
 `image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TASK_RUN_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. Optional `resource_requests` and `resource_limits` take Kubernetes `cpu` and `memory` quantities. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
+
+Set `secret_name` on a reference to use a fixed Secret. For a repository-scoped
+reference, set `per_repository: true`, omit `secret_name`, and configure
+`repository_secrets` with Kubernetes Secret names keyed by HTTPS repository URL.
+Use an ASCII host and omit userinfo, queries, fragments, dot segments and empty
+path segments. Osmia lowercases the host, removes an optional trailing slash and
+`.git` suffix, and preserves explicit ports and path case. It uses the same
+normalised URL for Secret lookup and `OSMIA_REPO_URL`. An invalid or unmapped
+repository fails the TaskRun before a Job is created.
+
+Any `per_repository` reference, including a sidecar reference, requires
+`competitive_execution.enabled: false`.
 
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 
@@ -273,6 +288,8 @@ engines:
     command: ["/usr/local/bin/driver", "--socket", "/run/session/session.sock"]
     secret_key_refs:
       DRIVER_TOKEN: {secret_name: driver-auth, key: token}
+    repository_secrets:
+      https://gitlab.example.com/team/first-repo: first-repo-auth
     volumes:
       - {name: session-socket, mount_path: /run/session}
     sidecars:
@@ -286,6 +303,8 @@ engines:
             exec /usr/local/bin/session --socket /run/session/session.sock
         run_as_user: 10001
         run_as_group: 10000
+        secret_key_refs:
+          GITLAB_TOKEN: {per_repository: true, key: token}
         volume_mounts:
           - {name: session-socket, mount_path: /run/session}
 ```
@@ -301,9 +320,10 @@ mounted `emptyDir` command volumes.
 Each sidecar needs a unique name and positive `run_as_user`. It can set
 `run_as_group`, `env`, `resource_requests` and `resource_limits`. Omit `image`
 to use the driver image. Environment variables and `secret_key_refs` apply to
-the declaring container. Pods with sidecars disable the default Kubernetes
-service account token mount. Containers share the pod network and any IAM role
-available through IRSA or EKS Pod Identity.
+the declaring container. Sidecar refs with `per_repository: true` use the
+command engine's `repository_secrets` map. Pods with sidecars disable the
+default Kubernetes service account token mount. Containers share the pod network
+and any IAM role available through IRSA or EKS Pod Identity.
 
 ### Engine image updates
 

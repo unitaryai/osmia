@@ -364,6 +364,42 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
+// UnmarshalYAML rejects repository-scoped refs in non-command engine blocks.
+func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
+	type fields EnginesConfig
+	if err := value.Decode((*fields)(e)); err != nil {
+		return err
+	}
+
+	var blocks map[string]yaml.Node
+	if err := value.Decode(&blocks); err != nil {
+		return err
+	}
+	type secretRefs struct {
+		SecretKeyRefs map[string]engine.SecretKeyRef `yaml:"secret_key_refs"`
+	}
+	for name, block := range blocks {
+		if name == command.Name || (block.Kind != yaml.MappingNode && block.Kind != yaml.AliasNode) {
+			continue
+		}
+		var settings struct {
+			secretRefs `yaml:",inline"`
+			Sidecars   []secretRefs `yaml:"sidecars"`
+		}
+		if err := block.Decode(&settings); err != nil {
+			return fmt.Errorf("engines.%s: %w", name, err)
+		}
+		for _, container := range append(settings.Sidecars, settings.secretRefs) {
+			for _, ref := range container.SecretKeyRefs {
+				if ref.PerRepository {
+					return fmt.Errorf("engines.%s: per_repository is only supported by the command engine", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // DefaultChain returns the configured engines in their attempt order.
 func (e EnginesConfig) DefaultChain() []string {
 	first := e.Default

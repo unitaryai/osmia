@@ -31,7 +31,7 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman},
+	StateQueued:     {StateRunning, StateNeedsHuman, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
 	StateNeedsHuman: {StateRunning, StateFailed},
 	StateFailed:     {StateRetrying},

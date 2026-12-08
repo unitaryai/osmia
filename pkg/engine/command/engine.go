@@ -23,6 +23,7 @@ type Config struct {
 	Command               []string                       `yaml:"command"`
 	Env                   map[string]string              `yaml:"env,omitempty"`
 	SecretKeyRefs         map[string]engine.SecretKeyRef `yaml:"secret_key_refs,omitempty"`
+	RepositorySecrets     map[string]string              `yaml:"repository_secrets,omitempty"`
 	ResourceRequests      engine.Resources               `yaml:"resource_requests,omitempty"`
 	ResourceLimits        engine.Resources               `yaml:"resource_limits,omitempty"`
 	Volumes               []engine.VolumeMount           `yaml:"volumes,omitempty"`
@@ -68,14 +69,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(c.SecretKeyRefs)) {
-		ref := c.SecretKeyRefs[name]
-		if strings.TrimSpace(ref.SecretName) == "" {
-			return fmt.Errorf("secret_key_refs.%s.secret_name is required", name)
-		}
-		if strings.TrimSpace(ref.Key) == "" {
-			return fmt.Errorf("secret_key_refs.%s.key is required", name)
-		}
+	if err := c.validateRepositorySecrets(); err != nil {
+		return err
 	}
 	return c.validatePodVolumes()
 }
@@ -156,12 +151,14 @@ func validateSidecar(sidecar engine.Sidecar, volumes map[string]struct{}) error 
 
 // Engine runs the configured command for each selected task.
 type Engine struct {
-	config Config
+	config            Config
+	repositorySecrets map[string]string
 }
 
 // New returns an engine using the validated configuration.
 func New(config Config) *Engine {
-	return &Engine{config: config}
+	repositorySecrets, _ := config.repositorySecretsByURL()
+	return &Engine{config: config, repositorySecrets: repositorySecrets}
 }
 
 // Name returns the engine identifier.
@@ -181,6 +178,24 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 	if task.ExecutionMode == engine.ModeReadOnly {
 		return nil, fmt.Errorf("the command engine does not support execution mode %q", task.ExecutionMode)
 	}
+
+	var repositorySecret string
+	if e.config.UsesRepositorySecrets() {
+		canonical, ok := canonicalRepositoryURL(task.RepoURL)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid HTTPS repository URL", ErrNoRepositorySecret)
+		}
+		repositorySecret = e.repositorySecrets[canonical]
+		if repositorySecret == "" {
+			return nil, ErrNoRepositorySecret
+		}
+		task.RepoURL = canonical
+	}
+	sidecars := slices.Clone(e.config.Sidecars)
+	for i := range sidecars {
+		sidecars[i].SecretKeyRefs = resolveSecretRefs(sidecars[i].SecretKeyRefs, repositorySecret)
+	}
+
 	env := task.Environment()
 	maps.Copy(env, e.config.Env)
 
@@ -193,11 +208,11 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Image:                 e.config.Image,
 		Command:               slices.Clone(e.config.Command),
 		Env:                   env,
-		SecretKeyRefs:         maps.Clone(e.config.SecretKeyRefs),
+		SecretKeyRefs:         resolveSecretRefs(e.config.SecretKeyRefs, repositorySecret),
 		ResourceRequests:      e.config.ResourceRequests,
 		ResourceLimits:        e.config.ResourceLimits,
 		Volumes:               slices.Clone(e.config.Volumes),
-		Sidecars:              slices.Clone(e.config.Sidecars),
+		Sidecars:              sidecars,
 		ActiveDeadlineSeconds: deadline,
 	}, nil
 }

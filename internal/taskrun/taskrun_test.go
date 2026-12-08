@@ -44,7 +44,7 @@ func TestTransition(t *testing.T) {
 		{name: "needs human to failed", from: StateNeedsHuman, to: StateFailed},
 		{name: "needs human to succeeded is invalid", from: StateNeedsHuman, to: StateSucceeded, wantErr: true},
 		{name: "queued to succeeded is invalid", from: StateQueued, to: StateSucceeded, wantErr: true},
-		{name: "queued to failed is invalid", from: StateQueued, to: StateFailed, wantErr: true},
+		{name: "queued to failed", from: StateQueued, to: StateFailed},
 		{name: "running to queued is invalid", from: StateRunning, to: StateQueued, wantErr: true},
 		{name: "succeeded has no transitions", from: StateSucceeded, to: StateRunning, wantErr: true},
 		{name: "timed out has no transitions", from: StateTimedOut, to: StateRunning, wantErr: true},

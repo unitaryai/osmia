@@ -42,8 +42,8 @@ const cachedTicketURL = "https://tickets.example.com/TICKET-1"
 // TestRelaunchGivesEngineTheTicket checks that every path which starts
 // another attempt of a run hands the engine the ticket's title, description,
 // repository and labels, with the run's execution mode and checkout ref.
-// With a ticket cache entry they come from the cache; after a restart has
-// emptied the cache they come from what was recorded on the run at launch.
+// The repository stays as recorded at launch. Other ticket fields come from
+// the cache when present, or from the run after a restart.
 // Without a repository a read_only run cannot build its execution spec, and
 // without a description or repository a clone_push_mr run is treated as an
 // api_read one.
@@ -113,7 +113,9 @@ func TestRelaunchGivesEngineTheTicket(t *testing.T) {
 					path.launch(r, tr)
 
 					require.NotEmpty(t, tr.JobName, "the new Job was not launched")
-					assertTaskHasTicket(t, eng.lastTask, cache.want)
+					want := cache.want
+					want.repoURL = recordedDetails.repoURL
+					assertTaskHasTicket(t, eng.lastTask, want)
 					assert.Equal(t, cache.wantTicketURL, eng.lastTask.TicketURL)
 					assert.Equal(t, execution.mode, eng.lastTask.ExecutionMode)
 					assert.Equal(t, execution.ref, eng.lastTask.CheckoutRef)

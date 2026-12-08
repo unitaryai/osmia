@@ -5,6 +5,7 @@ import (
 
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -32,13 +33,15 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 // repository it reads, and still calls back. Callers add per-attempt context
 // and may replace the description, for example with a corrective prompt.
 //
-// The ticket's title, description, repository URL and labels come from the
+// The ticket's title, description and labels come from the
 // ticket cache when it has an entry for the run's ticket, since that holds
 // the ticket as last polled, and otherwise from the copy recorded on the run
 // at launch, which is all a controller has after a restart empties the
-// cache. The ticket URL is not recorded on the run, so it is only set from
-// the cache. A run whose use case has no ticket lifecycle never reads the
-// cache. Callers must not hold r.mu.
+// cache. The repository recorded on the run takes precedence so attempts
+// stay on the same repository. Command attempts require a recorded repository
+// to select per-repository credentials. The ticket URL comes from the cache,
+// which is only consulted for runs with a ticket lifecycle.
+// Callers must not hold r.mu.
 func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -61,7 +64,9 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	if cached, ok := r.cachedTicketForRunLocked(tr); ok {
 		task.Title = cached.Title
 		task.Description = cached.Description
-		task.RepoURL = cached.RepoURL
+		if task.RepoURL == "" && tr.CurrentEngine != command.Name {
+			task.RepoURL = cached.RepoURL
+		}
 		task.Labels = slices.Clone(cached.Labels)
 		task.TicketURL = cached.ExternalURL
 	}

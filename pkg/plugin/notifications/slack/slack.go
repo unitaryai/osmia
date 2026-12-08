@@ -344,6 +344,10 @@ func (s *SlackChannel) updateMessage(ctx context.Context, ts string, fallbackTex
 	}
 
 	if !slackResp.OK {
+		if slackResp.Error == "message_not_found" {
+			s.logger.WarnContext(ctx, "slack notification message no longer exists", "channel", s.channelID, "ts", ts)
+			return nil
+		}
 		return fmt.Errorf("slack API error: %s", slackResp.Error)
 	}
 

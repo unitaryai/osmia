@@ -62,7 +62,7 @@ type RunStartCommenter interface {
 	RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error
 }
 
-// RunFailureMarker reports a failure idempotently for one task run.
+// RunFailureMarker reports a failure for one task run with best-effort deduplication.
 type RunFailureMarker interface {
 	MarkRunFailed(ctx context.Context, ticketID, taskRunID, reason string) error
 }

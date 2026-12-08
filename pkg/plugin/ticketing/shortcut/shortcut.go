@@ -1089,7 +1089,7 @@ func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reaso
 	return b.markFailed(ctx, ticketID, reason, "")
 }
 
-// MarkRunFailed records a failure once for the given task run.
+// MarkRunFailed records a failure for the given task run, checking for an existing failure comment.
 func (b *ShortcutBackend) MarkRunFailed(ctx context.Context, ticketID, taskRunID, reason string) error {
 	marker := fmt.Sprintf("<!-- osmia-failure:%x -->", sha256.Sum256([]byte(taskRunID)))
 	return b.markFailed(ctx, ticketID, reason, marker)
@@ -1103,8 +1103,11 @@ func (b *ShortcutBackend) markFailed(ctx context.Context, ticketID, reason, mark
 	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
 	if marker != "" {
 		exists, err := b.hasStoryComment(ctx, ticketID, marker)
-		if err != nil || exists {
-			return err
+		if exists {
+			return nil
+		}
+		if err != nil {
+			b.logger.WarnContext(ctx, "could not check for an existing failure comment", "ticket_id", ticketID, "error", err)
 		}
 		comment += "\n\n" + marker
 	}

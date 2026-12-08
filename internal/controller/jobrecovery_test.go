@@ -38,6 +38,7 @@ import (
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/webhook"
+	"github.com/unitaryai/osmia/pkg/plugin/notifications/slack"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
@@ -1929,6 +1930,95 @@ func TestMissingJobReportSurvivesRestartWithoutDuplicateComment(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, saved.PendingMissingJobReport)
 	assert.Len(t, comments, 1)
+}
+
+func TestMissingJobReportHandsBackStoryWhenCommentLookupIsForbidden(t *testing.T) {
+	for _, forbidden := range []string{"/stories/42/comments", "/member"} {
+		t.Run(forbidden, func(t *testing.T) {
+			ctx := t.Context()
+			store := taskrun.NewMemoryStore()
+			run := runningRun("missing-job", "42", "gone", time.Now())
+			run.TicketID, run.State, run.PendingMissingJobReport = "42", taskrun.StateFailed, true
+			require.NoError(t, store.Save(ctx, run))
+
+			var updates, comments int
+			transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, "{}"
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + forbidden:
+					status = http.StatusForbidden
+				case "GET /stories/42/comments":
+					body = "[]"
+				case "PUT /stories/bulk":
+					updates++
+					if updates == 1 {
+						status = http.StatusServiceUnavailable
+					}
+				case "POST /stories/42/comments":
+					comments++
+					status = http.StatusCreated
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			backend := shortcut.NewShortcutBackend("test-token", 0, testLogger(), shortcut.WithBaseURL("http://shortcut.invalid"),
+				shortcut.WithHTTPClient(&http.Client{Transport: transport}))
+			r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend),
+				WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+
+			require.True(t, r.restoreRunningJobs(ctx))
+			assert.Equal(t, 1, updates)
+			assert.Zero(t, comments)
+			saved, err := store.Get(ctx, run.ID)
+			require.NoError(t, err)
+			require.True(t, saved.PendingMissingJobReport)
+
+			require.True(t, r.restoreRunningJobs(ctx))
+			saved, err = store.Get(ctx, run.ID)
+			require.NoError(t, err)
+			assert.False(t, saved.PendingMissingJobReport)
+			assert.Equal(t, 2, updates)
+			assert.Equal(t, 1, comments)
+		})
+	}
+}
+
+func TestMissingJobReportDeliversCallbackWhenSlackMessageIsGone(t *testing.T) {
+	ctx := t.Context()
+	receiver := newCallbackReceiver(t, http.StatusNoContent)
+	store := taskrun.NewMemoryStore()
+	run := endedCallbackRun("missing-job", receiver.url(), taskrun.StateFailed)
+	run.PendingMissingJobReport = true
+	run.NotificationThreadRef = "1234.5678"
+	require.NoError(t, store.Save(ctx, run))
+	backend := newMockTicketing(nil)
+	var edits int
+	transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, "POST /chat.update", req.Method+" "+req.URL.Path)
+		edits++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"ok":false,"error":"message_not_found"}`)),
+		}, nil
+	})
+	notifier := slack.NewSlackChannel("channel", "test-token", testLogger()).
+		WithAPIURL("http://slack.invalid").
+		WithHTTPClient(&http.Client{Transport: transport})
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend), WithNotifier(notifier),
+		WithK8sClient(fake.NewSimpleClientset()), WithCallbackHandler(testCallbackHandler(callbackSecret)))
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	r.runCallbacks(ctx)
+	r.waitForCallbacks()
+
+	assert.Equal(t, []string{run.TicketID}, backend.markedFailed)
+	assert.Equal(t, 1, edits)
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.PendingMissingJobReport)
+	require.Len(t, receiver.received(), 1)
+	assert.Equal(t, callback.StatusFailed, receiver.onlyCallback().payload.Status)
 }
 
 type progressLockBackend struct {

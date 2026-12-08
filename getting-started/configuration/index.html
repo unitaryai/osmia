@@ -3175,10 +3175,12 @@
 <a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">    </span><span class="nt">in_progress_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"In</span><span class="nv"> </span><span class="s">Development"</span><span class="w">       </span><span class="c1"># state set when agent starts</span>
 <a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">    </span><span class="nt">completed_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"Ready</span><span class="nv"> </span><span class="s">for</span><span class="nv"> </span><span class="s">Review"</span><span class="w">       </span><span class="c1"># state set on success (optional)</span>
 <a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="w">    </span><span class="nt">owner_mention_name</span><span class="p">:</span><span class="w"> </span><span class="s">"osmia"</span><span class="w">                  </span><span class="c1"># mention name of the Osmia user</span>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="w">    </span><span class="nt">labels</span><span class="p">:</span><span class="w">                                      </span><span class="c1"># stories must carry all of these (optional)</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"team-a"</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="w">    </span><span class="nt">exclude_labels</span><span class="p">:</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="w">    </span><span class="nt">failure_owner</span><span class="p">:</span><span class="w"> </span><span class="s">"@pat"</span><span class="w">                         </span><span class="c1"># mention name or member UUID</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="w">    </span><span class="nt">failure_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"Needs</span><span class="nv"> </span><span class="s">a</span><span class="nv"> </span><span class="s">person"</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="w">    </span><span class="nt">labels</span><span class="p">:</span><span class="w">                                      </span><span class="c1"># stories must carry all of these (optional)</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"team-a"</span>
+<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a><span class="w">    </span><span class="nt">exclude_labels</span><span class="p">:</span>
+<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
 </code></pre></div>
 <table>
 <thead>
@@ -3211,8 +3213,18 @@
 </tr>
 <tr>
 <td><code>owner_mention_name</code></td>
+<td>For handback</td>
+<td>The Osmia bot’s Shortcut mention name (e.g. <code>"osmia"</code>). When set, only stories assigned to this user are picked up</td>
+</tr>
+<tr>
+<td><code>failure_owner</code></td>
 <td>No</td>
-<td>Only pick up stories assigned to this Shortcut user (e.g. <code>"osmia"</code>)</td>
+<td>Add this Shortcut member as an owner when Osmia gives up. Accepts a mention name (with optional <code>@</code>) or member UUID</td>
+</tr>
+<tr>
+<td><code>failure_state_name</code></td>
+<td>No</td>
+<td>Move failed stories to this state in their current workflow. The state must exist in every workflow containing a configured trigger state</td>
 </tr>
 <tr>
 <td><code>labels</code></td>
@@ -3226,6 +3238,7 @@
 </tr>
 </tbody>
 </table>
+<p>Either failure option requires <code>owner_mention_name</code> to name the Osmia bot. Handback removes that member from failed stories and preserves other owners. With both failure options omitted, Shortcut records the label and reason comment alone.</p>
 <p><strong>Several instances on one workspace.</strong> When more than one Osmia instance polls the same workspace, state and owner, give each its own label in <code>labels</code> and put that label on the stories it should take. A story carrying two instances' labels is taken by both. An instance without <code>labels</code> still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook applies the same label filters as polling.</p>
 <p><strong>Multi-workflow support.</strong> If your workspace has several workflows with different state names, use the <code>workflows</code> array instead of the flat keys above:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">ticketing</span><span class="p">:</span>

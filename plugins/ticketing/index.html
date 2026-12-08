@@ -2966,10 +2966,12 @@
 <a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="w">      </span><span class="nt">in_progress_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"In</span><span class="nv"> </span><span class="s">Development"</span>
 <a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="w">      </span><span class="nt">completed_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"Ready</span><span class="nv"> </span><span class="s">for</span><span class="nv"> </span><span class="s">Review"</span><span class="w">     </span><span class="c1"># optional</span>
 <a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="w">      </span><span class="nt">owner_mention_name</span><span class="p">:</span><span class="w"> </span><span class="s">"osmia"</span>
-<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="w">      </span><span class="nt">labels</span><span class="p">:</span><span class="w">                                      </span><span class="c1"># optional</span>
-<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"team-a"</span>
-<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="w">      </span><span class="nt">exclude_labels</span><span class="p">:</span>
-<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
+<a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="w">      </span><span class="nt">failure_owner</span><span class="p">:</span><span class="w"> </span><span class="s">"@pat"</span><span class="w">                      </span><span class="c1"># optional, accepts a member UUID too</span>
+<a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="w">      </span><span class="nt">failure_state_name</span><span class="p">:</span><span class="w"> </span><span class="s">"Needs</span><span class="nv"> </span><span class="s">a</span><span class="nv"> </span><span class="s">person"</span><span class="w">       </span><span class="c1"># optional</span>
+<a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="w">      </span><span class="nt">labels</span><span class="p">:</span><span class="w">                                      </span><span class="c1"># optional</span>
+<a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"team-a"</span>
+<a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a><span class="w">      </span><span class="nt">exclude_labels</span><span class="p">:</span>
+<a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="s">"osmia-failed"</span>
 </code></pre></div>
 <p>When <code>labels</code> is set, a story is taken only if it carries every listed label, named exactly as written in Shortcut; <code>exclude_labels</code> still applies after it. A blank entry would match no story, so it is refused at start-up. To run several instances against one workspace, give each its own label; a story carrying two instances' labels is taken by both. An instance without <code>labels</code> still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook (<code>webhook.shortcut</code>) applies the same label filters as polling.</p>
 <p>For workspaces with multiple workflows, use the <code>workflows</code> array instead of the flat state name keys (see the <a href="../../getting-started/configuration/#shortcut">Configuration reference</a>).</p>
@@ -2996,7 +2998,7 @@
 </tr>
 <tr>
 <td><code>MarkFailed</code></td>
-<td>Posts a comment with the failure reason; adds the <code>osmia-failed</code> label</td>
+<td>Adds <code>osmia-failed</code> and comments with the failure reason. With either failure option set, removes the Osmia bot, adds <code>failure_owner</code> if set, and moves the story to <code>failure_state_name</code> if set</td>
 </tr>
 <tr>
 <td><code>AddComment</code></td>
@@ -3004,6 +3006,8 @@
 </tr>
 </tbody>
 </table>
+<p>At start-up, Osmia checks that <code>failure_state_name</code> exists in every workflow containing a configured trigger state. At handback, it resolves the state in the story’s current workflow before changing the story. Either failure option requires <code>owner_mention_name</code> to name the Osmia bot. Osmia removes that member and preserves other owners.</p>
+<p>Osmia adds the failure label and applies the configured handback before posting the story comment. That comment includes any available agent, continuation or code review summary. After recording the failure on the ticket, Osmia sends the short failure reason to configured notification channels. Slack uses the run’s thread when available and posts a channel message when there is no thread.</p>
 <h3 id="required-permissions_1">Required permissions<a class="headerlink" href="#required-permissions_1" title="Permanent link">&para;</a></h3>
 <p>The Shortcut API token needs member-level access. No special scopes are required beyond what the default member role provides. The token can read and update stories and post comments.</p>
 <hr />

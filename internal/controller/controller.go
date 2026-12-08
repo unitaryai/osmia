@@ -99,6 +99,7 @@ type Reconciler struct {
 	taskRuns              map[string]*taskrun.TaskRun // keyed by idempotency key
 	shadowDispatchMu      sync.Mutex
 	shadowRecoveryPending atomic.Bool
+	repoURLHandbacks      map[string]struct{} // keyed by idempotency key, guarded by mu
 
 	approvalsInFlight map[string]struct{}
 

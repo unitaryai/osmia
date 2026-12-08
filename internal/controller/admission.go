@@ -131,11 +131,14 @@ func (r *Reconciler) admitFollowUps(ctx context.Context, reqs []reviewpoller.Fol
 }
 
 // runInProgress reports whether the work tracked under idempotencyKey
-// already has a run that has not ended.
+// has an active run or a pending repository URL failure handback.
 func (r *Reconciler) runInProgress(idempotencyKey string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	if _, pending := r.repoURLHandbacks[idempotencyKey]; pending {
+		return true
+	}
 	existing, ok := r.taskRuns[idempotencyKey]
 	return ok && !existing.IsTerminal()
 }

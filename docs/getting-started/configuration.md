@@ -626,7 +626,7 @@ The controller tracks running agent jobs in memory, so moving it while a job is 
 
 ### Giving agents a cloud identity
 
-Without a service account named, agent pods run as the `default` account of the namespace their jobs run in, which every other pod there shares. A cloud role is attached to a service account (for example through AWS IRSA, EKS Pod Identity or GKE Workload Identity), so to give agents a role of their own, name an account for them:
+Without a service account named, agent pods run as the `default` account of the namespace their jobs run in. A cloud role is attached to a service account (for example through AWS IRSA, EKS Pod Identity or GKE Workload Identity), so to give agents a role of their own, name an account for them:
 
 ```yaml
 execution:
@@ -635,11 +635,26 @@ execution:
 
 Every agent pod on the `job` and `sandbox` backends then runs as that account. An invalid name is rejected when the config is loaded at startup. With the Helm chart, set it as `config.execution.service_account_name`.
 
-Agent pods on the `job` and `sandbox` backends never mount a Kubernetes API token, whether or not an account is named, since agents have no need of the Kubernetes API. Cloud identity does not depend on that token: IRSA projects a token of its own into the pod, and EKS Pod Identity and GKE Workload Identity serve credentials from an agent on the node.
+The `job` and `sandbox` backends disable Kubernetes API token automount whether or not an account is named. IRSA projects its own token into the pod, and EKS Pod Identity and GKE Workload Identity serve credentials from an agent on the node.
 
-Osmia does not create the account. Create it, and attach the cloud role to it, in the namespace the agent jobs run in. On the `job` and `sandbox` backends the controller reads the account at startup and refuses to start if it does not exist there, or if it cannot read it: the controller needs `get` on `serviceaccounts`, which the Helm chart grants.
+With GKE Workload Identity and `networkPolicy.enabled: true`, allow TCP egress to the GKE metadata server through `networkPolicy.agent.extraEgressRules`. The example uses standard network policy enforcement (`169.254.169.252/32` on port `988`). For Dataplane V2, use `169.254.169.254/32` on port `80`. See [Google's GKE authentication guidance](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/authentication).
 
-The controller's own service account is refused, since agents would then hold the controller's rights to the cluster. When the controller runs from the Helm chart, it refuses to start if the account named is its own and agent jobs run in its own namespace.
+```yaml
+networkPolicy:
+  enabled: true
+  agent:
+    extraEgressRules:
+      - to:
+          - ipBlock:
+              cidr: 169.254.169.252/32
+        ports:
+          - protocol: TCP
+            port: 988
+```
+
+Osmia does not create the account. Create it and attach the cloud role in the namespace where agent jobs run. On the `job` and `sandbox` backends, the controller reads the named account at startup and refuses to start if it is missing or unreadable. When `serviceAccount.create` is `true`, the Helm chart creates a `Role` and `RoleBinding` granting the controller `get` on `serviceaccounts` in the release namespace. If `serviceAccount.create` is `false`, agent jobs run in another namespace, or you deploy without Helm, grant the controller that permission in the agent jobs' namespace.
+
+When deployed with the Helm chart, the controller receives its service account name and namespace through `OSMIA_CONTROLLER_SERVICE_ACCOUNT` and `OSMIA_CONTROLLER_NAMESPACE`. On the `job` and `sandbox` backends, it refuses to start if the named agent account and the agent jobs' namespace match the controller's account and namespace. Other deployments need to set both variables for this check. If the agent account setting is unset, the check is skipped and agents use the namespace's `default` account, which the controller can also use.
 
 The `local` (Docker) backend ignores this setting.
 

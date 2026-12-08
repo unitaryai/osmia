@@ -2512,17 +2512,18 @@ case's config block, for example <code>incident_triage.shadow</code>, can overri
 a task-profile-level flag can override both for a specific task type.
 Default is off everywhere. This mirrors the existing per-flow override
 pattern already used for <code>IncidentTriage.Engine</code> and
-<code>IncidentTriage.AppendSystemPrompt</code> (<code>internal/config/config.go:188-225</code>).</p>
+<code>IncidentTriage.AppendSystemPrompt</code> (<code>internal/config/config.go:188-225</code>).
+The controller refuses to start in shadow mode if <code>notifications.channels</code>
+contains any entries.</p>
 <p><strong>Four enforcement layers</strong>, from strongest to weakest:</p>
 <ol>
 <li><strong>Controller-enforced result-handler suppression (hard).</strong> When
    <code>TaskRun.Shadow</code> is true, the <code>Definition.Results</code> dispatch in section 6
-   is bypassed entirely in favour of a shadow-only handler that logs the
-   would-be action and posts to a dedicated shadow-feedback channel
-   instead of calling <code>ticketing.MarkComplete</code>/<code>MarkFailed</code>, posting a
-   real Slack completion message, or registering an MR with the review
-   poller. This layer also suppresses <code>recordTaskOutcome</code> and
-   <code>extractMemory</code> (<code>controller.go:1073</code>, <code>controller.go:1093</code>), because
+   is bypassed in favour of a shadow-only handler that logs the would-be
+   action and records the result on the TaskRun. It skips ticketing writes,
+   notifications and review poller registration. This layer also suppresses
+   <code>recordTaskOutcome</code> and <code>extractMemory</code> (<code>controller.go:1073</code>,
+   <code>controller.go:1093</code>), because
    shadow runs should not influence engine calibration or episodic memory
    built from real production outcomes.</li>
 <li><strong>Prompt preamble plus <code>ProposedActions</code> (soft).</strong> The prompt gains a
@@ -2573,12 +2574,10 @@ pattern already used for <code>IncidentTriage.Engine</code> and
 label <code>osmia.io/shadow: "true"</code>, and a new Prometheus counter
 <code>osmia_shadow_task_runs_total</code> (labelled by use case and outcome) give
 operators a way to find and count shadow runs distinctly from real ones.</p>
-<p><strong>Feedback loop, v1 scope.</strong> For the first version, feedback from shadow
-runs is a structured post to a dedicated shadow-feedback channel (what the
-agent proposed, whether it succeeded, cost, duration), for a human to read
-and compare against expectations. Automated comparison against a golden
-set, or promotion of a shadow use case to live status, is out of scope for
-v1 and is not designed here.</p>
+<p><strong>Feedback loop, v1 scope.</strong> Operators can inspect the TaskRun result and
+controller logs to compare shadow runs against expectations. Automated
+comparison against a golden set, or promotion of a shadow use case to live
+status, is out of scope for v1.</p>
 <h2 id="8-migration-and-sequencing">8. Migration and sequencing<a class="headerlink" href="#8-migration-and-sequencing" title="Permanent link">&para;</a></h2>
 <p>The downstream ArgoCD deployment tracks <code>main</code> continuously (see project
 memory: the <code>0.0.0-edge</code> Helm chart is republished on every push to <code>main</code>

@@ -2409,6 +2409,7 @@
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="nt">max_concurrent_tournaments</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">  </span><span class="c1"># cap on parallel tournaments cluster-wide</span>
 </code></pre></div>
 <p>The <code>default_candidates</code> value sets how many engines are launched. Osmia selects engines from the configured fallback chain in order, so with <code>default: claude-code</code> and <code>fallback_engines: [codex, aider]</code>, a 2-candidate tournament runs Claude Code and Codex.</p>
+<p>When competitive execution is enabled, an explicit <code>judge_engine</code> must name a configured prompt engine with a readable decision stream. Currently, only <code>claude-code</code> meets both requirements. Change any other explicit judge to <code>claude-code</code> before upgrading to avoid a startup error.</p>
 <p>To specify engines explicitly for a tournament, use <code>candidate_engines</code> per task label (see <a href="#per-task-engine-override">Per-task engine override</a>).</p>
 <h3 id="tournament-lifecycle">Tournament lifecycle<a class="headerlink" href="#tournament-lifecycle" title="Permanent link">&para;</a></h3>
 <pre class="mermaid"><code>graph LR
@@ -2421,7 +2422,7 @@
 <ol>
 <li>Competing: all candidate engines run simultaneously in isolated worktrees. The controller watches each candidate's PRM scores as they stream in.</li>
 <li>Early termination: if any candidate's PRM score exceeds <code>early_termination_threshold</code> (default 0.6), remaining candidates are cancelled immediately and that candidate wins. This avoids paying for redundant runs when one engine is clearly ahead.</li>
-<li>Judging: once all candidates have finished (or been eliminated), the judge engine receives a structured prompt with each candidate's diff, summary, cost, duration, and PRM scores. It responds with a <code>winner_index</code> and reasoning.</li>
+<li>Judging: once all candidates have finished (or been eliminated), the judge engine receives a structured prompt with each candidate's diff, summary, cost, duration, and PRM scores. It responds with a <code>winner_index</code> and reasoning. A failed judge run or a missing or invalid winner index cancels the tournament and marks the ticket as failed.</li>
 <li>Winner selected: the winning candidate's changes are used to open the pull request. Losing candidates' worktrees are discarded.</li>
 </ol>
 <h3 id="judging-rubric">Judging rubric<a class="headerlink" href="#judging-rubric" title="Permanent link">&para;</a></h3>

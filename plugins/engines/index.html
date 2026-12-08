@@ -1761,6 +1761,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#command_3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3032,6 +3043,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#command_3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Command
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3129,7 +3151,7 @@
 <p>For a plain-language comparison and decision tree, see <a href="../../concepts/engines/">Engines explained</a>. This page covers the detailed technical reference.</p>
 </div>
 <h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<p>Execution engines wrap AI coding tools (Claude Code, OpenAI Codex, Aider and others) and produce engine-agnostic <code>ExecutionSpec</code> structs that the JobBuilder translates into Kubernetes Jobs. Because the spec is separate from the Job, you can test engines without a cluster, run several AI tools from one controller, and add non-Kubernetes runtimes later.</p>
+<p>Execution engines wrap tools such as Claude Code, OpenAI Codex or an installation-configured command. They produce <code>ExecutionSpec</code> structs that the JobBuilder translates into Kubernetes Jobs.</p>
 <h2 id="interface-summary">Interface summary<a class="headerlink" href="#interface-summary" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -3217,7 +3239,7 @@
 </table>
 <p>On first attempts, the controller does not set either field. When session persistence is enabled, the engine itself derives a deterministic session ID from <code>TaskRunID</code> and launches Claude Code with <code>--session-id &lt;id&gt;</code>. On subsequent retries the controller passes the known session ID via <code>SessionID</code>, and the engine switches to <code>--resume &lt;id&gt;</code> to continue the prior conversation.</p>
 <h4 id="execution-modes">Execution modes<a class="headerlink" href="#execution-modes" title="Permanent link">&para;</a></h4>
-<p><code>Task.ExecutionMode</code> says how the agent treats the repository. Every built-in engine reads it through <code>Task.ResolveExecutionMode()</code>, which also rejects a task that does not fit its mode (an unknown mode, a missing <code>RepoURL</code>, or a <code>CheckoutRef</code> that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as <code>deadbeef</code>, must be given as a full ref: <code>refs/heads/deadbeef</code>. The same applies to a branch starting with <code>+</code>, which git would otherwise read as a refspec force marker: <code>refs/heads/+feature</code>.</p>
+<p><code>Task.ExecutionMode</code> says how the agent treats the repository. The prompt-driven engines read it through <code>Task.ResolveExecutionMode()</code>, which also rejects a task that does not fit its mode (an unknown mode, a missing <code>RepoURL</code>, or a <code>CheckoutRef</code> that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as <code>deadbeef</code>, must be given as a full ref: <code>refs/heads/deadbeef</code>. The same applies to a branch starting with <code>+</code>, which git would otherwise read as a refspec force marker: <code>refs/heads/+feature</code>.</p>
 <table>
 <thead>
 <tr>
@@ -3244,11 +3266,12 @@
 </tr>
 </tbody>
 </table>
-<p>Leaving <code>ExecutionMode</code> empty keeps the prompts and specs every engine produced before modes existed. An explicitly set mode is passed to the agent container as <code>OSMIA_EXECUTION_MODE</code>, after the engine configuration's own environment so it cannot be overridden.</p>
+<p>Leaving <code>ExecutionMode</code> empty keeps the prompts and specs the prompt-driven engines produced before modes existed. These engines pass an explicitly set mode to the agent container as <code>OSMIA_EXECUTION_MODE</code>, after the engine configuration's own environment so it cannot be overridden.</p>
 <p>How each engine enforces <code>read_only</code>:</p>
 <ul>
-<li><strong>All engines</strong>: the prompt's instructions are replaced by the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.</li>
+<li><strong>Prompt-driven engines</strong> use the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.</li>
 <li><strong>Claude Code</strong>: the job spec also denies <code>git push</code>, <code>git commit</code>, <code>git checkout -b</code>/<code>-B</code>, <code>git switch -c</code>/<code>-C</code>/<code>--create</code>/<code>--force-create</code>, <code>glab mr create</code> and <code>gh pr create</code> through <code>--disallowedTools</code>, after any configured <code>tool_blacklist</code>. These rules match by command prefix, so they stop the usual spellings rather than every one.</li>
+<li><strong>Command</strong> rejects <code>read_only</code> tasks before creating a job.</li>
 </ul>
 <p>The agent still clones with whatever SCM token the deployment injects. For a guarantee that does not depend on the agent, give <code>read_only</code> work a token with read-only scope.</p>
 <h3 id="engineconfig">EngineConfig<a class="headerlink" href="#engineconfig" title="Permanent link">&para;</a></h3>
@@ -3521,6 +3544,11 @@ memory requests and limits for agent pods cannot be configured yet.</p>
 <td><code>OSMIA_TASK_ID</code></td>
 <td>Controller</td>
 <td>Unique task identifier</td>
+</tr>
+<tr>
+<td><code>OSMIA_TASK_RUN_ID</code></td>
+<td>Controller</td>
+<td>Task run identifier, shared across its retries</td>
 </tr>
 <tr>
 <td><code>OSMIA_TICKET_ID</code></td>
@@ -4218,6 +4246,11 @@ memory requests and limits for agent pods cannot be configured yet.</p>
 <td>Unique task identifier</td>
 </tr>
 <tr>
+<td><code>OSMIA_TASK_RUN_ID</code></td>
+<td>Controller</td>
+<td>Task run identifier, shared across its retries</td>
+</tr>
+<tr>
 <td><code>OSMIA_TICKET_ID</code></td>
 <td>Controller</td>
 <td>Source ticket identifier</td>
@@ -4460,6 +4493,10 @@ memory requests and limits for agent pods cannot be configured yet.</p>
 <p>When <code>mcp_enabled: true</code> is set in the engine configuration, the <code>--mcp</code> flag is appended to the Cline command, which turns on Model Context Protocol integration for tool use.</p>
 <h4 id="guard-rails-prompt-embedded_3">Guard rails (prompt-embedded)<a class="headerlink" href="#guard-rails-prompt-embedded_3" title="Permanent link">&para;</a></h4>
 <p>Cline does not support a hooks system. Guard rails are appended directly to the task prompt.</p>
+<h3 id="command_3">Command<a class="headerlink" href="#command_3" title="Permanent link">&para;</a></h3>
+<p>The <code>command</code> engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with <a href="../../getting-started/configuration/#command-engine"><code>engines.command</code></a> and select it with the <code>osmia:engine:command</code> ticket label or as the configured default. Review follow-ups and tournament judging require a prompt-driven engine.</p>
+<p>The tool writes NDJSON to stdout, ending with a result such as <code>{"type":"result","success":true,"summary":"Checks passed"}</code>. The boolean <code>success</code> and string <code>summary</code> are required. Include <code>branch_name</code> or <code>merge_request_url</code> when available. Use stdout for diagnostics too, so the tool writes them in order. Print the result line, then exit without writing anything else to stdout or stderr. Kubernetes combines both streams in the pod logs Osmia reads. A line after the result makes the run fail without an automatic relaunch. <a href="https://kubernetes.io/docs/concepts/cluster-administration/logging/">Kubernetes logging</a>.</p>
+<p>A clean exit requires a valid final result to succeed. A result with <code>success: false</code> reports the summary as the failure reason. If the running log stream misses the result, Osmia reads the completed pod's logs again. If those logs remain unreadable, the TaskRun fails without relaunching the tool.</p>
 <h2 id="engine-selection">Engine selection<a class="headerlink" href="#engine-selection" title="Permanent link">&para;</a></h2>
 <p>The controller selects engines in this order:</p>
 <ol>
@@ -4590,44 +4627,40 @@ memory requests and limits for agent pods cannot be configured yet.</p>
 <a id="__codelineno-33-39" name="__codelineno-33-39" href="#__codelineno-33-39"></a><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">engine</span><span class="p">.</span><span class="nx">ExecutionSpec</span><span class="p">{</span>
 <a id="__codelineno-33-40" name="__codelineno-33-40" href="#__codelineno-33-40"></a><span class="w">        </span><span class="nx">Image</span><span class="p">:</span><span class="w">   </span><span class="nx">image</span><span class="p">,</span>
 <a id="__codelineno-33-41" name="__codelineno-33-41" href="#__codelineno-33-41"></a><span class="w">        </span><span class="nx">Command</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="kt">string</span><span class="p">{</span><span class="s">"my-cli"</span><span class="p">,</span><span class="w"> </span><span class="s">"--prompt"</span><span class="p">,</span><span class="w"> </span><span class="nx">prompt</span><span class="p">},</span>
-<a id="__codelineno-33-42" name="__codelineno-33-42" href="#__codelineno-33-42"></a><span class="w">        </span><span class="nx">Env</span><span class="p">:</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kt">string</span><span class="p">]</span><span class="kt">string</span><span class="p">{</span>
-<a id="__codelineno-33-43" name="__codelineno-33-43" href="#__codelineno-33-43"></a><span class="w">            </span><span class="s">"OSMIA_TASK_ID"</span><span class="p">:</span><span class="w">   </span><span class="nx">task</span><span class="p">.</span><span class="nx">ID</span><span class="p">,</span>
-<a id="__codelineno-33-44" name="__codelineno-33-44" href="#__codelineno-33-44"></a><span class="w">            </span><span class="s">"OSMIA_TICKET_ID"</span><span class="p">:</span><span class="w"> </span><span class="nx">task</span><span class="p">.</span><span class="nx">TicketID</span><span class="p">,</span>
-<a id="__codelineno-33-45" name="__codelineno-33-45" href="#__codelineno-33-45"></a><span class="w">            </span><span class="s">"OSMIA_REPO_URL"</span><span class="p">:</span><span class="w">  </span><span class="nx">task</span><span class="p">.</span><span class="nx">RepoURL</span><span class="p">,</span>
-<a id="__codelineno-33-46" name="__codelineno-33-46" href="#__codelineno-33-46"></a><span class="w">        </span><span class="p">},</span>
-<a id="__codelineno-33-47" name="__codelineno-33-47" href="#__codelineno-33-47"></a><span class="w">        </span><span class="nx">SecretEnv</span><span class="p">:</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kt">string</span><span class="p">]</span><span class="kt">string</span><span class="p">{</span>
-<a id="__codelineno-33-48" name="__codelineno-33-48" href="#__codelineno-33-48"></a><span class="w">            </span><span class="s">"MY_API_KEY"</span><span class="p">:</span><span class="w"> </span><span class="s">"my-api-key-secret"</span><span class="p">,</span>
+<a id="__codelineno-33-42" name="__codelineno-33-42" href="#__codelineno-33-42"></a><span class="w">        </span><span class="nx">Env</span><span class="p">:</span><span class="w">     </span><span class="nx">task</span><span class="p">.</span><span class="nx">Environment</span><span class="p">(),</span>
+<a id="__codelineno-33-43" name="__codelineno-33-43" href="#__codelineno-33-43"></a><span class="w">        </span><span class="nx">SecretEnv</span><span class="p">:</span><span class="w"> </span><span class="kt">map</span><span class="p">[</span><span class="kt">string</span><span class="p">]</span><span class="kt">string</span><span class="p">{</span>
+<a id="__codelineno-33-44" name="__codelineno-33-44" href="#__codelineno-33-44"></a><span class="w">            </span><span class="s">"MY_API_KEY"</span><span class="p">:</span><span class="w"> </span><span class="s">"my-api-key-secret"</span><span class="p">,</span>
+<a id="__codelineno-33-45" name="__codelineno-33-45" href="#__codelineno-33-45"></a><span class="w">        </span><span class="p">},</span>
+<a id="__codelineno-33-46" name="__codelineno-33-46" href="#__codelineno-33-46"></a><span class="w">        </span><span class="nx">Volumes</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="nx">engine</span><span class="p">.</span><span class="nx">VolumeMount</span><span class="p">{</span>
+<a id="__codelineno-33-47" name="__codelineno-33-47" href="#__codelineno-33-47"></a><span class="w">            </span><span class="p">{</span><span class="nx">Name</span><span class="p">:</span><span class="w"> </span><span class="s">"workspace"</span><span class="p">,</span><span class="w"> </span><span class="nx">MountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/workspace"</span><span class="p">},</span>
+<a id="__codelineno-33-48" name="__codelineno-33-48" href="#__codelineno-33-48"></a><span class="w">            </span><span class="p">{</span><span class="nx">Name</span><span class="p">:</span><span class="w"> </span><span class="s">"config"</span><span class="p">,</span><span class="w"> </span><span class="nx">MountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/config"</span><span class="p">,</span><span class="w"> </span><span class="nx">ReadOnly</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">},</span>
 <a id="__codelineno-33-49" name="__codelineno-33-49" href="#__codelineno-33-49"></a><span class="w">        </span><span class="p">},</span>
-<a id="__codelineno-33-50" name="__codelineno-33-50" href="#__codelineno-33-50"></a><span class="w">        </span><span class="nx">Volumes</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="nx">engine</span><span class="p">.</span><span class="nx">VolumeMount</span><span class="p">{</span>
-<a id="__codelineno-33-51" name="__codelineno-33-51" href="#__codelineno-33-51"></a><span class="w">            </span><span class="p">{</span><span class="nx">Name</span><span class="p">:</span><span class="w"> </span><span class="s">"workspace"</span><span class="p">,</span><span class="w"> </span><span class="nx">MountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/workspace"</span><span class="p">},</span>
-<a id="__codelineno-33-52" name="__codelineno-33-52" href="#__codelineno-33-52"></a><span class="w">            </span><span class="p">{</span><span class="nx">Name</span><span class="p">:</span><span class="w"> </span><span class="s">"config"</span><span class="p">,</span><span class="w"> </span><span class="nx">MountPath</span><span class="p">:</span><span class="w"> </span><span class="s">"/config"</span><span class="p">,</span><span class="w"> </span><span class="nx">ReadOnly</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="p">},</span>
-<a id="__codelineno-33-53" name="__codelineno-33-53" href="#__codelineno-33-53"></a><span class="w">        </span><span class="p">},</span>
-<a id="__codelineno-33-54" name="__codelineno-33-54" href="#__codelineno-33-54"></a><span class="w">        </span><span class="nx">ActiveDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="nx">config</span><span class="p">.</span><span class="nx">TimeoutSeconds</span><span class="p">,</span>
-<a id="__codelineno-33-55" name="__codelineno-33-55" href="#__codelineno-33-55"></a><span class="w">    </span><span class="p">},</span><span class="w"> </span><span class="kc">nil</span>
-<a id="__codelineno-33-56" name="__codelineno-33-56" href="#__codelineno-33-56"></a><span class="p">}</span>
-<a id="__codelineno-33-57" name="__codelineno-33-57" href="#__codelineno-33-57"></a>
-<a id="__codelineno-33-58" name="__codelineno-33-58" href="#__codelineno-33-58"></a><span class="kd">func</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="w"> </span><span class="o">*</span><span class="nx">MyEngine</span><span class="p">)</span><span class="w"> </span><span class="nx">BuildPrompt</span><span class="p">(</span><span class="nx">task</span><span class="w"> </span><span class="nx">engine</span><span class="p">.</span><span class="nx">Task</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="kt">string</span><span class="p">,</span><span class="w"> </span><span class="kt">error</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-33-59" name="__codelineno-33-59" href="#__codelineno-33-59"></a><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">task</span><span class="p">.</span><span class="nx">Title</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="s">""</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-33-60" name="__codelineno-33-60" href="#__codelineno-33-60"></a><span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="s">""</span><span class="p">,</span><span class="w"> </span><span class="nx">fmt</span><span class="p">.</span><span class="nx">Errorf</span><span class="p">(</span><span class="s">"task title must not be empty"</span><span class="p">)</span>
-<a id="__codelineno-33-61" name="__codelineno-33-61" href="#__codelineno-33-61"></a><span class="w">    </span><span class="p">}</span>
-<a id="__codelineno-33-62" name="__codelineno-33-62" href="#__codelineno-33-62"></a>
-<a id="__codelineno-33-63" name="__codelineno-33-63" href="#__codelineno-33-63"></a><span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">b</span><span class="w"> </span><span class="nx">strings</span><span class="p">.</span><span class="nx">Builder</span>
-<a id="__codelineno-33-64" name="__codelineno-33-64" href="#__codelineno-33-64"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"# Task: "</span><span class="p">)</span>
-<a id="__codelineno-33-65" name="__codelineno-33-65" href="#__codelineno-33-65"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="nx">task</span><span class="p">.</span><span class="nx">Title</span><span class="p">)</span>
-<a id="__codelineno-33-66" name="__codelineno-33-66" href="#__codelineno-33-66"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"\n\n"</span><span class="p">)</span>
-<a id="__codelineno-33-67" name="__codelineno-33-67" href="#__codelineno-33-67"></a>
-<a id="__codelineno-33-68" name="__codelineno-33-68" href="#__codelineno-33-68"></a><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">task</span><span class="p">.</span><span class="nx">Description</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="s">""</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-33-69" name="__codelineno-33-69" href="#__codelineno-33-69"></a><span class="w">        </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"## Description\n\n"</span><span class="p">)</span>
-<a id="__codelineno-33-70" name="__codelineno-33-70" href="#__codelineno-33-70"></a><span class="w">        </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="nx">task</span><span class="p">.</span><span class="nx">Description</span><span class="p">)</span>
-<a id="__codelineno-33-71" name="__codelineno-33-71" href="#__codelineno-33-71"></a><span class="w">        </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"\n\n"</span><span class="p">)</span>
-<a id="__codelineno-33-72" name="__codelineno-33-72" href="#__codelineno-33-72"></a><span class="w">    </span><span class="p">}</span>
+<a id="__codelineno-33-50" name="__codelineno-33-50" href="#__codelineno-33-50"></a><span class="w">        </span><span class="nx">ActiveDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="nx">config</span><span class="p">.</span><span class="nx">TimeoutSeconds</span><span class="p">,</span>
+<a id="__codelineno-33-51" name="__codelineno-33-51" href="#__codelineno-33-51"></a><span class="w">    </span><span class="p">},</span><span class="w"> </span><span class="kc">nil</span>
+<a id="__codelineno-33-52" name="__codelineno-33-52" href="#__codelineno-33-52"></a><span class="p">}</span>
+<a id="__codelineno-33-53" name="__codelineno-33-53" href="#__codelineno-33-53"></a>
+<a id="__codelineno-33-54" name="__codelineno-33-54" href="#__codelineno-33-54"></a><span class="kd">func</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="w"> </span><span class="o">*</span><span class="nx">MyEngine</span><span class="p">)</span><span class="w"> </span><span class="nx">BuildPrompt</span><span class="p">(</span><span class="nx">task</span><span class="w"> </span><span class="nx">engine</span><span class="p">.</span><span class="nx">Task</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="kt">string</span><span class="p">,</span><span class="w"> </span><span class="kt">error</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-33-55" name="__codelineno-33-55" href="#__codelineno-33-55"></a><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">task</span><span class="p">.</span><span class="nx">Title</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="s">""</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-33-56" name="__codelineno-33-56" href="#__codelineno-33-56"></a><span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="s">""</span><span class="p">,</span><span class="w"> </span><span class="nx">fmt</span><span class="p">.</span><span class="nx">Errorf</span><span class="p">(</span><span class="s">"task title must not be empty"</span><span class="p">)</span>
+<a id="__codelineno-33-57" name="__codelineno-33-57" href="#__codelineno-33-57"></a><span class="w">    </span><span class="p">}</span>
+<a id="__codelineno-33-58" name="__codelineno-33-58" href="#__codelineno-33-58"></a>
+<a id="__codelineno-33-59" name="__codelineno-33-59" href="#__codelineno-33-59"></a><span class="w">    </span><span class="kd">var</span><span class="w"> </span><span class="nx">b</span><span class="w"> </span><span class="nx">strings</span><span class="p">.</span><span class="nx">Builder</span>
+<a id="__codelineno-33-60" name="__codelineno-33-60" href="#__codelineno-33-60"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"# Task: "</span><span class="p">)</span>
+<a id="__codelineno-33-61" name="__codelineno-33-61" href="#__codelineno-33-61"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="nx">task</span><span class="p">.</span><span class="nx">Title</span><span class="p">)</span>
+<a id="__codelineno-33-62" name="__codelineno-33-62" href="#__codelineno-33-62"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"\n\n"</span><span class="p">)</span>
+<a id="__codelineno-33-63" name="__codelineno-33-63" href="#__codelineno-33-63"></a>
+<a id="__codelineno-33-64" name="__codelineno-33-64" href="#__codelineno-33-64"></a><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="nx">task</span><span class="p">.</span><span class="nx">Description</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="s">""</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-33-65" name="__codelineno-33-65" href="#__codelineno-33-65"></a><span class="w">        </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"## Description\n\n"</span><span class="p">)</span>
+<a id="__codelineno-33-66" name="__codelineno-33-66" href="#__codelineno-33-66"></a><span class="w">        </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="nx">task</span><span class="p">.</span><span class="nx">Description</span><span class="p">)</span>
+<a id="__codelineno-33-67" name="__codelineno-33-67" href="#__codelineno-33-67"></a><span class="w">        </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"\n\n"</span><span class="p">)</span>
+<a id="__codelineno-33-68" name="__codelineno-33-68" href="#__codelineno-33-68"></a><span class="w">    </span><span class="p">}</span>
+<a id="__codelineno-33-69" name="__codelineno-33-69" href="#__codelineno-33-69"></a>
+<a id="__codelineno-33-70" name="__codelineno-33-70" href="#__codelineno-33-70"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"## Instructions\n\n"</span><span class="p">)</span>
+<a id="__codelineno-33-71" name="__codelineno-33-71" href="#__codelineno-33-71"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"Complete the task above. Work in /workspace.\n"</span><span class="p">)</span>
+<a id="__codelineno-33-72" name="__codelineno-33-72" href="#__codelineno-33-72"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"Write result.json to /workspace/result.json when finished.\n"</span><span class="p">)</span>
 <a id="__codelineno-33-73" name="__codelineno-33-73" href="#__codelineno-33-73"></a>
-<a id="__codelineno-33-74" name="__codelineno-33-74" href="#__codelineno-33-74"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"## Instructions\n\n"</span><span class="p">)</span>
-<a id="__codelineno-33-75" name="__codelineno-33-75" href="#__codelineno-33-75"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"Complete the task above. Work in /workspace.\n"</span><span class="p">)</span>
-<a id="__codelineno-33-76" name="__codelineno-33-76" href="#__codelineno-33-76"></a><span class="w">    </span><span class="nx">b</span><span class="p">.</span><span class="nx">WriteString</span><span class="p">(</span><span class="s">"Write result.json to /workspace/result.json when finished.\n"</span><span class="p">)</span>
-<a id="__codelineno-33-77" name="__codelineno-33-77" href="#__codelineno-33-77"></a>
-<a id="__codelineno-33-78" name="__codelineno-33-78" href="#__codelineno-33-78"></a><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">b</span><span class="p">.</span><span class="nx">String</span><span class="p">(),</span><span class="w"> </span><span class="kc">nil</span>
-<a id="__codelineno-33-79" name="__codelineno-33-79" href="#__codelineno-33-79"></a><span class="p">}</span>
+<a id="__codelineno-33-74" name="__codelineno-33-74" href="#__codelineno-33-74"></a><span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">b</span><span class="p">.</span><span class="nx">String</span><span class="p">(),</span><span class="w"> </span><span class="kc">nil</span>
+<a id="__codelineno-33-75" name="__codelineno-33-75" href="#__codelineno-33-75"></a><span class="p">}</span>
 </code></pre></div>
 <p>Register the engine with the controller at startup:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="nx">reconciler</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">controller</span><span class="p">.</span><span class="nx">NewReconciler</span><span class="p">(</span><span class="nx">cfg</span><span class="p">,</span><span class="w"> </span><span class="nx">logger</span><span class="p">,</span>

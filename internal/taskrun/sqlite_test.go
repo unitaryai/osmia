@@ -3,6 +3,7 @@ package taskrun
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -128,6 +129,18 @@ func TestNewSQLiteStore_Construction(t *testing.T) {
 			assert.Empty(t, list)
 		})
 	}
+}
+
+func TestSQLiteStoreRetainsBusyTimeoutAfterConnectionReplacement(t *testing.T) {
+	ctx := t.Context()
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	conn, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	require.ErrorIs(t, conn.Raw(func(any) error { return driver.ErrBadConn }), driver.ErrBadConn)
+
+	var timeout int
+	require.NoError(t, store.db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout))
+	assert.Equal(t, 5000, timeout)
 }
 
 func TestSQLiteStore_RoundTripFidelity(t *testing.T) {

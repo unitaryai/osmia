@@ -2390,10 +2390,10 @@
 <p>This requires a mounted, writable path. The Helm chart's <code>persistence.enabled: true</code> mounts a PVC at <code>/data</code> for this purpose (see <code>charts/osmia/values.yaml</code>).</p>
 <p>On startup the controller reads the store back for two things:</p>
 <ul>
-<li><strong>Running jobs.</strong> Every <code>Running</code> TaskRun whose Kubernetes Job still exists is tracked again. The controller re-reads the agent's log from the start, so the result, including the merge request URL, is collected and the ticket completed as if there had been no restart. A <code>Running</code> TaskRun whose Job no longer exists is left unchanged. Tournament runs are not restored, because tournament progress is held in memory.</li>
+<li><strong>Running jobs.</strong> Osmia recovers the latest run per idempotency key. A Job that still exists is tracked again even if its story was deleted. The controller re-reads the agent's log from the start to collect the result. If the Job is missing, Osmia fails the run, logs its ID and reports the failure on the associated ticket where applicable. Superseded rows stay in history and do not take admission slots. Surviving tournament Jobs still use capacity until they finish, because tournament progress is held in memory.</li>
 <li><strong>Watched PRs and MRs</strong> (see <a href="../../getting-started/configuration/#review-response">Review response</a>).</li>
 </ul>
-<p>TaskRuns waiting for an approval, and queued or retrying runs that had not started a Job, are not restored yet. With the in-memory store there is nothing to read back, so a restart forgets every in-flight TaskRun. See <a href="../../adr/0001-taskrun-store-sqlite-not-crd/">ADR 0001</a> for the reasoning behind choosing SQLite over a <code>TaskRun</code> CRD.</p>
+<p>Osmia can reclaim pending approvals when capacity is available. An unconfirmed Job create holds its claim during the settle window so that recovery can adopt a Job whose create response was lost. With the in-memory store a restart forgets every in-flight TaskRun. See <a href="../../adr/0001-taskrun-store-sqlite-not-crd/">ADR 0001</a> for the reasoning behind choosing SQLite over a <code>TaskRun</code> CRD.</p>
 <h2 id="real-time-monitoring">Real-time monitoring<a class="headerlink" href="#real-time-monitoring" title="Permanent link">&para;</a></h2>
 <p>While a TaskRun is in the Running state, two monitoring systems run in parallel:</p>
 <ul>

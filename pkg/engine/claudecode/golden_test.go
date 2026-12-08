@@ -86,6 +86,21 @@ func incidentShapedTask() engine.Task {
 	}
 }
 
+// readOnlyReviewTask returns a task shaped like a merge request review: the
+// agent checks out the merge request's head read-only and never branches,
+// pushes, or opens a merge request.
+func readOnlyReviewTask() engine.Task {
+	return engine.Task{
+		ID:            "task-review-1",
+		TicketID:      "MR-12",
+		Title:         "Review merge request !12",
+		Description:   "Review the change for correctness bugs.",
+		RepoURL:       "https://gitlab.com/org/repo",
+		ExecutionMode: engine.ModeReadOnly,
+		CheckoutRef:   "refs/merge-requests/12/head",
+	}
+}
+
 // specSnapshot is a stable, JSON-serialisable projection of the parts of an
 // ExecutionSpec these golden tests pin: command args, env names+values,
 // volume mounts, and secret refs. ResourceRequests/Limits and
@@ -167,6 +182,11 @@ func TestGoldenBuildExecutionSpec(t *testing.T) {
 			},
 			goldenName: "execspec_incident_shaped.golden",
 		},
+		{
+			name:       "read-only review",
+			task:       readOnlyReviewTask(),
+			goldenName: "execspec_read_only_review.golden",
+		},
 	}
 
 	for _, tt := range tests {
@@ -193,6 +213,7 @@ func TestGoldenBuildPrompt(t *testing.T) {
 		{"session resume", sessionResumeTask(), "prompt_session_resume.golden"},
 		{"prior merge request", priorMergeRequestTask(), "prompt_prior_merge_request.golden"},
 		{"prior branch continuation", priorBranchTask(), "prompt_prior_branch.golden"},
+		{"read-only review", readOnlyReviewTask(), "prompt_read_only_review.golden"},
 	}
 
 	for _, tt := range tests {

@@ -198,21 +198,25 @@ func (r *Reader) ReadPodLogs(
 	return r.ReadStream(ctx, stream, eventCh)
 }
 
-// ReadCompletedResult rereads a completed container's logs without following them.
+// ReadCompletedResult returns the result and latest cost from a completed container's logs.
 // A nil result with no error means the logs were read but contained no valid result.
 func (r *Reader) ReadCompletedResult(
 	ctx context.Context, client kubernetes.Interface, namespace, podName, containerName string,
-) (*ResultEvent, error) {
+) (*ResultEvent, CostEvent, error) {
 	stream, err := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{Container: containerName}).Stream(ctx)
 	if err != nil {
-		return nil, err
+		return nil, CostEvent{}, err
 	}
 	var result *ResultEvent
+	var cost CostEvent
 	err = r.readStream(ctx, stream, func(event *StreamEvent) error {
-		if parsed, ok := event.Parsed.(*ResultEvent); ok {
+		switch parsed := event.Parsed.(type) {
+		case *ResultEvent:
 			result = parsed
+		case *CostEvent:
+			cost = *parsed
 		}
 		return nil
 	})
-	return result, err
+	return result, cost, err
 }

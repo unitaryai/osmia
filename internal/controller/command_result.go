@@ -26,7 +26,8 @@ const (
 
 var errCommandPodUnknown = errors.New("command outcome unknown: no unique terminal pod")
 
-type commandStreamResult struct {
+// A commandStreamState records evidence of invocation, with a result if read.
+type commandStreamState struct {
 	podUID types.UID
 	result *engine.TaskResult
 }
@@ -113,7 +114,7 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 	if pod == nil {
 		r.cancelStreamReader(tr.ID)
 		r.mu.RLock()
-		observedStart := r.podNames[tr.ID] != "" || r.commandResults[tr.ID].result != nil
+		_, observedStart := r.commandStreams[tr.ID]
 		r.mu.RUnlock()
 		if observedStart {
 			return commandOutcome{}, fmt.Errorf("%w: the log reader previously found a started container", errCommandPodUnknown)
@@ -123,7 +124,7 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 
 	r.drainStreamReader(ctx, tr.ID)
 	r.mu.RLock()
-	cached := r.commandResults[tr.ID]
+	cached := r.commandStreams[tr.ID]
 	r.mu.RUnlock()
 	outcome := commandOutcome{podUID: string(pod.UID)}
 	if terminated := terminatedCommandContainer(pod); terminated != nil {
@@ -134,15 +135,15 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 			outcome.finishedAt = &terminated.FinishedAt.Time
 		}
 	}
-	if cached.podUID == pod.UID {
+	if cached.result != nil && cached.podUID == pod.UID {
 		outcome.result = cached.result
 		return outcome, nil
 	}
-	event, err := reader.ReadCompletedResult(ctx, r.k8sClient, r.namespace, pod.Name, "agent")
+	event, cost, err := reader.ReadCompletedResult(ctx, r.k8sClient, r.namespace, pod.Name, "agent")
 	if err != nil || event == nil {
 		return commandOutcome{}, err
 	}
-	outcome.result = taskResultFromEvent(event, agentstream.CostEvent{})
+	outcome.result = taskResultFromEvent(event, cost)
 	return outcome, nil
 }
 

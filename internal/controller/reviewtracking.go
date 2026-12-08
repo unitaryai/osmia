@@ -25,7 +25,7 @@ const reviewRestoreWindow = 30 * 24 * time.Hour
 // exactly what a controller restart during a running job produces: that job's
 // PR was then never watched.
 func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
-	if r.reviewPoller == nil || prURL == "" {
+	if r.reviewPoller == nil || prURL == "" || !r.hasTicketLifecycle(tr) {
 		return
 	}
 	if r.config.ReviewResponse.Enabled {
@@ -36,9 +36,7 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 func (r *Reconciler) registerReviewComments(tr *taskrun.TaskRun, prURL string) {
 	title, description, repoURL := tr.TicketTitle, tr.TicketDescription, tr.RepoURL
 
-	r.mu.RLock()
-	cached, ok := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
+	cached, ok := r.cachedTicketForRun(tr)
 	if ok {
 		title, description, repoURL = cached.Title, cached.Description, cached.RepoURL
 	}
@@ -71,9 +69,18 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 	}
 
 	if r.config.ReviewResponse.Enabled {
-		for _, pr := range reviewTrackingFromTaskRuns(runs, time.Now()) {
+		// A run without a ticket may report a PR, but must not trigger follow-up.
+		watched := make([]*taskrun.TaskRun, 0, len(runs))
+		for _, tr := range runs {
+			if r.hasTicketLifecycle(tr) {
+				watched = append(watched, tr)
+			}
+		}
+		restored := reviewTrackingFromTaskRuns(watched, time.Now())
+		for _, pr := range restored {
 			r.reviewPoller.Restore(pr)
 		}
+		r.logger.InfoContext(ctx, "restored review monitoring from persisted task runs", "prs", len(restored))
 	}
 
 	if r.config.MergeRelease.Enabled {

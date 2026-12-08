@@ -52,5 +52,15 @@
       ],
       extractVersionTemplate: "^v?(?<version>.+)$",
     },
+    {
+      // CI installs buf at a pinned version through an action input, marked
+      // the same way. Without this block the pin would drift unnoticed.
+      customType: "regex",
+      managerFilePatterns: ["/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/"],
+      matchStrings: [
+        '# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)\\n\\s+version: "(?<currentValue>[^"]+)"',
+      ],
+      extractVersionTemplate: "^v?(?<version>.+)$",
+    },
   ],
 }

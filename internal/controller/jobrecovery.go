@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -143,19 +144,22 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		snapshot := *tr
 		tr = &snapshot
 	}
-	r.taskRuns[tr.IdempotencyKey] = tr
+	r.trackRun(tr.IdempotencyKey, tr)
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
 		// cannot fall back to another engine if they fail.
 		r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	}
 
-	if _, cached := r.ticketCache[tr.TicketID]; !cached {
+	// Only a run that works on a ticket stands in for one in the ticket
+	// cache; any other run's TicketID is an ID of its own.
+	if _, cached := r.ticketCache[tr.TicketID]; !cached && r.hasTicketLifecycle(tr) {
 		r.ticketCache[tr.TicketID] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}
 	metrics.ActiveJobs.Inc()

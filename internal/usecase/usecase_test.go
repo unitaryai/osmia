@@ -17,22 +17,6 @@ func TestGates_ZeroValueIsGateFree(t *testing.T) {
 	assert.False(t, g.MemoryQuery)
 	assert.False(t, g.NotifyStart)
 	assert.False(t, g.RepoURLRequired)
+	assert.False(t, g.TicketLifecycle)
 	assert.False(t, g.Tournament)
-}
-
-func TestExecutionMode_Constants(t *testing.T) {
-	tests := []struct {
-		mode ExecutionMode
-		want string
-	}{
-		{mode: ModeClonePushMR, want: "clone_push_mr"},
-		{mode: ModeReadOnly, want: "read_only"},
-		{mode: ModeAPIRead, want: "api_read"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.want, func(t *testing.T) {
-			assert.Equal(t, tt.want, string(tt.mode))
-		})
-	}
 }

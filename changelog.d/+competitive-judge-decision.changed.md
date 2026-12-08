@@ -1,0 +1,1 @@
+When competitive execution is enabled, an explicit judge must use a configured prompt engine with a readable decision stream. Currently only Claude Code qualifies. A failed judge run or an invalid or missing winner index now fails judging without selecting a winner.

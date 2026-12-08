@@ -44,7 +44,7 @@ func TestTransition(t *testing.T) {
 		{name: "needs human to failed", from: StateNeedsHuman, to: StateFailed},
 		{name: "needs human to succeeded is invalid", from: StateNeedsHuman, to: StateSucceeded, wantErr: true},
 		{name: "queued to succeeded is invalid", from: StateQueued, to: StateSucceeded, wantErr: true},
-		{name: "queued to failed is invalid", from: StateQueued, to: StateFailed, wantErr: true},
+		{name: "queued to failed", from: StateQueued, to: StateFailed},
 		{name: "running to queued is invalid", from: StateRunning, to: StateQueued, wantErr: true},
 		{name: "succeeded has no transitions", from: StateSucceeded, to: StateRunning, wantErr: true},
 		{name: "timed out has no transitions", from: StateTimedOut, to: StateRunning, wantErr: true},
@@ -66,6 +66,16 @@ func TestTransition(t *testing.T) {
 			assert.Equal(t, tt.to, tr.State)
 		})
 	}
+}
+
+func TestTransition_PreMergeApprovalSucceeds(t *testing.T) {
+	tr := New("id-1", "idem-1", "ticket-1", "claude-code")
+	require.NoError(t, tr.Transition(StateRunning))
+	require.NoError(t, tr.Transition(StateNeedsHuman))
+	tr.ApprovalGateType = "pre_merge"
+
+	require.NoError(t, tr.Transition(StateSucceeded))
+	assert.Equal(t, StateSucceeded, tr.State)
 }
 
 func TestTransition_UpdatesTimestamp(t *testing.T) {

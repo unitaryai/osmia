@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/unitaryai/osmia/internal/agentstream/adapters"
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
@@ -224,11 +225,23 @@ func trimClaudeCodeModelSettings(cc *ClaudeCodeEngineConfig) {
 // It is called automatically by Load after unmarshalling.
 func (c *Config) Validate() error {
 	if cfg := c.Engines.Command; cfg != nil {
+		if err := validateCommandBackend(cfg, c.Execution.Backend); err != nil {
+			return err
+		}
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("engines.command: %w", err)
 		}
-		if err := validateCommandResources(cfg); err != nil {
+		if c.CompetitiveExecution.Enabled && cfg.UsesRepositorySecrets() {
+			return fmt.Errorf("competitive_execution cannot be enabled with per_repository secret references")
+		}
+		if err := validateCommandResources("engines.command", cfg.ResourceRequests, cfg.ResourceLimits); err != nil {
 			return err
+		}
+		for _, sidecar := range cfg.Sidecars {
+			prefix := fmt.Sprintf("engines.command.sidecars[%s]", sidecar.Name)
+			if err := validateCommandResources(prefix, sidecar.ResourceRequests, sidecar.ResourceLimits); err != nil {
+				return err
+			}
 		}
 	} else if c.Engines.Default == command.Name ||
 		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
@@ -240,6 +253,12 @@ func (c *Config) Validate() error {
 	// sign would be every agent Job failing to create.
 	if errs := apivalidation.ValidateAnnotations(c.Execution.PodAnnotations, field.NewPath("execution", "pod_annotations")); len(errs) > 0 {
 		return errs.ToAggregate()
+	}
+
+	if name := c.Execution.ServiceAccountName; name != "" {
+		if msgs := apivalidation.ValidateServiceAccountName(name, false); len(msgs) > 0 {
+			return field.Invalid(field.NewPath("execution", "service_account_name"), name, strings.Join(msgs, "; "))
+		}
 	}
 
 	if err := validateNonNegativeFloat("guardrails.max_job_duration_minutes", float64(c.GuardRails.MaxJobDurationMinutes)); err != nil {
@@ -351,6 +370,12 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	for i, author := range c.ReviewResponse.BotAuthors {
+		if strings.TrimSpace(author) == "" {
+			return fmt.Errorf("review_response.bot_authors[%d] must not be blank", i)
+		}
+	}
+
 	for i, pat := range c.ReviewResponse.IgnoreSummaryAuthors {
 		if strings.TrimSpace(pat) == "" {
 			return fmt.Errorf("review_response.ignore_summary_authors[%d] must not be blank", i)
@@ -381,9 +406,6 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
-	}
-	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
-		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
 	}
 	if c.MergeRelease.Enabled {
 		if c.Engines.Command == nil {
@@ -427,6 +449,16 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Shadow && c.Webhook.Enabled && c.Webhook.IncidentIO != nil {
+		return fmt.Errorf("shadow mode cannot be used with incident triage intake")
+	}
+	if c.Shadow && len(c.Notifications.Channels) > 0 {
+		return fmt.Errorf("shadow mode requires notifications.channels to be empty")
+	}
+	if c.Shadow && c.TaskRunStore.Backend != "sqlite" {
+		return fmt.Errorf("shadow mode requires taskrun_store.backend to be sqlite")
+	}
+
 	switch c.TaskRunStore.Backend {
 	case "", "memory", "sqlite":
 		// supported
@@ -461,19 +493,33 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateCommandResources(cfg *command.Config) error {
+func validateCommandBackend(cfg *command.Config, backend string) error {
+	if len(cfg.Sidecars) > 0 && backend != "" && backend != "job" {
+		return fmt.Errorf("engines.command.sidecars require execution.backend: job, got %q", backend)
+	}
+	if backend == "sandbox" {
+		for _, volume := range cfg.Volumes {
+			if volume.ConfigMapName != "" || volume.MountPath == "" {
+				return fmt.Errorf("execution.backend: sandbox requires mounted emptyDir command volumes")
+			}
+		}
+	}
+	return nil
+}
+
+func validateCommandResources(prefix string, requests, limits engine.Resources) error {
 	for _, setting := range []struct{ field, value string }{
-		{"resource_requests.cpu", cfg.ResourceRequests.CPU},
-		{"resource_requests.memory", cfg.ResourceRequests.Memory},
-		{"resource_limits.cpu", cfg.ResourceLimits.CPU},
-		{"resource_limits.memory", cfg.ResourceLimits.Memory},
+		{"resource_requests.cpu", requests.CPU},
+		{"resource_requests.memory", requests.Memory},
+		{"resource_limits.cpu", limits.CPU},
+		{"resource_limits.memory", limits.Memory},
 	} {
 		if setting.value == "" {
 			continue
 		}
 		quantity, err := resource.ParseQuantity(setting.value)
 		if err != nil || quantity.Sign() < 0 {
-			return fmt.Errorf("engines.command.%s must be a non-negative resource quantity", setting.field)
+			return fmt.Errorf("%s.%s must be a non-negative resource quantity", prefix, setting.field)
 		}
 	}
 	return nil

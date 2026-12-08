@@ -25,7 +25,7 @@ const reviewRestoreWindow = 30 * 24 * time.Hour
 // exactly what a controller restart during a running job produces: that job's
 // PR was then never watched.
 func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
-	if r.reviewPoller == nil || prURL == "" || !r.hasTicketLifecycle(tr) {
+	if r.config.Shadow || tr.Shadow || r.reviewPoller == nil || prURL == "" || !r.hasTicketLifecycle(tr) {
 		return
 	}
 	if r.config.ReviewResponse.Enabled {
@@ -56,7 +56,7 @@ func (r *Reconciler) registerReviewComments(tr *taskrun.TaskRun, prURL string) {
 // rebuilt from it. With the in-memory store this finds nothing, which is
 // correct: there is nothing to restore from.
 func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
-	if r.reviewPoller == nil || r.taskRunStore == nil {
+	if r.config.Shadow || r.reviewPoller == nil || r.taskRunStore == nil {
 		return true
 	}
 
@@ -68,8 +68,18 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 		return false
 	}
 
+	restoredAll := true
 	if r.config.ReviewResponse.Enabled {
-		// A run without a ticket may report a PR, but must not trigger follow-up.
+		for _, tr := range runs {
+			if !tr.Shadow && tr.State != taskrun.StateQueued {
+				r.queueReviewBudgetNotice(tr)
+			}
+		}
+
+		// Only a run with a ticket lifecycle is watched for review comments. A
+		// review task's run reports whatever its agent writes, which may name
+		// a PR, and following that PR up would act on the request ID as if it
+		// were a ticket.
 		watched := make([]*taskrun.TaskRun, 0, len(runs))
 		for _, tr := range runs {
 			if r.hasTicketLifecycle(tr) {
@@ -78,6 +88,13 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 		}
 		restored := reviewTrackingFromTaskRuns(watched, time.Now())
 		for _, pr := range restored {
+			ids, err := r.taskRunStore.DeclinedReviewComments(ctx, pr.PRURL)
+			if err != nil {
+				r.logger.WarnContext(ctx, "could not restore declined review comments", "pr_url", pr.PRURL, "error", err)
+				restoredAll = false
+				continue
+			}
+			pr.ProcessedIDs = append(pr.ProcessedIDs, ids...)
 			r.reviewPoller.Restore(pr)
 		}
 		r.logger.InfoContext(ctx, "restored review monitoring from persisted task runs", "prs", len(restored))
@@ -88,11 +105,11 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) bool {
 			r.registerForMergeRelease(tr)
 		}
 	}
-	return true
+	return restoredAll
 }
 
 func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
-	if r.reviewPoller == nil || !r.config.MergeRelease.Enabled || tr.MergeReleaseWatch != taskrun.MergeReleasePending ||
+	if r.config.Shadow || tr.Shadow || r.reviewPoller == nil || !r.config.MergeRelease.Enabled || tr.MergeReleaseWatch != taskrun.MergeReleasePending ||
 		tr.State != taskrun.StateSucceeded || tr.VerifiedMergeRequest == nil || tr.VerifiedMergeRequest.Instance == "" || tr.ObservedMerge != nil {
 		return
 	}
@@ -107,24 +124,28 @@ func (r *Reconciler) registerForMergeRelease(tr *taskrun.TaskRun) {
 // reviewTrackingFromTaskRuns works out which PRs to resume watching from the
 // persisted TaskRuns, and how much of each PR's history was already handled.
 //
-// A PR is restored when a succeeded, non-follow-up TaskRun opened it within
-// reviewRestoreWindow. Follow-up TaskRuns (those with ReviewPRURL set) supply
-// the follow-up count, so a restart does not refill MaxFollowUpJobs, and the
-// handled-until point: each follow-up was created from the comments the
-// poller had seen by then, so comments before the newest follow-up's creation
-// are not acted on again. When no follow-up has run, the point is when the
-// originating task finished, since nothing on the PR had been read before
-// it was registered.
+// A watermark prevents replay when an attempt lacks exact feedback IDs.
 func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []reviewpoller.RestoredPR {
 	origins := make(map[string]*taskrun.TaskRun)
-	followUps := make(map[string]int)
-	lastFollowUp := make(map[string]time.Time)
+	legacyWatermarks := make(map[string]time.Time)
+	lastFollowUp := make(map[string]*taskrun.TaskRun)
+	processed := make(map[string][]string)
 
 	for _, tr := range runs {
+		if tr.Shadow {
+			continue
+		}
 		if tr.ReviewPRURL != "" {
-			followUps[tr.ReviewPRURL]++
-			if tr.CreatedAt.After(lastFollowUp[tr.ReviewPRURL]) {
-				lastFollowUp[tr.ReviewPRURL] = tr.CreatedAt
+			if tr.State == taskrun.StateQueued || tr.ReviewClaimReleased {
+				continue
+			}
+			prURL := tr.ReviewPRURL
+			processed[prURL] = append(processed[prURL], tr.ReviewFeedbackIDs...)
+			if last := lastFollowUp[prURL]; last == nil || tr.CreatedAt.After(last.CreatedAt) {
+				lastFollowUp[prURL] = tr
+			}
+			if len(tr.ReviewFeedbackIDs) == 0 && tr.ReviewPipelineID == "" && tr.CreatedAt.After(legacyWatermarks[prURL]) {
+				legacyWatermarks[prURL] = tr.CreatedAt
 			}
 			continue
 		}
@@ -146,23 +167,30 @@ func reviewTrackingFromTaskRuns(runs []*taskrun.TaskRun, now time.Time) []review
 	restored := make([]reviewpoller.RestoredPR, 0, len(origins))
 	for prURL, tr := range origins {
 		handledUntil := tr.UpdatedAt
-		if last := lastFollowUp[prURL]; last.After(handledUntil) {
+		if last := legacyWatermarks[prURL]; last.After(handledUntil) {
 			handledUntil = last
 		}
 		repoURL := tr.RepoURL
 		if repoURL == "" {
 			repoURL = repoURLFromPRURL(prURL)
 		}
-		restored = append(restored, reviewpoller.RestoredPR{
+		pr := reviewpoller.RestoredPR{
 			PRURL:               prURL,
 			TicketID:            tr.TicketID,
 			OriginalTitle:       tr.TicketTitle,
 			OriginalDescription: tr.TicketDescription,
 			RepoURL:             repoURL,
-			FollowUpCount:       followUps[prURL],
+			ProcessedIDs:        processed[prURL],
 			HandledUntil:        handledUntil,
-			LastFollowUpAt:      lastFollowUp[prURL],
-		})
+		}
+		if last := lastFollowUp[prURL]; last != nil {
+			pr.LastFollowUpAt = last.CreatedAt
+			if last.ReviewLaunchedAt != nil {
+				pr.LastFollowUpAt = *last.ReviewLaunchedAt
+			}
+			pr.HandledPipelineID = last.ReviewPipelineID
+		}
+		restored = append(restored, pr)
 	}
 	return restored
 }

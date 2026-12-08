@@ -11,6 +11,15 @@ import (
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
+func TestDockerBuildRejectsSidecars(t *testing.T) {
+	spec := validSpec()
+	spec.Sidecars = []engine.Sidecar{{Name: "session", RunAsUser: 10001}}
+
+	job, err := NewDockerBuilder("osmia").Build("run-1", "command", spec)
+	require.Error(t, err)
+	require.Nil(t, job)
+}
+
 func TestDockerBuild(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -232,4 +241,13 @@ func TestDockerBuild_ActiveDeadline_ZeroOmitted(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Nil(t, job.Spec.ActiveDeadlineSeconds)
+}
+
+func TestDockerBuildPreservesLiteralCommand(t *testing.T) {
+	spec := &engine.ExecutionSpec{Image: "agent", Command: []string{"agent", "review/$(HOME)"}, LiteralCommand: true}
+	standard, err := NewJobBuilder("default").Build("run", "claude-code", spec)
+	require.NoError(t, err)
+	local, err := NewDockerBuilder("default").Build("run", "claude-code", spec)
+	require.NoError(t, err)
+	assert.Equal(t, standard.Spec.Template.Spec.Containers[0].Command, local.Spec.Template.Spec.Containers[0].Command)
 }

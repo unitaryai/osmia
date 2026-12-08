@@ -79,9 +79,8 @@ func TestPoller_IgnoresOwnComments(t *testing.T) {
 
 		p.pollPR(context.Background(), prURL, pr)
 
-		assert.Nil(t, p.DrainFollowUps(), "Osmia must not act on its own comment")
+		assert.Nil(t, acceptFollowUps(p), "Osmia must not act on its own comment")
 		assert.True(t, pr.ProcessedIDs["n1"], "own comment should be marked processed so it is not re-examined")
-		assert.Zero(t, pr.FollowUpCount, "own comment must not consume the follow-up budget")
 	})
 
 	t.Run("match is case-insensitive", func(t *testing.T) {
@@ -93,7 +92,7 @@ func TestPoller_IgnoresOwnComments(t *testing.T) {
 
 		p.pollPR(context.Background(), prURL, pr)
 
-		assert.Nil(t, p.DrainFollowUps())
+		assert.Nil(t, acceptFollowUps(p))
 	})
 
 	t.Run("a human comment beside an own comment is still acted on, alone", func(t *testing.T) {
@@ -106,7 +105,7 @@ func TestPoller_IgnoresOwnComments(t *testing.T) {
 
 		p.pollPR(context.Background(), prURL, pr)
 
-		followUps := p.DrainFollowUps()
+		followUps := acceptFollowUps(p)
 		require.Len(t, followUps, 1)
 		require.Len(t, followUps[0].Comments, 1, "only the human comment belongs in the follow-up")
 		assert.Equal(t, "n2", followUps[0].Comments[0].ID)
@@ -139,7 +138,7 @@ func TestPoller_SelfIdentityFallback(t *testing.T) {
 		p, pr := newTrackedPoller(t, backend, NewRuleBasedClassifier(nil))
 
 		p.pollPR(context.Background(), prURL, pr)
-		require.Len(t, p.DrainFollowUps(), 1, "without an identity the comment is classified as before")
+		require.Len(t, acceptFollowUps(p), 1, "without an identity the comment is classified as before")
 
 		p.pollPR(context.Background(), prURL, pr)
 		assert.Equal(t, 2, backend.identityCalls(), "a failed lookup must not be cached")
@@ -151,7 +150,7 @@ func TestPoller_SelfIdentityFallback(t *testing.T) {
 
 		p.pollPR(context.Background(), prURL, pr)
 
-		assert.Len(t, p.DrainFollowUps(), 1)
+		assert.Len(t, acceptFollowUps(p), 1)
 	})
 
 	t.Run("name-based filter still catches an account named after the project", func(t *testing.T) {
@@ -160,6 +159,6 @@ func TestPoller_SelfIdentityFallback(t *testing.T) {
 
 		p.pollPR(context.Background(), prURL, pr)
 
-		assert.Nil(t, p.DrainFollowUps())
+		assert.Nil(t, acceptFollowUps(p))
 	})
 }

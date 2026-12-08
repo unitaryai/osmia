@@ -1,0 +1,1 @@
+The command engine can select Kubernetes Secrets by HTTPS repository URL for the main container and its sidecars. An invalid or unmapped URL fails the TaskRun before it provisions session storage or creates a Job. Competitive execution is unavailable when repository-scoped references are configured.

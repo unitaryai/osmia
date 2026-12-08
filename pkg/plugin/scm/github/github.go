@@ -109,7 +109,8 @@ type ghHead struct {
 	Ref  string `json:"ref"`
 	SHA  string `json:"sha"`
 	Repo struct {
-		ID int64 `json:"id"`
+		ID      int64  `json:"id"`
+		HTMLURL string `json:"html_url"`
 	} `json:"repo"`
 }
 
@@ -370,6 +371,7 @@ func (b *GitHubSCMBackend) ReplyToComment(ctx context.Context, prURL string, com
 		return fmt.Errorf("parsing pull request URL: %w", err)
 	}
 
+	// Try the review comment reply endpoint first.
 	if commentID != "" {
 		reviewReplyURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments/%s/replies",
 			b.baseURL, owner, repo, number, commentID)
@@ -452,6 +454,8 @@ func prFromGH(pr ghPR) *scm.PullRequest {
 		Author:          pr.User.Login,
 		CreatedAt:       pr.CreatedAt,
 		MergedAt:        pr.MergedAt,
+		HeadSHA:         pr.Head.SHA,
+		SourceRepoURL:   pr.Head.Repo.HTMLURL,
 	}
 }
 

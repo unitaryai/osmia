@@ -13,8 +13,49 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/scm"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
+
+func TestShadowCommandDoesNotRelease(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.cfg.Shadow = true
+	f.cfg.Engines.Command.ShadowCommand = []string{"tool", "check"}
+	f.cfg.Engines.Command.SecretKeyRefs = nil
+	f.scm.merge()
+	store := f.openStore()
+	poller := reviewpoller.New(f.cfg.ReviewResponse, nil, f.logger).WithSCMBackend(f.scm)
+	r := NewReconciler(f.cfg, f.logger,
+		WithTaskRunStore(store), WithK8sClient(f.kube), WithNamespace(releaseNamespace),
+		WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)), WithReviewPoller(poller), WithSCMBackend(f.scm),
+		WithTicketing(newMockTicketing(nil)), WithEngine(command.New(*f.cfg.Engines.Command)),
+	)
+	require.True(t, r.recoverJobs(f.ctx))
+	require.NoError(t, r.ProcessTicket(f.ctx, ticketing.Ticket{ID: "T-1", RepoURL: releaseRepo}))
+	runs, err := store.List(f.ctx)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.True(t, runs[0].Shadow)
+	job, err := f.jobs().Get(f.ctx, runs[0].JobName, metav1.GetOptions{})
+	require.NoError(t, err)
+	completeReleaseTestJob(t, f.kube, *job, "shadow-pod", releaseAttemptFinish)
+
+	r.checkRunningJobs(f.ctx)
+	require.True(t, r.restoreReviewTracking(f.ctx))
+	poller.PollOnce(f.ctx)
+	r.pollMergeReleaseWork(f.ctx)
+
+	run, err := store.Get(f.ctx, runs[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateSucceeded, run.State)
+	require.NotNil(t, run.Result)
+	assert.Equal(t, releaseRequest, run.Result.MergeRequestURL)
+	assert.Nil(t, run.VerifiedMergeRequest)
+	assert.Empty(t, run.MergeReleaseWatch)
+	assert.False(t, poller.IsTracked(releaseRequest))
+	assert.Zero(t, f.releaseCreateCount())
+}
 
 func TestMergeReleaseOrigin(t *testing.T) {
 	for _, tt := range []struct {

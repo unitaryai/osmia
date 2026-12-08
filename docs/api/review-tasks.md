@@ -293,4 +293,3 @@ the key as you would the credentials that agent gets:
 
 A review run does not get the Slack bot token or notification channel, and
 cannot request task-scoped secrets.
-

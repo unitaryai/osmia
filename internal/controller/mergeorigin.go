@@ -184,7 +184,8 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 	completed := *tr
 	r.mu.RUnlock()
 
-	mergeOrigin := r.config.MergeRelease.Enabled && completed.CurrentEngine == command.Name && completed.MergeRelease == nil
+	mergeOrigin := !r.config.Shadow && !completed.Shadow && r.config.MergeRelease.Enabled &&
+		completed.CurrentEngine == command.Name && completed.MergeRelease == nil
 	var verified *verifiedMergeOrigin
 	if mergeOrigin {
 		candidate, err := r.mergeReleaseCandidate(&completed)
@@ -272,7 +273,7 @@ func (r *Reconciler) lookupMergeAttemptFinishingTime(ctx context.Context, run *t
 	if err != nil {
 		return nil
 	}
-	pod, err := r.completedCommandPod(ctx, job, batchv1.JobComplete)
+	pod, err := r.completedCommandPod(ctx, job, batchv1.JobComplete, run.Shadow)
 	if err != nil || pod == nil || string(pod.UID) != run.AttemptPodUID {
 		return nil
 	}

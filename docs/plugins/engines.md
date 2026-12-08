@@ -479,6 +479,7 @@ engines:
 - Chromium runs under the agent pod's normal security settings: non-root, read-only root filesystem and all capabilities dropped. The browser is installed at build time under `/opt/ms-playwright`. Playwright needs a writable home and `/tmp`, which the pod already has.
 - Playwright browsers are tied to the Playwright version. An image built on this one that uses another Playwright version must run `playwright install chromium` with `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright` at build time.
 - Docker inside the agent pod is not supported. Build work tests against a development cluster instead.
+- Agent pods mount no Kubernetes service account token, so `kubectl` has no credentials of its own. Give it them explicitly: a kubeconfig, or cloud credentials from the pod's cloud identity, such as an EKS token (see [Giving agents a cloud identity](../getting-started/configuration.md#giving-agents-a-cloud-identity)).
 
 To add private tools, build your own image `FROM` this one.
 
@@ -938,7 +939,11 @@ Cline does not support a hooks system. Guard rails are appended directly to the 
 
 ### Command
 
-The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Review follow-ups and tournament judging require a prompt-driven engine.
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Tournament judging requires a prompt-driven engine.
+
+Command-engine review follow-ups run the same command with `OSMIA_FOLLOW_UP=true`, the MR URL in `OSMIA_PRIOR_MR_URL`, its source branch in `OSMIA_BRANCH`, and the source commit verified at dispatch in `OSMIA_HEAD_SHA`. Read the feedback from the read-only file at `OSMIA_REVIEW_COMMENTS_PATH`. The tool should check that the MR is still open and its source head still matches the supplied SHA before publishing.
+
+In shadow mode the controller requires `engines.command.shadow_command` and uses that argument list with `OSMIA_SHADOW=true`. Configure a command that performs no external writes and emits the same final NDJSON result as a live job. Live jobs use `command` and leave `OSMIA_SHADOW` unset.
 
 The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. Use stdout for diagnostics too, so the tool writes them in order. Print the result line, then exit without writing anything else to stdout or stderr. Kubernetes combines both streams in the pod logs Osmia reads. A line after the result makes the run fail without an automatic relaunch. [Kubernetes logging](https://kubernetes.io/docs/concepts/cluster-administration/logging/).
 

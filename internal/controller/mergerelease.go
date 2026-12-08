@@ -40,7 +40,7 @@ func (r *Reconciler) observeMergeRelease(ctx context.Context, merge reviewpoller
 	if err != nil {
 		return err
 	}
-	if origin.MergeReleaseWatch != taskrun.MergeReleasePending || origin.VerifiedMergeRequest == nil {
+	if r.config.Shadow || origin.Shadow || origin.MergeReleaseWatch != taskrun.MergeReleasePending || origin.VerifiedMergeRequest == nil {
 		return nil
 	}
 	if origin.AttemptFinishedAt == nil || origin.AttemptFinishedAt.IsZero() {

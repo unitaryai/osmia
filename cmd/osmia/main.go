@@ -119,12 +119,17 @@ func main() {
 	logger.Info("configuration loaded",
 		"ticketing_backend", cfg.Ticketing.Backend,
 		"default_engine", cfg.Engines.Default,
+		"shadow", cfg.Shadow,
 	)
 
 	// --- Build Kubernetes client ---
 	k8sClient, restCfg, err := buildK8sClient()
 	if err != nil {
 		logger.Error("failed to create kubernetes client", "error", err)
+		os.Exit(1)
+	}
+	if err := checkSidecarAPIServerVersion(cfg.Engines, k8sClient.Discovery()); err != nil {
+		logger.Error("sidecar API server version check failed", "error", err)
 		os.Exit(1)
 	}
 	logger.Info("kubernetes client initialised")
@@ -380,14 +385,27 @@ func main() {
 		logger.Info("using local docker job builder")
 	case "sandbox":
 		jb = sandboxbuilder.New(*namespace, cfg.Execution.Sandbox,
-			sandboxbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations))
+			sandboxbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations),
+			sandboxbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
 		logger.Info("using sandbox job builder",
 			"runtime_class", cfg.Execution.Sandbox.RuntimeClass,
 		)
 	default:
 		jb = jobbuilder.NewJobBuilder(*namespace,
-			jobbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations))
+			jobbuilder.WithPodAnnotations(cfg.Execution.PodAnnotations),
+			jobbuilder.WithServiceAccountName(cfg.Execution.ServiceAccountName))
 		logger.Info("using standard kubernetes job builder")
+	}
+	if name := cfg.Execution.ServiceAccountName; name != "" && cfg.Execution.Backend != "local" {
+		if err := checkNotControllerServiceAccount(name, *namespace,
+			os.Getenv("OSMIA_CONTROLLER_SERVICE_ACCOUNT"), os.Getenv("OSMIA_CONTROLLER_NAMESPACE")); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
+		if err := checkAgentServiceAccountExists(context.Background(), k8sClient, *namespace, name); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
 	}
 	opts = append(opts, controller.WithJobBuilder(jb))
 
@@ -770,7 +788,7 @@ func main() {
 	}
 
 	// --- Review response and merge releases ---
-	if cfg.ReviewResponse.Enabled || cfg.MergeRelease.Enabled {
+	if !cfg.Shadow && (cfg.ReviewResponse.Enabled || cfg.MergeRelease.Enabled) {
 		classifier := reviewpoller.NewRuleBasedClassifier(cfg.ReviewResponse.IgnoreSummaryAuthors)
 		poller := reviewpoller.New(cfg.ReviewResponse, classifier, logger.With("component", "review-poller"))
 		poller.WithSCMRouter(scmRouter).WithSCMBackend(scmBackend)
@@ -778,6 +796,9 @@ func main() {
 		logger.Info("pull request poller enabled",
 			"review_response", cfg.ReviewResponse.Enabled,
 			"merge_release", cfg.MergeRelease.Enabled,
+			"poll_interval_minutes", cfg.ReviewResponse.PollIntervalMinutes,
+			"min_severity", cfg.ReviewResponse.MinSeverity,
+			"max_follow_up_jobs", cfg.ReviewResponse.MaxFollowUpJobs,
 		)
 	}
 
@@ -840,6 +861,12 @@ func main() {
 	}
 
 	// Create the reconciler with all backends wired up.
+	var startWebhook func()
+	opts = append(opts, controller.WithJobsRecovered(func() {
+		if startWebhook != nil {
+			startWebhook()
+		}
+	}))
 	reconciler := controller.NewReconciler(cfg, logger, opts...)
 
 	// --- Webhook server (optional) ---
@@ -906,13 +933,15 @@ func main() {
 			os.Exit(1)
 		}
 		webhookAddr := fmt.Sprintf(":%d", webhookPort)
-		go func() {
-			logger.Info("starting webhook server", "addr", webhookAddr)
-			if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
-				logger.Error("webhook server failed", "error", err)
-			}
-		}()
-		logger.Info("webhook receiver enabled", "port", webhookPort)
+		startWebhook = func() {
+			go func() {
+				logger.Info("starting webhook server", "addr", webhookAddr)
+				if err := webhookSrv.ListenAndServe(webhookAddr); err != nil && err != http.ErrServerClosed {
+					logger.Error("webhook server failed", "error", err)
+				}
+			}()
+			logger.Info("webhook receiver enabled", "port", webhookPort)
+		}
 	}
 
 	// Mark as ready.
@@ -1175,6 +1204,18 @@ func initShortcutBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 		return nil, err
 	} else if ok {
 		opts = append(opts, scticket.WithCompletedStateName(completedName))
+	}
+
+	if failureOwner, ok, err := configStringOptional(m, "failure_owner"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureOwner(failureOwner))
+	}
+
+	if failureStateName, ok, err := configStringOptional(m, "failure_state_name"); err != nil {
+		return nil, err
+	} else if ok {
+		opts = append(opts, scticket.WithFailureStateName(failureStateName))
 	}
 
 	if ownerName, ok, err := configStringOptional(m, "owner_mention_name"); err != nil {

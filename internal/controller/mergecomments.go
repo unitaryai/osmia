@@ -152,7 +152,7 @@ func (r *Reconciler) logMergeReleaseCommentExhausted(ctx context.Context, run *t
 }
 
 func (r *Reconciler) pollMergeReleaseWork(ctx context.Context) {
-	if r.taskRunStore == nil {
+	if r.config.Shadow || r.taskRunStore == nil {
 		return
 	}
 	runs, err := r.taskRunStore.ListMergeReleaseWork(ctx)
@@ -164,6 +164,9 @@ func (r *Reconciler) pollMergeReleaseWork(ctx context.Context) {
 	}
 	trains := make(map[taskrun.MergeReleaseDestination]bool)
 	for _, run := range runs {
+		if run.Shadow {
+			continue
+		}
 		var err error
 		switch {
 		case run.MergeVerificationURL != "":

@@ -120,7 +120,7 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 		return err
 	}
 	if claim != nil {
-		saved, err := save(ctx, tx, claim, "", true)
+		saved, err := saveTaskRunIfState(ctx, tx, claim, "")
 		if err != nil {
 			return err
 		}
@@ -129,7 +129,7 @@ func (s *SQLiteStore) UpdateMergeReleaseTrain(ctx context.Context, destination M
 		}
 	}
 	for _, run := range updates {
-		if _, err := save(ctx, tx, run, "", false); err != nil {
+		if err := saveTaskRun(ctx, tx, run); err != nil {
 			return err
 		}
 	}

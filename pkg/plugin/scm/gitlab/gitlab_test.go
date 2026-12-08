@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -249,12 +250,17 @@ func TestGitLabSCMBackend_CreatePullRequest(t *testing.T) {
 
 func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/projects/106" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"web_url":"https://gitlab.com/fork/widgets"}`))
+			return
+		}
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "/api/v4/projects/acme%2Fwidgets/merge_requests/42", r.URL.EscapedPath())
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"iid":42,"web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42",
-			"state":"merged","merge_commit_sha":"abc123","source_branch":"feature/x","target_branch":"main",
+			"state":"merged","merge_commit_sha":"abc123","source_branch":"feature/x","sha":"source-sha","target_branch":"main",
 			"target_project_id":105,"source_project_id":106,"author":{"username":"publisher-bot"},
 			"created_at":"2026-01-02T03:04:05Z","merged_at":"2026-01-02T04:04:05Z"}`))
 	}))
@@ -266,6 +272,7 @@ func TestGitLabSCMBackend_GetPullRequestStatus(t *testing.T) {
 
 	assert.Equal(t, 42, pr.Number)
 	assert.Equal(t, "merged", pr.State)
+	assert.Equal(t, "source-sha", pr.HeadSHA)
 	assert.Equal(t, "abc123", pr.MergeSHA)
 	assert.EqualValues(t, 105, pr.ProjectID)
 	assert.EqualValues(t, 106, pr.SourceProjectID)
@@ -291,6 +298,36 @@ func TestGitLabSCMBackend_GetPullRequestStatusFastForward(t *testing.T) {
 			pr, err := b.GetPullRequestStatus(context.Background(), "https://gitlab.com/acme/widgets/-/merge_requests/42")
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantSHA, pr.MergeSHA)
+		})
+	}
+}
+
+func TestGitLabSCMBackend_GetPullRequestSourceRepository(t *testing.T) {
+	for _, tt := range []struct {
+		name, sourceID, wantRepo string
+	}{
+		{"same project", "123", "https://gitlab.com/acme/widgets"},
+		{"fork", "456", "https://gitlab.com/fork/widgets"},
+		{"unavailable", "null", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.EscapedPath() {
+				case "/api/v4/projects/acme%2Fwidgets/merge_requests/42":
+					_, _ = fmt.Fprintf(w, `{"iid":42,"state":"opened","source_branch":"feature/x","web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42","source_project_id":%s,"target_project_id":123}`, tt.sourceID)
+				case "/api/v4/projects/456":
+					_, _ = w.Write([]byte(`{"web_url":"https://gitlab.com/fork/widgets"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			b := NewGitLabSCMBackend("tok", testLogger(), WithBaseURL(srv.URL))
+			pr, err := b.GetPullRequestStatus(context.Background(), "https://gitlab.com/acme/widgets/-/merge_requests/42")
+			require.NoError(t, err)
+			assert.Equal(t, "feature/x", pr.BranchName)
+			assert.Equal(t, tt.wantRepo, pr.SourceRepoURL)
 		})
 	}
 }

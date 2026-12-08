@@ -42,6 +42,15 @@ func defaultSandboxConfig() config.SandboxConfig {
 	}
 }
 
+func TestBuildRejectsSidecars(t *testing.T) {
+	spec := validSpec()
+	spec.Sidecars = []engine.Sidecar{{Name: "session", RunAsUser: 10001}}
+
+	job, err := New("osmia", defaultSandboxConfig()).Build("run-1", "command", spec)
+	require.Error(t, err)
+	require.Nil(t, job)
+}
+
 func TestBuild(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -377,4 +386,25 @@ func TestBuild_PodAnnotations(t *testing.T) {
 	ann := job.Spec.Template.Annotations
 	assert.Equal(t, "true", ann["karpenter.sh/do-not-disrupt"])
 	assert.Equal(t, "true", ann[annotationSandboxClaim], "the sandbox claim marker must not be switchable by config")
+}
+
+func TestBuild_ServiceAccountName(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		want string
+	}{
+		{name: "configured account names the sandboxed agent pod", opts: []Option{WithServiceAccountName("osmia-agent")}, want: "osmia-agent"},
+		{name: "no account named leaves the namespace default account", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			job, err := New("default", defaultSandboxConfig(), tt.opts...).Build("tr-sa", "claude-code", validSpec())
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, job.Spec.Template.Spec.ServiceAccountName)
+			assert.Equal(t, ptrBool(false), job.Spec.Template.Spec.AutomountServiceAccountToken)
+		})
+	}
 }

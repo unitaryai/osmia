@@ -199,7 +199,37 @@ func (b *GitLabSCMBackend) GetPullRequestStatus(ctx context.Context, prURL strin
 		return nil, fmt.Errorf("decoding merge request: %w", err)
 	}
 
-	return prFromMR(mr), nil
+	pr := prFromMR(mr)
+	switch {
+	case mr.SourceProjectID == 0 || mr.TargetProjectID == 0:
+		return pr, nil
+	case mr.SourceProjectID == mr.TargetProjectID:
+		sourceURL, _, found := strings.Cut(mr.WebURL, "/-/merge_requests/")
+		if found {
+			pr.SourceRepoURL = sourceURL
+		}
+	default:
+		pr.SourceRepoURL, err = b.projectWebURL(ctx, mr.SourceProjectID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return pr, nil
+}
+
+func (b *GitLabSCMBackend) projectWebURL(ctx context.Context, projectID int64) (string, error) {
+	body, err := b.doGet(ctx, fmt.Sprintf("%s/projects/%d", b.baseURL, projectID))
+	if err != nil {
+		return "", fmt.Errorf("fetching merge request source project: %w", err)
+	}
+	defer func() { _ = body.Close() }()
+	var project struct {
+		WebURL string `json:"web_url"`
+	}
+	if err := json.NewDecoder(body).Decode(&project); err != nil {
+		return "", fmt.Errorf("decoding merge request source project: %w", err)
+	}
+	return project.WebURL, nil
 }
 
 // Name returns the backend identifier.
@@ -523,6 +553,7 @@ func prFromMR(mr glMR) *scm.PullRequest {
 		Author:          mr.Author.Username,
 		CreatedAt:       mr.CreatedAt,
 		MergedAt:        mr.MergedAt,
+		HeadSHA:         mr.SHA,
 	}
 }
 

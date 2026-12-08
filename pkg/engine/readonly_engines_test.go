@@ -70,6 +70,21 @@ func TestReadOnlyPromptHasNoGitWriteSteps(t *testing.T) {
 	}
 }
 
+func TestShadowReadOnlyPromptKeepsBothRestrictions(t *testing.T) {
+	task := reviewTask()
+	task.Shadow = true
+	for _, eng := range builtInEngines() {
+		t.Run(eng.Name(), func(t *testing.T) {
+			prompt, err := eng.BuildPrompt(task)
+			require.NoError(t, err)
+
+			assertNoGitWriteSteps(t, prompt)
+			assert.Contains(t, prompt, "/dev/termination-log")
+			assert.Contains(t, prompt, "git fetch --depth=50 origin "+task.CheckoutRef+" && git checkout --detach FETCH_HEAD")
+		})
+	}
+}
+
 func TestReadOnlyExecutionSpecHasNoGitWriteSteps(t *testing.T) {
 	for _, eng := range builtInEngines() {
 		t.Run(eng.Name(), func(t *testing.T) {

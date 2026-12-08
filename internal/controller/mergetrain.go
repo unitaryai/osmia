@@ -72,7 +72,7 @@ func releaseMergeRevision(run *taskrun.TaskRun) mergeRevision {
 func inspectMergeReleaseTrain(runs []*taskrun.TaskRun) mergeReleaseTrain {
 	train := mergeReleaseTrain{launched: make(map[string]bool), noted: make(map[string]bool)}
 	for _, run := range runs {
-		if run.VerifiedMergeRequest != nil {
+		if !run.Shadow && run.VerifiedMergeRequest != nil {
 			if run.CommentOnMergeRequest {
 				train.noted[run.CommentReleaseKey] = true
 			}

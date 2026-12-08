@@ -190,6 +190,8 @@ func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID
 	r.mu.Unlock()
 
 	if failed != nil && r.taskRunStore != nil {
-		r.saveTaskRunOrLog(ctx, failed)
+		if err := r.saveFailedRun(ctx, failed); err != nil {
+			r.logger.ErrorContext(ctx, "failed to save task run after repository URL failure", "task_run_id", failed.ID, "error", err)
+		}
 	}
 }

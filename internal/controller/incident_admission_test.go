@@ -70,3 +70,24 @@ func TestAdmitIncidentEventInProgressAtCapacity(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 1, eng.buildCalled, "the redelivered incident launches nothing")
 }
+
+// TestCheckAdmissionReportsInProgress checks that work whose run is in
+// progress is reported as such, even before recovery and at the limit, so
+// the Admit functions accept it without a second launch decision that a
+// run ending in between could turn into an unchecked launch.
+func TestCheckAdmissionReportsInProgress(t *testing.T) {
+	r, _ := newIncidentAdmissionReconciler(t, 1)
+	evt := incidentTestEvent("01HZINPROGRESS")
+	require.NoError(t, r.AdmitIncidentEvent(context.Background(), evt))
+	r.jobsRecovered.Store(false)
+
+	inProgress, err := r.checkAdmission(incidentIdempotencyKey(evt))
+
+	require.NoError(t, err)
+	assert.True(t, inProgress)
+
+	inProgress, err = r.checkAdmission(incidentIdempotencyKey(incidentTestEvent("01HZNEW")))
+
+	assert.ErrorIs(t, err, webhook.ErrTicketsNotReady)
+	assert.False(t, inProgress)
+}

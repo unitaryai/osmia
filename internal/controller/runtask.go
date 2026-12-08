@@ -6,6 +6,7 @@ import (
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
 // recordTaskOnRun copies onto tr the parts of the task it is launched with
@@ -38,7 +39,8 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 // at launch, which is all a controller has after a restart empties the
 // cache. The repository recorded on the run takes precedence so attempts
 // stay on the same repository. Command attempts require a recorded repository
-// to select per-repository credentials. The ticket URL comes from the cache.
+// to select per-repository credentials. The ticket URL comes from the cache,
+// which is only consulted for runs with a ticket lifecycle.
 // Callers must not hold r.mu.
 func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	r.mu.RLock()
@@ -57,7 +59,9 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		CheckoutRef:   tr.CheckoutRef,
 		CallbackURL:   tr.CallbackURL,
 	}
-	if cached, ok := r.ticketCache[tr.TicketID]; ok {
+	// A run without a ticket lifecycle gets nothing from the cache, so its
+	// task comes only from what was recorded on it.
+	if cached, ok := r.cachedTicketForRunLocked(tr); ok {
 		task.Title = cached.Title
 		task.Description = cached.Description
 		if task.RepoURL == "" && tr.CurrentEngine != command.Name {
@@ -67,4 +71,26 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		task.TicketURL = cached.ExternalURL
 	}
 	return task
+}
+
+// cachedTicketForRun returns the ticket cache entry for tr's ticket. A run
+// whose use case has no ticket lifecycle never has one: its TicketID is an
+// ID of its own, such as a review task's request ID, which a real ticket
+// may share, and reading that ticket would hand its description, repository
+// and labels to a run its submitter controls. Every lookup of a run's
+// ticket goes through here or cachedTicketForRunLocked. Callers must not
+// hold r.mu.
+func (r *Reconciler) cachedTicketForRun(tr *taskrun.TaskRun) (ticketing.Ticket, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cachedTicketForRunLocked(tr)
+}
+
+// cachedTicketForRunLocked is cachedTicketForRun for callers that hold r.mu.
+func (r *Reconciler) cachedTicketForRunLocked(tr *taskrun.TaskRun) (ticketing.Ticket, bool) {
+	if !r.hasTicketLifecycle(tr) {
+		return ticketing.Ticket{}, false
+	}
+	ticket, ok := r.ticketCache[tr.TicketID]
+	return ticket, ok
 }

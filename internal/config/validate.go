@@ -161,9 +161,9 @@ func validateClaudeCodeNotBedrock(cc *ClaudeCodeEngineConfig) error {
 
 // validateOnlyClaudeCodeEngine refuses every setting that could give a task
 // to an engine other than Claude Code: the default, the fallback chain, the
-// tournament judge, the incident triage engine, and any other engine's block,
-// since a registered engine can be chosen by a ticket label, by routing or as
-// a tournament candidate.
+// tournament judge, the incident triage engine, the engines review tasks may
+// ask for, and any other engine's block, since a registered engine can be
+// chosen by a ticket label, by routing or as a tournament candidate.
 func validateOnlyClaudeCodeEngine(c *Config) error {
 	if d := c.Engines.Default; d != "" && d != claudeCodeEngine {
 		return otherEngineError("engines.default")
@@ -179,6 +179,11 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 	}
 	if e := c.IncidentTriage.Engine; e != "" && e != claudeCodeEngine {
 		return otherEngineError("incident_triage.engine")
+	}
+	for i, name := range c.ReviewTasks.AllowedEngines {
+		if c.ReviewTasks.Enabled && name != claudeCodeEngine {
+			return otherEngineError(fmt.Sprintf("review_tasks.allowed_engines[%d]", i))
+		}
 	}
 	blocks := []struct {
 		field string
@@ -274,6 +279,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if err := validateReviewTasks(c); err != nil {
+		return err
+	}
+
 	if c.CompetitiveExecution.DefaultCandidates != 0 && c.CompetitiveExecution.DefaultCandidates < 2 {
 		return fmt.Errorf("competitive_execution.default_candidates must be 0 or >= 2")
 	}
@@ -317,6 +326,15 @@ func (c *Config) Validate() error {
 				if err := validateStorePath("ticketing.config.seed_file", seedFile); err != nil {
 					return err
 				}
+			}
+		}
+	}
+
+	if c.Ticketing.Backend == "shortcut" {
+		labels, _ := c.Ticketing.Config["labels"].([]any)
+		for _, l := range labels {
+			if s, ok := l.(string); ok && strings.TrimSpace(s) == "" {
+				return fmt.Errorf("ticketing.config.labels on the shortcut backend must not contain a blank entry, which would match no story")
 			}
 		}
 	}
@@ -365,6 +383,11 @@ func (c *Config) Validate() error {
 		trimClaudeCodeModelSettings(cc)
 		if err := validateClaudeCodeBedrock(cc); err != nil {
 			return err
+		}
+		if cc.Auth.Method == AuthMethodBedrock && c.ReviewTasks.Enabled {
+			if err := validateReviewTasksBedrock(c); err != nil {
+				return err
+			}
 		}
 		if cc.Auth.Method == AuthMethodBedrock && !cc.Auth.AllowOtherEngines {
 			if err := validateOnlyClaudeCodeEngine(c); err != nil {

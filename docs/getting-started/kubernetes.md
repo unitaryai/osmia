@@ -114,6 +114,11 @@ helm install osmia osmia/osmia \
   --values values.yaml
 ```
 
+The controller runs its agent Jobs and reads Secrets only in the release
+namespace. Before upgrading a release installed outside `osmia` from a chart
+that started agents in `osmia`, let its running tasks finish and delete any
+leftover staged Secrets in `osmia`: the upgraded controller no longer sees them.
+
 ## 4. Verify the installation
 
 ```bash

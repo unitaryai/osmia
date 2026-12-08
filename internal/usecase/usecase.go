@@ -10,8 +10,9 @@
 // Definition holding Name/ExecutionMode/Gates/Results/Callback. The
 // execution-mode taxonomy itself lives in pkg/engine as
 // engine.ExecutionMode, because engines branch on it when building prompts
-// and execution specs. Nothing in the controller consumes a Definition's
-// Gates or Results yet. Callback is the one result handler that is
+// and execution specs. The only gate the controller consumes is
+// Gates.TicketLifecycle, which decides whether a run's end touches a ticket;
+// nothing consumes Results yet. Callback is the one result handler that is
 // dispatched: the controller calls it for every run that carries a callback
 // URL once the run has ended (see internal/callback). The
 // function-valued hooks from the design doc's fuller Definition shape
@@ -54,6 +55,14 @@ type Gates struct {
 	// RepoURLRequired enables repository-URL resolution (description
 	// extraction, then interactive polling) before launch.
 	RepoURLRequired bool
+	// TicketLifecycle enables the steps that treat a run as work on a
+	// ticket once its Job ends: the continuation prompt, the pre-merge
+	// approval hold, the code-review gate, ticketing.MarkComplete and
+	// MarkFailed, completion and failure notifications, review-comment
+	// monitoring of the merge request it opened, and episodic-memory
+	// extraction. A use case without it has no ticket: its run only
+	// reaches its final state, and reports through its callback.
+	TicketLifecycle bool
 	// Tournament enables the competitive tournament coordinator when
 	// enough engines are registered.
 	Tournament bool
@@ -64,8 +73,8 @@ type Gates struct {
 // section 6 of docs/designs/use-case-abstraction.md (open_mr,
 // notify_only, comment_and_notify, callback). Only the callback handler
 // is implemented and dispatched; handleJobComplete and handleJobFailed
-// still call ticketing.MarkComplete/MarkFailed unconditionally rather than
-// going through Definition.Results.
+// still call ticketing.MarkComplete/MarkFailed directly, for every use case
+// with Gates.TicketLifecycle, rather than going through Definition.Results.
 type ResultHandler interface {
 	// OnSuccess runs when a use case's TaskRun completes successfully.
 	OnSuccess(ctx context.Context, tr *taskrun.TaskRun, result *engine.TaskResult) error

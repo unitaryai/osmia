@@ -131,8 +131,7 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.handler.HandleWebhookEvent(r.Context(), "github", []ticketing.Ticket{ticket}); err != nil {
-		s.logger.Error("failed to handle github webhook event", slog.String("error", err.Error()))
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.writeEventError(w, "github", err)
 		return
 	}
 

@@ -194,6 +194,10 @@ type TaskRun struct {
 	// controller restart keep it. Empty means the run sends no callback,
 	// which is also how TaskRuns persisted before this field existed behave.
 	CallbackURL string `json:"callback_url,omitempty"`
+	// Model records the model the run was launched with when its task chose
+	// one, so that retries and continuations on the same engine run on it
+	// too. Empty means the engine's own default.
+	Model string `json:"model,omitempty"`
 	// Callback records the callback for this run once the controller has
 	// taken it on. It is nil until the run ends, and its presence is what
 	// stops a second callback for the same run.
@@ -236,6 +240,9 @@ const (
 	TenantTicketing = "ticketing"
 	// TenantIncidentTriage scopes memory to the incident triage flow.
 	TenantIncidentTriage = "incident-triage"
+	// TenantReview scopes memory to the review task flow, which neither
+	// queries nor feeds memory today.
+	TenantReview = "review"
 )
 
 // New creates a new TaskRun in the Queued state with the given parameters.

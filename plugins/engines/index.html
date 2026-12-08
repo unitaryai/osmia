@@ -3798,6 +3798,7 @@ memory requests and limits for agent pods cannot be configured yet.</p>
 <li>Chromium runs under the agent pod's normal security settings: non-root, read-only root filesystem and all capabilities dropped. The browser is installed at build time under <code>/opt/ms-playwright</code>. Playwright needs a writable home and <code>/tmp</code>, which the pod already has.</li>
 <li>Playwright browsers are tied to the Playwright version. An image built on this one that uses another Playwright version must run <code>playwright install chromium</code> with <code>PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright</code> at build time.</li>
 <li>Docker inside the agent pod is not supported. Build work tests against a development cluster instead.</li>
+<li>Agent pods mount no Kubernetes service account token, so <code>kubectl</code> has no credentials of its own. Give it them explicitly: a kubeconfig, or cloud credentials from the pod's cloud identity, such as an EKS token (see <a href="../../getting-started/configuration/#giving-agents-a-cloud-identity">Giving agents a cloud identity</a>).</li>
 </ul>
 <p>To add private tools, build your own image <code>FROM</code> this one.</p>
 <h4 id="sub-agents">Sub-agents<a class="headerlink" href="#sub-agents" title="Permanent link">&para;</a></h4>

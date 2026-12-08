@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -109,6 +110,47 @@ func TestShadowClaudeUsesAuthoritativeResult(t *testing.T) {
 			assert.True(t, boundedRead.Load(), "terminal log request must have a read deadline")
 		})
 	}
+}
+
+func TestShadowClaudeUsesStructuredResultAfterLogRetryWindow(t *testing.T) {
+	const logLine = `{"type":"result","total_cost_usd":0.05,"structured_output":{"success":true,"summary":"checks passed"}}` + "\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(logLine)+1))
+		_, _ = io.WriteString(w, logLine)
+	}))
+	defer server.Close()
+	store := newShadowTestStore(t)
+	k8s := fake.NewSimpleClientset()
+	logClient := kubernetes.NewForConfigOrDie(&rest.Config{Host: server.URL})
+	reconciler := newShadowTestReconciler(newMockTicketing(nil), store, k8s,
+		WithEngine(&mockEngine{name: "claude-code"}), WithK8sClient(shadowLogClient{k8s, logClient}))
+	defer reconciler.stopEarly()
+	reconciler.config.Engines.Default = "claude-code"
+
+	require.NoError(t, reconciler.ProcessTicket(t.Context(), ticketing.Ticket{
+		ID: "42", Title: "Read logs", RepoURL: "https://github.com/org/repo",
+	}))
+	setShadowJobOutcome(t, k8s, batchv1.JobComplete, "")
+	require.True(t, reconciler.tick(t.Context(), true))
+	runs, err := store.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, taskrun.StateRunning, runs[0].State)
+
+	jobs := k8s.BatchV1().Jobs("test-ns")
+	job, err := jobs.Get(t.Context(), runs[0].JobName, metav1.GetOptions{})
+	require.NoError(t, err)
+	job.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * shadowLogRetryWindow))
+	_, err = jobs.UpdateStatus(t.Context(), job, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.True(t, reconciler.tick(t.Context(), true))
+	run, err := store.Get(t.Context(), runs[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateSucceeded, run.State)
+	require.NotNil(t, run.Result)
+	assert.Equal(t, "checks passed", run.Result.Summary)
+	assert.InDelta(t, 0.05, run.CostUSD, 0.0001)
 }
 
 type shadowLogClient struct {

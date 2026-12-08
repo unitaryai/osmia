@@ -92,19 +92,19 @@ func (r *Reconciler) readShadowResult(ctx context.Context, engineName string, jo
 		logCtx, cancel := context.WithTimeout(ctx, shadowLogReadTimeout)
 		defer cancel()
 		stream, err := pods.GetLogs(podName, &corev1.PodLogOptions{Container: "agent"}).Stream(logCtx)
+		var result *engine.TaskResult
 		if err == nil {
-			var result *engine.TaskResult
 			result, cost, err = readClaudeShadowResult(logCtx, r.logger, stream)
-			if err == nil && result != nil {
-				applyShadowTelemetry(result, cost)
-				return result, "", nil
-			}
 		}
 		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
 			if ctx.Err() != nil || time.Since(condition.LastTransitionTime.Time) < shadowLogRetryWindow {
 				return nil, "", fmt.Errorf("reading Claude shadow pod logs: %w", err)
 			}
-			r.logger.WarnContext(ctx, "shadow log collection deadline elapsed; using pod termination message", "job", job.Name, "error", err)
+			r.logger.WarnContext(ctx, "shadow log collection deadline elapsed", "job", job.Name, "error", err)
+		}
+		if result != nil {
+			applyShadowTelemetry(result, cost)
+			return result, "", nil
 		}
 	}
 	if strings.TrimSpace(terminated.Message) == "" {

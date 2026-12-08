@@ -365,12 +365,14 @@ Every model is required because Claude Code's own defaults on Bedrock are
 cross-region inference profiles, which would send calls outside the region
 without saying so.
 
-- **AWS identity.** Osmia does not set a service account on agent pods, so
-  they run under the `default` service account of their namespace, and sign
-  their Bedrock calls with the AWS identity bound to that account, for example
-  through IRSA or EKS Pod Identity. That identity must be allowed to invoke the
-  four models in the region. Every pod in the namespace that uses the
-  `default` service account then shares it. Osmia does not create it. IRSA
+- **AWS identity.** Agent pods sign their Bedrock calls with the AWS identity
+  bound to their service account, for example through IRSA or EKS Pod
+  Identity. That identity must be allowed to invoke the four models in the
+  region. By default agent pods run under the `default` service account of
+  their namespace, which every pod there shares; to give agents an identity of
+  their own, set `execution.service_account_name` (see
+  [Giving agents a cloud identity](#giving-agents-a-cloud-identity)). Osmia
+  does not create the account. IRSA
   works with the chart's agent network policy as it is, since it exchanges
   the pod's token with AWS STS over port 443. If you replace the default
   rules with `networkPolicy.agent.egressRules`, that list must still allow
@@ -664,6 +666,7 @@ execution:
     env_stripping: true
   pod_annotations:            # added to every agent pod (job and sandbox backends)
     karpenter.sh/do-not-disrupt: "true"
+  service_account_name: osmia-agent   # every agent pod runs as this account (job and sandbox backends)
 ```
 
 ### Keeping the autoscaler away from running work
@@ -682,6 +685,40 @@ podAnnotations:
 ```
 
 The controller tracks running agent jobs in memory, so moving it while a job is running orphans that job.
+
+### Giving agents a cloud identity
+
+Without a service account named, agent pods run as the `default` account of the namespace their jobs run in. A cloud role is attached to a service account (for example through AWS IRSA, EKS Pod Identity or GKE Workload Identity), so to give agents a role of their own, name an account for them:
+
+```yaml
+execution:
+  service_account_name: osmia-agent
+```
+
+Every agent pod on the `job` and `sandbox` backends then runs as that account. An invalid name is rejected when the config is loaded at startup. With the Helm chart, set it as `config.execution.service_account_name`.
+
+The `job` and `sandbox` backends disable Kubernetes API token automount whether or not an account is named. IRSA projects its own token into the pod, and EKS Pod Identity and GKE Workload Identity serve credentials from an agent on the node.
+
+With GKE Workload Identity and `networkPolicy.enabled: true`, allow TCP egress to the GKE metadata server through `networkPolicy.agent.extraEgressRules`. The example uses standard network policy enforcement (`169.254.169.252/32` on port `988`). For Dataplane V2, use `169.254.169.254/32` on port `80`. See [Google's GKE authentication guidance](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/authentication).
+
+```yaml
+networkPolicy:
+  enabled: true
+  agent:
+    extraEgressRules:
+      - to:
+          - ipBlock:
+              cidr: 169.254.169.252/32
+        ports:
+          - protocol: TCP
+            port: 988
+```
+
+Osmia does not create the account. Create it and attach the cloud role in the namespace where agent jobs run. On the `job` and `sandbox` backends, the controller reads the named account at startup and refuses to start if it is missing or unreadable. When `serviceAccount.create` is `true`, the Helm chart creates a `Role` and `RoleBinding` granting the controller `get` on `serviceaccounts` in the release namespace. If `serviceAccount.create` is `false`, agent jobs run in another namespace, or you deploy without Helm, grant the controller that permission in the agent jobs' namespace.
+
+When deployed with the Helm chart, the controller receives its service account name and namespace through `OSMIA_CONTROLLER_SERVICE_ACCOUNT` and `OSMIA_CONTROLLER_NAMESPACE`. On the `job` and `sandbox` backends, it refuses to start if the named agent account and the agent jobs' namespace match the controller's account and namespace. Other deployments need to set both variables for this check. If the agent account setting is unset, the check is skipped and agents use the namespace's `default` account, which the controller can also use.
+
+The `local` (Docker) backend ignores this setting.
 
 ## Webhook
 

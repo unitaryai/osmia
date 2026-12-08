@@ -12,6 +12,7 @@ import (
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
@@ -160,6 +161,30 @@ func TestRestoreReviewTracking_SurvivesRestart(t *testing.T) {
 	r.restoreReviewTracking(ctx)
 
 	assert.True(t, poller.IsTracked(mr256))
+}
+
+// TestRestoreReviewTracking_SkipsRunsWithoutTicket checks that a restart
+// does not start watching a PR named by a run without a ticket lifecycle,
+// such as a review task, whose agent may report any PR URL.
+func TestRestoreReviewTracking_SkipsRunsWithoutTicket(t *testing.T) {
+	const reviewMR = "https://gitlab.com/acme/widgets/-/merge_requests/9"
+	store := taskrun.NewMemoryStore()
+	ctx := context.Background()
+	require.NoError(t, store.Save(ctx, succeeded("tr-t1", mr256, time.Now().Add(-20*time.Minute))))
+	reviewRun := succeeded("tr-review", reviewMR, time.Now().Add(-20*time.Minute))
+	reviewRun.UseCase = usecase.NameReview
+	require.NoError(t, store.Save(ctx, reviewRun))
+
+	poller := reviewpoller.New(config.ReviewResponseConfig{Enabled: true}, nil, testLogger())
+	r := NewReconciler(&config.Config{}, testLogger(),
+		WithTaskRunStore(store),
+		WithReviewPoller(poller),
+	)
+
+	r.restoreReviewTracking(ctx)
+
+	assert.True(t, poller.IsTracked(mr256))
+	assert.False(t, poller.IsTracked(reviewMR))
 }
 
 // TestRegisterForReview_FallsBackToTaskRun covers a restart while the job was

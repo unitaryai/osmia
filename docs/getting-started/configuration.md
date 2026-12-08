@@ -7,7 +7,7 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 | Section | Purpose |
 |---|---|
 | `ticketing` | Where tasks come from (GitHub Issues, GitLab Issues, Jira via plugin) |
-| `engines` | Which AI coding agents are available and which is the default |
+| `engines` | Which execution engines are available and which is the default |
 | `notifications` | Where status updates are sent (Slack, Microsoft Teams via plugin) |
 | `secrets` | How the controller retrieves credentials (`k8s` for Kubernetes Secrets) |
 | `scm` | Source code management backend for cloning and opening PRs |
@@ -29,6 +29,8 @@ Osmia is configured via a YAML file (`osmia-config.yaml`) which is mounted into 
 | `routing` | Intelligent engine selection based on historical data (disabled by default) |
 | `estimator` | Pre-execution cost and duration prediction (disabled by default) |
 | `competitive_execution` | Tournament-style parallel execution (disabled by default) |
+| `callbacks` | Signed callbacks that send a run's result to the callback URL its task carried (see [Callbacks](#callbacks)) |
+| `review_tasks` | Signed endpoint on the webhook server through which an external system submits read-only review tasks (see [Review tasks](#review-tasks)) |
 
 !!! note "Intelligence features"
     The intelligence subsystems (`prm`, `memory`, `diagnosis`, `routing`, `estimator`, `competitive_execution`) are integrated into the controller and work when enabled. They are all disabled by default and have no effect unless you add their configuration blocks.
@@ -74,6 +76,8 @@ ticketing:
     in_progress_state_name: "In Development"       # state set when agent starts
     completed_state_name: "Ready for Review"       # state set on success (optional)
     owner_mention_name: "osmia"                  # mention name of the Osmia user
+    labels:                                      # stories must carry all of these (optional)
+      - "team-a"
     exclude_labels:
       - "osmia-failed"
 ```
@@ -85,7 +89,10 @@ ticketing:
 | `in_progress_state_name` | No | State the story is moved to when the agent starts work |
 | `completed_state_name` | No | State the story is moved to on success. Defaults to the first done-type state in the workflow |
 | `owner_mention_name` | No | Only pick up stories assigned to this Shortcut user (e.g. `"osmia"`) |
+| `labels` | No | Stories must carry every one of these labels, named exactly as written in Shortcut. Blank entries are refused at start-up |
 | `exclude_labels` | No | Stories with any of these labels are skipped |
+
+**Several instances on one workspace.** When more than one Osmia instance polls the same workspace, state and owner, give each its own label in `labels` and put that label on the stories it should take. A story carrying two instances' labels is taken by both. An instance without `labels` still takes every story, labelled ones included, so the split holds only if every instance polling the same state and owner has a label of its own. The Shortcut webhook applies the same label filters as polling.
 
 **Multi-workflow support.** If your workspace has several workflows with different state names, use the `workflows` array instead of the flat keys above:
 
@@ -214,6 +221,28 @@ engines:
 
 See [Engine Reference](../plugins/engines.md) for the full list of Claude Code fields (skills, agent teams, tool whitelist/blacklist, JSON schema, etc.) and detailed per-engine configuration.
 
+### Command engine
+
+```yaml
+engines:
+  command:
+    image: registry.example.com/tools/repo-check:v1
+    command: ["/usr/local/bin/repo-check", "check"]
+    env:
+      CHECK_MODE: strict
+    secret_key_refs:
+      TOOL_TOKEN:
+        secret_name: repo-check-auth
+        key: token
+    active_deadline_seconds: 600
+```
+
+`image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TASK_RUN_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. Optional `resource_requests` and `resource_limits` take Kubernetes `cpu` and `memory` quantities. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
+
+Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
+
+See the [command result format](../plugins/engines.md#command).
+
 ### Engine image updates
 
 Agent jobs re-check the registry for the engine image every time they start, unless the image is pinned by digest. A tag such as `main` is rewritten on every build, and without this a node that had downloaded an earlier `main` would keep running it, so which version a job got depended on which node it landed on. Layers the node already has are not downloaded again, so an unchanged tag costs one small registry request.
@@ -281,7 +310,9 @@ without saying so.
   four models in the region. Every pod in the namespace that uses the
   `default` service account then shares it. Osmia does not create it. IRSA
   works with the chart's agent network policy as it is, since it exchanges
-  the pod's token with AWS STS over port 443. EKS Pod Identity fetches
+  the pod's token with AWS STS over port 443. If you replace the default
+  rules with `networkPolicy.agent.egressRules`, that list must still allow
+  port 443 to AWS STS, and DNS. EKS Pod Identity fetches
   credentials from the Pod Identity Agent at `169.254.170.23` on TCP port 80,
   which that policy blocks, so when `networkPolicy.enabled` is `true` add an
   egress rule for it (and for `fd00:ec2::23/128` on IPv6 clusters):
@@ -302,13 +333,13 @@ without saying so.
   sub-agent's `model` are passed to Claude Code as given. If either names a
   model ID rather than an alias, it must also be one that stays in the
   region. Osmia does not check what kind of ID it is given.
-- **Other engines.** Only Claude Code uses Bedrock; every other engine calls
-  its own provider with its own key, outside the region. So the controller
+- **Other engines.** Only Claude Code uses the configured Bedrock region.
+  Other engines may send task data outside that region, so the controller
   refuses to start when `engines.default`, any entry of
   `engines.fallback_engines`, `competitive_execution.judge_engine` (with
   competitive execution enabled) or `incident_triage.engine` names an engine
   other than `claude-code`, or when any other engine's block
-  (`engines.aider`, `engines.cline`, `engines.codex`, `engines.opencode`) is
+  (`engines.aider`, `engines.cline`, `engines.codex`, `engines.command`, `engines.opencode`) is
   set. A configured engine is registered, and a registered engine can be
   given a task by an `osmia:engine:<name>` ticket label, by intelligent
   routing, or as a tournament candidate or judge, so refusing the block is
@@ -609,6 +640,89 @@ webhook:
     field_map:
       title: "summary"
       description: "body"
+```
+
+## Callbacks
+
+A task can carry a callback URL. When the run ends, Osmia posts the run's
+status, the agent's structured output and its usage there, signed with
+HMAC-SHA256. The payload, the signature and how a receiver verifies it are
+described in the [Callback API reference](../api/callbacks.md).
+
+```yaml
+callbacks:
+  signing_secret: "osmia-callbacks"   # Kubernetes Secret holding the HMAC key
+  signing_secret_key: "signing_secret" # key within it (default: signing_secret)
+  allowed_hosts:                       # the only hosts callbacks may go to
+    - "hooks.example.com"
+  allow_insecure_http: false           # true allows http URLs, for local testing only
+  request_timeout_seconds: 10          # per request (default: 10)
+  max_attempts: 5                      # network errors and 5xx are retried (default: 5)
+  max_findings_bytes: 1048576          # larger structured output is sent as null (default: 1 MiB)
+```
+
+Set `signing_secret` and `allowed_hosts` together, or neither. With only one
+of them, or a signing secret that is missing, unreadable or empty, the
+controller stops at start-up. Callbacks fail closed: with neither set, no
+callback is sent; nor is one sent to a URL that is not `https` (unless
+`allow_insecure_http` is on), or whose host is not listed in `allowed_hosts`.
+Each refusal is logged and recorded on the run, and never changes the run's
+own outcome.
+
+Create the Secret in the namespace the controller runs in (`osmia` in the
+[Kubernetes guide](kubernetes.md)):
+
+```bash
+kubectl create secret generic osmia-callbacks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
+```
+
+## Review tasks
+
+An external system, such as a CI pipeline or a merge request bot, can ask
+Osmia to review a repository at a given commit or ref by posting a review
+task to `POST /api/v1/review-tasks` on the [webhook server](#webhook). No
+ticketing backend is involved: the agent checks the repository out
+read-only, and the result is sent to the callback URL the task carried, as
+a [callback](#callbacks). The request, its signature and the responses are
+described in the [Review task API reference](../api/review-tasks.md).
+
+```yaml
+review_tasks:
+  enabled: true                          # registers the endpoint (default: false)
+  signing_secret: "osmia-review-tasks"   # Kubernetes Secret holding the HMAC key requests are signed with
+  signing_secret_key: "signing_secret"   # key within it (default: signing_secret)
+  replay_window_seconds: 300             # allowed clock difference for the signed timestamp (default: 300)
+  allowed_engines:                       # engines a task may ask for (required)
+    - "claude-code"
+  default_engine: "claude-code"          # engine when a task names none (default: first allowed engine)
+  allowed_models:                        # models a task may ask for; empty means none may be chosen
+    - "claude-sonnet-4-5"
+  allowed_plugin_profiles: []            # plugin profiles a task may choose by label; empty means none
+```
+
+Enabling review tasks requires `webhook.enabled` and a complete
+[`callbacks`](#callbacks) block, since every review task sends its result to a
+callback URL; a task whose callback URL the callbacks policy would refuse is
+refused when it is submitted. With `engines.claude-code.auth.method: bedrock`,
+`allowed_models` must be among `engines.claude-code.models`, and
+`allowed_engines` may only name `claude-code` unless
+`engines.claude-code.auth.allow_other_engines` is set. Enabling review tasks
+also requires `guardrails.allowed_repos`, and a review task's repository must
+match it: a review run gets the deployment's SCM credentials, so the
+[signing key grants](../api/review-tasks.md#what-the-signing-key-grants)
+an agent with them. A task submitted while `guardrails.max_concurrent_jobs` jobs are running is
+refused with `429` rather than queued.
+
+The signing secret is read once at start-up, and a secret that is missing,
+unreadable or empty stops the controller. Use a different secret from the
+callbacks one. Create it in the namespace the controller runs in:
+
+```bash
+kubectl create secret generic osmia-review-tasks \
+  --namespace osmia \
+  --from-literal=signing_secret="$(openssl rand -hex 32)"
 ```
 
 ## Streaming

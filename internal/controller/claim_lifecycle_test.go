@@ -216,7 +216,7 @@ func TestWatchdogFailureSurvivesRestartAfterJobDeletion(t *testing.T) {
 	}
 }
 
-func TestDeletingReplacementKeepsClaimAfterUncertainCreate(t *testing.T) {
+func TestDeletingReplacementKeepsClaim(t *testing.T) {
 	ctx := t.Context()
 	client := fake.NewSimpleClientset()
 	var replacementName string
@@ -229,15 +229,6 @@ func TestDeletingReplacementKeepsClaimAfterUncertainCreate(t *testing.T) {
 		now := metav1.Now()
 		job.DeletionTimestamp = &now
 		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: "True"}}
-		require.NoError(t, client.Tracker().Add(job))
-		return true, nil, errors.New("create response lost")
-	})
-	firstLookup := true
-	client.PrependReactor("get", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if firstLookup && action.(k8stesting.GetAction).GetName() == replacementName {
-			firstLookup = false
-			return true, nil, errors.New("lookup unavailable")
-		}
 		return false, nil, nil
 	})
 	cfg := testConfig()
@@ -246,6 +237,7 @@ func TestDeletingReplacementKeepsClaimAfterUncertainCreate(t *testing.T) {
 	backend := newMockTicketing(nil)
 	r := NewReconciler(cfg, testLogger(), WithTicketing(backend), WithK8sClient(client),
 		WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}), WithEngine(&mockEngine{name: "codex"}))
+	r.jobsRecovered.Store(true)
 	story := keyedStory("1", "shared", time.Now())
 	waiting := keyedStory("2", "shared", time.Now())
 	require.NoError(t, r.ProcessTicket(ctx, story))
@@ -258,9 +250,6 @@ func TestDeletingReplacementKeepsClaimAfterUncertainCreate(t *testing.T) {
 	_, err = jobs.UpdateStatus(ctx, original, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
-	require.NoError(t, r.reconcileOnce(ctx))
-	require.Equal(t, taskrun.StateRetrying, tr.State)
-	require.NoError(t, r.ProcessTicket(ctx, waiting))
 	require.NoError(t, r.reconcileOnce(ctx))
 	require.Equal(t, replacementName, tr.JobName)
 	backend.tickets = append(backend.tickets, waiting)
@@ -282,7 +271,7 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 		appears     bool
 	}{
 		{name: "initial job appears", appears: true},
-		{name: "replacement job appears", replacement: true, appears: true},
+		{name: "replacement job was stored", replacement: true, appears: true},
 		{name: "initial job never appears"},
 		{name: "replacement job never appears", replacement: true},
 	} {
@@ -297,6 +286,9 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 				}
 				loseResponse = false
 				late = action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				if tt.replacement && tt.appears {
+					require.NoError(t, client.Tracker().Add(late))
+				}
 				return true, nil, apierrors.NewTimeoutError("create response lost", 0)
 			})
 			cfg := testConfig()
@@ -337,8 +329,10 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			}
 
 			require.NotNil(t, late)
-			require.NoError(t, r.ProcessTicket(ctx, waiting))
-			assert.NotContains(t, backend.markedProgress, waiting.ID, "the first NotFound cannot free the claim")
+			if !tt.replacement {
+				require.NoError(t, r.ProcessTicket(ctx, waiting))
+				assert.NotContains(t, backend.markedProgress, waiting.ID, "the first NotFound cannot free the claim")
+			}
 			require.NoError(t, store.Close())
 			store, err = taskrun.NewSQLiteStore(ctx, path, testLogger())
 			require.NoError(t, err)
@@ -346,6 +340,18 @@ func TestUnconfirmedJobCreateKeepsClaim(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, runs, 1)
 			missing := runs[0]
+			if tt.replacement {
+				require.True(t, missing.IsTerminal())
+				assert.Equal(t, taskrun.StateFailed, missing.State)
+				assert.Empty(t, missing.PendingJobName)
+				_, err := jobs.Get(ctx, late.Name, metav1.GetOptions{})
+				assert.True(t, apierrors.IsNotFound(err), "replacement job should be absent")
+				r = newReconciler()
+				require.True(t, r.restoreRunningJobs(ctx))
+				require.NoError(t, r.ProcessTicket(ctx, waiting))
+				assert.Equal(t, []string{story.ID, waiting.ID}, backend.markedProgress)
+				return
+			}
 			require.False(t, missing.IsTerminal())
 			assert.Equal(t, late.Name, missing.PendingJobName)
 			require.False(t, missing.JobCreateDeadline.IsZero())

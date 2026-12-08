@@ -31,9 +31,7 @@ func (r *Reconciler) registerForReview(tr *taskrun.TaskRun, prURL string) {
 
 	title, description, repoURL := tr.TicketTitle, tr.TicketDescription, tr.RepoURL
 
-	r.mu.RLock()
-	cached, ok := r.ticketCache[tr.TicketID]
-	r.mu.RUnlock()
+	cached, ok := r.cachedTicketForRun(tr)
 	if ok {
 		title, description, repoURL = cached.Title, cached.Description, cached.RepoURL
 	}
@@ -66,7 +64,17 @@ func (r *Reconciler) restoreReviewTracking(ctx context.Context) {
 		return
 	}
 
-	restored, pending := reviewTrackingFromTaskRuns(runs, time.Now(), r.reviewRestorePRs)
+	// Only a run with a ticket lifecycle is watched for review comments. A
+	// review task's run reports whatever its agent writes, which may name
+	// a PR, and following that PR up would act on the request ID as if it
+	// were a ticket.
+	watched := make([]*taskrun.TaskRun, 0, len(runs))
+	for _, tr := range runs {
+		if r.hasTicketLifecycle(tr) {
+			watched = append(watched, tr)
+		}
+	}
+	restored, pending := reviewTrackingFromTaskRuns(watched, time.Now(), r.reviewRestorePRs)
 	r.reviewRestorePRs = pending
 	r.reviewRestorePending = len(pending) > 0
 	for _, pr := range restored {

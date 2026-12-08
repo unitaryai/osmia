@@ -24,16 +24,9 @@ func (r *Reconciler) concurrencyKey(ctx context.Context, ticket ticketing.Ticket
 	return key, true
 }
 
-func (r *Reconciler) maxConcurrentJobs() int {
-	if limit := r.config.GuardRails.MaxConcurrentJobs; limit > 0 {
-		return limit
-	}
-	return 5
-}
-
 func (r *Reconciler) claimTicketRun(ctx context.Context, tr *taskrun.TaskRun) (bool, error) {
-	r.admissionMu.Lock()
-	defer r.admissionMu.Unlock()
+	r.claimMu.Lock()
+	defer r.claimMu.Unlock()
 
 	claimed, err := r.taskRunStore.Claim(ctx, tr, r.maxConcurrentJobs())
 	if err != nil {
@@ -49,8 +42,8 @@ func (r *Reconciler) claimTicketRun(ctx context.Context, tr *taskrun.TaskRun) (b
 }
 
 func (r *Reconciler) finishAdmission(tr *taskrun.TaskRun) {
-	r.admissionMu.Lock()
-	defer r.admissionMu.Unlock()
+	r.claimMu.Lock()
+	defer r.claimMu.Unlock()
 	delete(r.launching, tr.ID)
 }
 

@@ -14,6 +14,11 @@ const (
 	// case: the existing ProcessIncidentEvent dispatch pipeline (no
 	// repository, no merge request, single engine, no approval gates).
 	NameIncidentTriage = "incident-triage"
+	// NameReview is the canonical name of the review use case: review
+	// tasks submitted over HTTP by an external system (read_only checkout
+	// of a repository at a given ref, result sent to a callback URL, no
+	// ticketing backend).
+	NameReview = "review"
 )
 
 // Registry holds registered use-case Definitions, keyed by name. It is

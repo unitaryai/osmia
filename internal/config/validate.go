@@ -5,10 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+
+	"github.com/unitaryai/osmia/internal/agentstream/adapters"
+	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
 // validateNonNegativeFloat returns an error if v < 0.
@@ -43,6 +48,50 @@ func validateStorePath(name, path string) error {
 				return fmt.Errorf("%s contains directory traversal component %q", name, "..")
 			}
 		}
+	}
+	return nil
+}
+
+// validateCallbacks refuses negative limits, allowed hosts that are not bare
+// host names, which would never match a callback URL's host, and allowed hosts
+// without a signing secret, which would never be sent a callback.
+func validateCallbacks(cb CallbacksConfig) error {
+	limits := []struct {
+		name  string
+		value int
+	}{
+		{"callbacks.max_attempts", cb.MaxAttempts},
+		{"callbacks.max_findings_bytes", cb.MaxFindingsBytes},
+		{"callbacks.request_timeout_seconds", cb.RequestTimeoutSeconds},
+	}
+	for _, l := range limits {
+		if l.value < 0 {
+			return fmt.Errorf("%s must not be negative, got %d", l.name, l.value)
+		}
+	}
+	for _, host := range cb.AllowedHosts {
+		if strings.TrimSpace(host) == "" || strings.ContainsAny(host, "/:@ ") {
+			return fmt.Errorf("callbacks.allowed_hosts entry %q must be a bare host name, without scheme, port or path", host)
+		}
+	}
+	if cb.SigningSecretKey != "" && cb.SigningSecret == "" {
+		return fmt.Errorf("callbacks.signing_secret_key is set but callbacks.signing_secret is not")
+	}
+	return validateCallbacksComplete(cb)
+}
+
+// validateCallbacksComplete refuses callbacks that are only half configured.
+// A callback needs both a signing secret and an allowed host, so with only
+// one of them every callback would be refused, which an operator who asked
+// for callbacks would easily miss. Setting neither turns callbacks off.
+func validateCallbacksComplete(cb CallbacksConfig) error {
+	hasSecret := cb.SigningSecret != ""
+	hasHosts := len(cb.AllowedHosts) > 0
+	if hasHosts && !hasSecret {
+		return fmt.Errorf("callbacks.allowed_hosts is set but callbacks.signing_secret is not")
+	}
+	if hasSecret && !hasHosts {
+		return fmt.Errorf("callbacks.signing_secret is set but callbacks.allowed_hosts is empty")
 	}
 	return nil
 }
@@ -111,9 +160,9 @@ func validateClaudeCodeNotBedrock(cc *ClaudeCodeEngineConfig) error {
 
 // validateOnlyClaudeCodeEngine refuses every setting that could give a task
 // to an engine other than Claude Code: the default, the fallback chain, the
-// tournament judge, the incident triage engine, and any other engine's block,
-// since a registered engine can be chosen by a ticket label, by routing or as
-// a tournament candidate.
+// tournament judge, the incident triage engine, the engines review tasks may
+// ask for, and any other engine's block, since a registered engine can be
+// chosen by a ticket label, by routing or as a tournament candidate.
 func validateOnlyClaudeCodeEngine(c *Config) error {
 	if d := c.Engines.Default; d != "" && d != claudeCodeEngine {
 		return otherEngineError("engines.default")
@@ -130,6 +179,11 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 	if e := c.IncidentTriage.Engine; e != "" && e != claudeCodeEngine {
 		return otherEngineError("incident_triage.engine")
 	}
+	for i, name := range c.ReviewTasks.AllowedEngines {
+		if c.ReviewTasks.Enabled && name != claudeCodeEngine {
+			return otherEngineError(fmt.Sprintf("review_tasks.allowed_engines[%d]", i))
+		}
+	}
 	blocks := []struct {
 		field string
 		set   bool
@@ -137,6 +191,7 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 		{"engines.aider", c.Engines.Aider != nil},
 		{"engines.cline", c.Engines.Cline != nil},
 		{"engines.codex", c.Engines.Codex != nil},
+		{"engines.command", c.Engines.Command != nil},
 		{"engines.opencode", c.Engines.OpenCode != nil},
 	}
 	for _, b := range blocks {
@@ -181,6 +236,19 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if cfg := c.Engines.Command; cfg != nil {
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("engines.command: %w", err)
+		}
+		if err := validateCommandResources(cfg); err != nil {
+			return err
+		}
+	} else if c.Engines.Default == command.Name ||
+		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
+		c.IncidentTriage.Engine == command.Name {
+		return fmt.Errorf("engines.command is required when the command engine is selected")
+	}
+
 	// Reject malformed agent pod annotations at startup. Otherwise the first
 	// sign would be every agent Job failing to create.
 	if errs := apivalidation.ValidateAnnotations(c.Execution.PodAnnotations, field.NewPath("execution", "pod_annotations")); len(errs) > 0 {
@@ -205,6 +273,14 @@ func (c *Config) Validate() error {
 		if err := validateFraction("memory.prune_threshold", c.Memory.PruneThreshold); err != nil {
 			return err
 		}
+	}
+
+	if err := validateCallbacks(c.Callbacks); err != nil {
+		return err
+	}
+
+	if err := validateReviewTasks(c); err != nil {
+		return err
 	}
 
 	if c.CompetitiveExecution.DefaultCandidates != 0 && c.CompetitiveExecution.DefaultCandidates < 2 {
@@ -254,6 +330,15 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Ticketing.Backend == "shortcut" {
+		labels, _ := c.Ticketing.Config["labels"].([]any)
+		for _, l := range labels {
+			if s, ok := l.(string); ok && strings.TrimSpace(s) == "" {
+				return fmt.Errorf("ticketing.config.labels on the shortcut backend must not contain a blank entry, which would match no story")
+			}
+		}
+	}
+
 	if c.Engines.ClaudeCode != nil {
 		sp := c.Engines.ClaudeCode.SessionPersistence
 		if sp.Enabled {
@@ -299,10 +384,23 @@ func (c *Config) Validate() error {
 		if err := validateClaudeCodeBedrock(cc); err != nil {
 			return err
 		}
+		if cc.Auth.Method == AuthMethodBedrock && c.ReviewTasks.Enabled {
+			if err := validateReviewTasksBedrock(c); err != nil {
+				return err
+			}
+		}
 		if cc.Auth.Method == AuthMethodBedrock && !cc.Auth.AllowOtherEngines {
 			if err := validateOnlyClaudeCodeEngine(c); err != nil {
 				return err
 			}
+		}
+	}
+	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
+		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
+	}
+	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {
+		if _, ok := adapters.ForEngine(c.Engines.configuredPromptEngine(judge)); !ok {
+			return fmt.Errorf("competitive_execution.judge_engine must name a configured prompt engine with a readable decision stream")
 		}
 	}
 
@@ -348,5 +446,23 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+func validateCommandResources(cfg *command.Config) error {
+	for _, setting := range []struct{ field, value string }{
+		{"resource_requests.cpu", cfg.ResourceRequests.CPU},
+		{"resource_requests.memory", cfg.ResourceRequests.Memory},
+		{"resource_limits.cpu", cfg.ResourceLimits.CPU},
+		{"resource_limits.memory", cfg.ResourceLimits.Memory},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		quantity, err := resource.ParseQuantity(setting.value)
+		if err != nil || quantity.Sign() < 0 {
+			return fmt.Errorf("engines.command.%s must be a non-negative resource quantity", setting.field)
+		}
+	}
 	return nil
 }

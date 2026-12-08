@@ -56,6 +56,7 @@ func TestPollStoryConcurrency(t *testing.T) {
 			r := NewReconciler(cfg, testLogger(), WithTicketing(tb), WithK8sClient(k8s),
 				WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}), WithTaskRunStore(store),
 				WithEngine(&mockEngine{name: "codex"}))
+			r.jobsRecovered.Store(true)
 
 			require.NoError(t, r.reconcileOnce(t.Context()))
 			jobs := k8s.BatchV1().Jobs("test-ns")
@@ -106,6 +107,7 @@ func TestPollAndWebhookClaimSameStory(t *testing.T) {
 	cfg.Engines.Default = "codex"
 	r := NewReconciler(cfg, testLogger(), WithTicketing(tb), WithK8sClient(k8s),
 		WithNamespace("test-ns"), WithJobBuilder(builder), WithEngine(&mockEngine{name: "codex"}))
+	r.jobsRecovered.Store(true)
 
 	pollDone := make(chan error, 1)
 	go func() { pollDone <- r.reconcileOnce(t.Context()) }()
@@ -132,6 +134,7 @@ func TestReviewFollowUpWaitsForParentStory(t *testing.T) {
 	r := NewReconciler(cfg, testLogger(), WithTicketing(tb), WithK8sClient(k8s),
 		WithNamespace("test-ns"), WithJobBuilder(&mockJobBuilder{}), WithReviewPoller(poller),
 		WithEngine(&mockEngine{name: "codex"}))
+	r.jobsRecovered.Store(true)
 	require.NoError(t, r.ProcessTicket(ctx, story))
 	poller.RequeueFollowUps([]reviewpoller.FollowUpRequest{{TicketID: story.ID, RepoURL: story.RepoURL}})
 

@@ -118,6 +118,10 @@ type rawEnvelope struct {
 // typed Parsed field populated. Unknown event types are returned with a
 // nil Parsed field and no error, so callers can safely ignore them.
 func ParseEvent(line []byte) (*StreamEvent, error) {
+	return parseEvent(line, nil)
+}
+
+func parseEvent(line []byte, parseResult func([]byte) (*ResultEvent, error)) (*StreamEvent, error) {
 	if len(line) == 0 {
 		return nil, fmt.Errorf("empty line")
 	}
@@ -159,6 +163,14 @@ func ParseEvent(line []byte) (*StreamEvent, error) {
 		ev.Parsed = &ce
 
 	case EventResult:
+		if parseResult != nil {
+			result, err := parseResult(line)
+			if err != nil {
+				return nil, err
+			}
+			ev.Parsed = result
+			break
+		}
 		var re ResultEvent
 		if err := json.Unmarshal(line, &re); err != nil {
 			return nil, fmt.Errorf("invalid result event: %w", err)

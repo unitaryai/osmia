@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,16 +31,22 @@ func TestShortcutWebhookDefersNewerStoryForKey(t *testing.T) {
 		case "/search/stories":
 			if r.URL.Query().Get("next") == "older" {
 				_, _ = io.WriteString(w, `{"data":[
-					{"id":1,"name":"First story","moved_at":"2026-01-01T00:00:00Z","description":"https://github.com/org/repo","custom_fields":[{"field_id":"key","value":"shared"}]}
+					{"id":1,"workflow_state_id":500,"name":"First story","moved_at":"2026-01-01T00:00:00Z","description":"https://github.com/org/repo","custom_fields":[{"field_id":"key","value":"shared"}]}
 				]}`)
 				return
 			}
 			_, _ = io.WriteString(w, `{"data":[
-				{"id":2,"name":"Second story","moved_at":"2026-01-02T00:00:00Z","description":"https://github.com/org/repo","custom_fields":[{"field_id":"key","value":"shared"}]}
+				{"id":2,"workflow_state_id":500,"name":"Second story","moved_at":"2026-01-02T00:00:00Z","description":"https://github.com/org/repo","custom_fields":[{"field_id":"key","value":"shared"}]}
 			],"next":"/search/stories?next=older"}`)
 		case "/stories/1":
 			_, _ = io.WriteString(w, `{"id":1,"workflow_state_id":500}`)
+		case "/member":
+			_, _ = io.WriteString(w, `{"id":"osmia-member"}`)
 		case "/stories/1/comments", "/stories/1/labels":
+			if r.Method == http.MethodGet {
+				_, _ = io.WriteString(w, "[]")
+				return
+			}
 			w.WriteHeader(http.StatusCreated)
 		default:
 			http.NotFound(w, r)
@@ -56,9 +64,26 @@ func TestShortcutWebhookDefersNewerStoryForKey(t *testing.T) {
 		Engines:     config.EnginesConfig{Default: "aider"},
 		Concurrency: config.ConcurrencyConfig{KeyFrom: &config.ConcurrencyKeySource{CustomField: "Use Case"}},
 	}
+	ready := make(chan struct{})
 	r := controller.NewReconciler(cfg, logger, controller.WithTicketing(shortcut),
+		controller.WithStartupReady(func() { close(ready) }),
 		controller.WithK8sClient(k8s), controller.WithNamespace(testNamespace),
 		controller.WithEngine(aider.New()), controller.WithJobBuilder(jobbuilder.NewJobBuilder(testNamespace)))
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		_ = r.Run(ctx, time.Hour)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-stopped
+	})
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller did not finish startup")
+	}
 	adapter := &webhookAdapter{reconciler: r, logger: logger, shortcutTickets: shortcut, shortcutKeyField: "Use Case"}
 
 	jobs := k8s.BatchV1().Jobs(testNamespace)

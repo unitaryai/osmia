@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -36,6 +37,8 @@ func (r *Reconciler) restoreRunningJobs(ctx context.Context) bool {
 
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
+	r.claimMu.Lock()
+	defer r.claimMu.Unlock()
 
 	if err := r.retryTerminalSaves(ctx); err != nil {
 		r.logger.WarnContext(ctx, "could not recover terminal task runs", "error", err)
@@ -361,7 +364,7 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 	if recoveryBlocked(r.taskRuns[tr.IdempotencyKey], tr) {
 		return false
 	}
-	r.taskRuns[tr.IdempotencyKey] = tr
+	r.trackRun(tr.IdempotencyKey, tr)
 	delete(r.engineChains, tr.IdempotencyKey)
 	if len(tr.EngineChain) > 0 {
 		// Runs persisted before the chain was recorded have none, and so
@@ -369,12 +372,15 @@ func (r *Reconciler) adoptTaskRun(tr *taskrun.TaskRun) bool {
 		r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	}
 
-	if _, cached := r.ticketCache[tr.TicketID]; !cached {
+	// Only a run that works on a ticket stands in for one in the ticket
+	// cache; any other run's TicketID is an ID of its own.
+	if _, cached := r.ticketCache[tr.TicketID]; !cached && r.hasTicketLifecycle(tr) {
 		r.ticketCache[tr.TicketID] = ticketing.Ticket{
 			ID:          tr.TicketID,
 			Title:       tr.TicketTitle,
 			Description: tr.TicketDescription,
 			RepoURL:     tr.RepoURL,
+			Labels:      slices.Clone(tr.TicketLabels),
 		}
 	}
 	return true

@@ -74,7 +74,7 @@ func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Tick
 
 	r.mu.Lock()
 	r.ticketCache[ticket.ID] = ticket
-	r.taskRuns[tr.IdempotencyKey] = tr
+	r.trackRun(tr.IdempotencyKey, tr)
 	// Need engine chain for resumption after the URL arrives.
 	r.engineChains[tr.IdempotencyKey] = tr.EngineChain
 	r.mu.Unlock()

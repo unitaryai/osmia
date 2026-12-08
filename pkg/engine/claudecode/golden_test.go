@@ -35,6 +35,7 @@ func freshTicketingTask() engine.Task {
 	return engine.Task{
 		ID:          "task-fresh-1",
 		TicketID:    "TICKET-100",
+		TaskRunID:   "tr-fresh-1",
 		Title:       "Fix login bug",
 		Description: "The login page returns a 500 error when the password is empty.",
 		TicketURL:   "https://example.atlassian.net/browse/TICKET-100",
@@ -77,10 +78,26 @@ func incidentShapedTask() engine.Task {
 	return engine.Task{
 		ID:          "task-incident-1",
 		TicketID:    "01HZINCIDENTXYZ",
+		TaskRunID:   "tr-incident-1",
 		Title:       "Database is down",
 		Description: "Customers reporting 500s",
 		TicketURL:   "https://app.incident.io/incidents/01HZINCIDENTXYZ",
 		Labels:      []string{"osmia:source:incident-io"},
+	}
+}
+
+// readOnlyReviewTask returns a task shaped like a merge request review: the
+// agent checks out the merge request's head read-only and never branches,
+// pushes, or opens a merge request.
+func readOnlyReviewTask() engine.Task {
+	return engine.Task{
+		ID:            "task-review-1",
+		TicketID:      "MR-12",
+		Title:         "Review merge request !12",
+		Description:   "Review the change for correctness bugs.",
+		RepoURL:       "https://gitlab.com/org/repo",
+		ExecutionMode: engine.ModeReadOnly,
+		CheckoutRef:   "refs/merge-requests/12/head",
 	}
 }
 
@@ -165,6 +182,11 @@ func TestGoldenBuildExecutionSpec(t *testing.T) {
 			},
 			goldenName: "execspec_incident_shaped.golden",
 		},
+		{
+			name:       "read-only review",
+			task:       readOnlyReviewTask(),
+			goldenName: "execspec_read_only_review.golden",
+		},
 	}
 
 	for _, tt := range tests {
@@ -191,6 +213,7 @@ func TestGoldenBuildPrompt(t *testing.T) {
 		{"session resume", sessionResumeTask(), "prompt_session_resume.golden"},
 		{"prior merge request", priorMergeRequestTask(), "prompt_prior_merge_request.golden"},
 		{"prior branch continuation", priorBranchTask(), "prompt_prior_branch.golden"},
+		{"read-only review", readOnlyReviewTask(), "prompt_read_only_review.golden"},
 	}
 
 	for _, tt := range tests {

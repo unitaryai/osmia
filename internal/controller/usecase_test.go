@@ -13,6 +13,7 @@ import (
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 func TestUseCaseFor(t *testing.T) {
@@ -51,11 +52,11 @@ func TestUseCaseFor(t *testing.T) {
 }
 
 func TestNewUseCaseRegistry(t *testing.T) {
-	reg := newUseCaseRegistry()
+	reg := newUseCaseRegistry(nil)
 
 	ticketing, ok := reg.Get(usecase.NameTicketing)
 	assert.True(t, ok)
-	assert.Equal(t, usecase.ModeClonePushMR, ticketing.ExecutionMode)
+	assert.Equal(t, engine.ModeClonePushMR, ticketing.ExecutionMode)
 	assert.Equal(t, usecase.Gates{
 		ApprovalGates:   true,
 		CostEstimation:  true,
@@ -65,13 +66,38 @@ func TestNewUseCaseRegistry(t *testing.T) {
 		MemoryQuery:     true,
 		NotifyStart:     true,
 		RepoURLRequired: true,
+		TicketLifecycle: true,
 		Tournament:      true,
 	}, ticketing.Gates)
 
 	incident, ok := reg.Get(usecase.NameIncidentTriage)
 	assert.True(t, ok)
-	assert.Equal(t, usecase.ModeAPIRead, incident.ExecutionMode)
-	assert.Equal(t, usecase.Gates{}, incident.Gates)
+	assert.Equal(t, engine.ModeAPIRead, incident.ExecutionMode)
+	assert.Equal(t, usecase.Gates{TicketLifecycle: true}, incident.Gates)
+
+	review, ok := reg.Get(usecase.NameReview)
+	assert.True(t, ok)
+	assert.Equal(t, engine.ModeReadOnly, review.ExecutionMode)
+	assert.Equal(t, usecase.Gates{GuardRails: true}, review.Gates)
+
+	assert.Nil(t, ticketing.Callback)
+	assert.Nil(t, incident.Callback)
+	assert.Nil(t, review.Callback)
+}
+
+// TestNewUseCaseRegistryRegistersCallbackHandler checks that every use case
+// gets the callback handler, so a run of either flow that carries a callback
+// URL calls back.
+func TestNewUseCaseRegistryRegistersCallbackHandler(t *testing.T) {
+	handler := testCallbackHandler(callbackSecret)
+
+	reg := newUseCaseRegistry(handler)
+
+	for _, name := range []string{usecase.NameIncidentTriage, usecase.NameReview, usecase.NameTicketing} {
+		def, ok := reg.Get(name)
+		require.True(t, ok, name)
+		assert.Same(t, handler, def.Callback, name)
+	}
 }
 
 // TestNewLaunchTaskRunSetsTenant pins that a TaskRun is tenanted at
@@ -94,6 +120,11 @@ func TestNewLaunchTaskRunSetsTenant(t *testing.T) {
 			useCase:    usecase.NameIncidentTriage,
 			wantTenant: taskrun.TenantIncidentTriage,
 		},
+		{
+			name:       "review",
+			useCase:    usecase.NameReview,
+			wantTenant: taskrun.TenantReview,
+		},
 	}
 
 	for _, tt := range tests {
@@ -115,6 +146,7 @@ func TestNewLaunchTaskRunSetsTenant(t *testing.T) {
 func TestTenantConstantsMatchUseCaseNames(t *testing.T) {
 	assert.Equal(t, usecase.NameTicketing, taskrun.TenantTicketing)
 	assert.Equal(t, usecase.NameIncidentTriage, taskrun.TenantIncidentTriage)
+	assert.Equal(t, usecase.NameReview, taskrun.TenantReview)
 }
 
 // TestTagTaskRun covers the helper that keeps UseCase and TenantID in step.

@@ -48,7 +48,8 @@ func (r *Reconciler) deleteWatchdogJob(ctx context.Context, tr *taskrun.TaskRun)
 }
 
 func (r *Reconciler) finishWatchdogTermination(ctx context.Context, tr *taskrun.TaskRun, reason string) {
-	r.handleJobFailed(ctx, tr, reason)
+	format, streams := r.streamFormatFor(tr.CurrentEngine)
+	r.failJob(ctx, tr, reason, !streams || !format.FinalResult)
 	if r.approvalBackend != nil {
 		_ = r.approvalBackend.CancelPending(ctx, tr.ID)
 	}

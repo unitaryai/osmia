@@ -264,6 +264,10 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 // Transition attempts to move the TaskRun to the given target state.
 // It returns an error if the transition is not valid.
 func (tr *TaskRun) Transition(target State) error {
+	if tr.State == StateNeedsHuman && target == StateSucceeded && tr.ApprovalGateType == "pre_merge" {
+		tr.State, tr.UpdatedAt = target, time.Now()
+		return nil
+	}
 	allowed, ok := validTransitions[tr.State]
 	if !ok {
 		return fmt.Errorf("no transitions defined from state %q", tr.State)

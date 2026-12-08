@@ -141,6 +141,41 @@ func TestRelaunchClearsPreviousResult(t *testing.T) {
 	}
 }
 
+func TestLaunchFallbackJobPersistsWithoutHoldingReconcilerLock(t *testing.T) {
+	tr := retryingTaskRunWithFailedResult()
+	r := relaunchReconciler(tr, fake.NewSimpleClientset())
+	store := &saveObserverStore{
+		snapshotStore: &snapshotStore{MemoryStore: taskrun.NewMemoryStore()},
+		observe: func() {
+			require.True(t, r.mu.TryLock(), "store write must leave the reconciler lock available")
+			r.mu.Unlock()
+		},
+	}
+	r.taskRunStore = store
+
+	r.launchFallbackJob(context.Background(), tr, "codex")
+
+	launchedJob := tr.JobName
+	require.NotEmpty(t, launchedJob)
+	tr.JobName = "unsaved-change"
+
+	saved, err := store.Get(context.Background(), tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateRunning, saved.State)
+	assert.Equal(t, launchedJob, saved.JobName)
+	assert.Nil(t, saved.Result)
+}
+
+type saveObserverStore struct {
+	*snapshotStore
+	observe func()
+}
+
+func (s *saveObserverStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	s.observe()
+	return s.snapshotStore.Save(ctx, tr)
+}
+
 // TestLaunchRetryJobKeepsResultWhenJobCreateFails checks that the previous
 // result survives a launch that never created a Job, since nothing replaced
 // that attempt.

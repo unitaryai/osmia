@@ -7,8 +7,8 @@ import (
 
 // JudgeDecision is the structured output expected from the judge run.
 type JudgeDecision struct {
-	// WinnerIndex is the zero-based index into the candidates slice.
-	WinnerIndex int `json:"winner_index"`
+	// WinnerIndex is the required zero-based index into the candidates slice.
+	WinnerIndex *int `json:"winner_index"`
 	// Reasoning explains why this candidate was chosen.
 	Reasoning string `json:"reasoning"`
 }

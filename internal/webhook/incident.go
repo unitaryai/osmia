@@ -218,12 +218,15 @@ func (s *Server) handleIncidentIO(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A refusal for capacity or start-up is answered with 429 or 503 and
+	// Retry-After, any other error with 500. incident.io retries every
+	// non-2xx answer with backoff for 24 hours, so a refused incident is
+	// delivered again rather than lost.
 	if err := s.incidentHandler.HandleIncidentEvent(r.Context(), evt); err != nil {
-		s.logger.Error("incident.io handler returned error",
+		s.logger.Info("incident.io event not accepted",
 			slog.String("event_type", evt.EventType),
-			slog.String("incident_id", evt.Incident.ID),
-			slog.String("error", err.Error()))
-		http.Error(w, "internal error", http.StatusInternalServerError)
+			slog.String("incident_id", evt.Incident.ID))
+		s.writeEventError(w, "incident-io", err)
 		return
 	}
 

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -436,6 +437,30 @@ func TestBuildExecutionSpec(t *testing.T) {
 				assert.Contains(t, spec.Command, "--fallback-model")
 				assert.Contains(t, spec.Command, "haiku")
 				assert.NotContains(t, spec.Command, "sonnet")
+			},
+		},
+		{
+			name: "model for the run is passed as --model",
+			task: baseTask,
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+				Model:          "example-model",
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				idx := slices.Index(spec.Command, "--model")
+				require.GreaterOrEqual(t, idx, 0, "--model must be passed")
+				require.Less(t, idx+1, len(spec.Command))
+				assert.Equal(t, "example-model", spec.Command[idx+1])
+			},
+		},
+		{
+			name: "no model for the run omits --model",
+			task: baseTask,
+			config: engine.EngineConfig{
+				TimeoutSeconds: 3600,
+			},
+			check: func(t *testing.T, spec *engine.ExecutionSpec) {
+				assert.NotContains(t, spec.Command, "--model")
 			},
 		},
 		{

@@ -5,7 +5,7 @@
 
 ## Overview
 
-Execution engines wrap AI coding tools (Claude Code, OpenAI Codex, Aider and others) and produce engine-agnostic `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs. Because the spec is separate from the Job, you can test engines without a cluster, run several AI tools from one controller, and add non-Kubernetes runtimes later.
+Execution engines wrap tools such as Claude Code, OpenAI Codex or an installation-configured command. They produce `ExecutionSpec` structs that the JobBuilder translates into Kubernetes Jobs.
 
 ## Interface summary
 
@@ -67,20 +67,21 @@ On first attempts, the controller does not set either field. When session persis
 
 #### Execution modes
 
-`Task.ExecutionMode` says how the agent treats the repository. Every built-in engine reads it through `Task.ResolveExecutionMode()`, which also rejects a task that does not fit its mode (an unknown mode, a missing `RepoURL`, or a `CheckoutRef` that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as `deadbeef`, must be given as a full ref: `refs/heads/deadbeef`. The same applies to a branch starting with `+`, which git would otherwise read as a refspec force marker: `refs/heads/+feature`.
+`Task.ExecutionMode` says how the agent treats the repository. The prompt-driven engines read it through `Task.ResolveExecutionMode()`, which also rejects a task that does not fit its mode (an unknown mode, a missing `RepoURL`, or a `CheckoutRef` that is not a plain git ref, including an abbreviated commit ID, which cannot be fetched from a remote; use the full 40- or 64-character object ID). A branch whose name looks like a commit ID, such as `deadbeef`, must be given as a full ref: `refs/heads/deadbeef`. The same applies to a branch starting with `+`, which git would otherwise read as a refspec force marker: `refs/heads/+feature`.
 
 | Mode | What the agent does | Selected when |
 |---|---|---|
 | `clone_push_mr` | Clones the repository, branches, commits, pushes and opens a merge request | `ExecutionMode` is empty and `RepoURL` is set (the ticketing default), or set explicitly |
-| `read_only` | Clones the repository and checks out `CheckoutRef` detached (the default branch when it is empty, even in a reused workspace), then reports in `result.json`. It never branches, commits, pushes or opens a merge request | Set explicitly; requires `RepoURL` |
+| `read_only` | Clones the repository and checks out `CheckoutRef` detached (the default branch when it is empty, even in a reused workspace), then reports in `result.json`. The agent is told never to branch, commit, push or open a merge request; the agent still has whatever SCM credentials the run is given | Set explicitly; requires `RepoURL` |
 | `api_read` | Works in `/workspace` with no checkout and only calls SCM or ticketing APIs (incident triage) | `ExecutionMode` is empty and `RepoURL` is empty, or set explicitly |
 
-Leaving `ExecutionMode` empty keeps the prompts and specs every engine produced before modes existed. An explicitly set mode is passed to the agent container as `OSMIA_EXECUTION_MODE`, after the engine configuration's own environment so it cannot be overridden.
+Leaving `ExecutionMode` empty keeps the prompts and specs the prompt-driven engines produced before modes existed. These engines pass an explicitly set mode to the agent container as `OSMIA_EXECUTION_MODE`, after the engine configuration's own environment so it cannot be overridden.
 
 How each engine enforces `read_only`:
 
-- **All engines**: the prompt's instructions are replaced by the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.
+- **Prompt-driven engines** use the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.
 - **Claude Code**: the job spec also denies `git push`, `git commit`, `git checkout -b`/`-B`, `git switch -c`/`-C`/`--create`/`--force-create`, `glab mr create` and `gh pr create` through `--disallowedTools`, after any configured `tool_blacklist`. These rules match by command prefix, so they stop the usual spellings rather than every one.
+- **Command** rejects `read_only` tasks before creating a job.
 
 The agent still clones with whatever SCM token the deployment injects. For a guarantee that does not depend on the agent, give `read_only` work a token with read-only scope.
 
@@ -279,6 +280,7 @@ The `PostToolUse` hook writes heartbeat telemetry to `/workspace/heartbeat.json`
 |---|---|---|
 | `ANTHROPIC_API_KEY` | K8s Secret `osmia-anthropic-key` | API authentication |
 | `OSMIA_TASK_ID` | Controller | Unique task identifier |
+| `OSMIA_TASK_RUN_ID` | Controller | Task run identifier, shared across its retries |
 | `OSMIA_TICKET_ID` | Controller | Source ticket identifier |
 | `OSMIA_REPO_URL` | Ticket | Repository to work on |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Engine | Always set to `1` |
@@ -783,6 +785,7 @@ Codex reads repository conventions from `AGENTS.md` (rather than `CLAUDE.md`). I
 |---|---|---|
 | `OPENAI_API_KEY` | K8s Secret `openai-api-key` | API authentication |
 | `OSMIA_TASK_ID` | Controller | Unique task identifier |
+| `OSMIA_TASK_RUN_ID` | Controller | Task run identifier, shared across its retries |
 | `OSMIA_TICKET_ID` | Controller | Source ticket identifier |
 | `OSMIA_REPO_URL` | Ticket | Repository to work on |
 
@@ -933,6 +936,14 @@ When `mcp_enabled: true` is set in the engine configuration, the `--mcp` flag is
 
 Cline does not support a hooks system. Guard rails are appended directly to the task prompt.
 
+### Command
+
+The `command` engine runs the configured image and argument list directly, without a shell or a prompt. Enable it with [`engines.command`](../getting-started/configuration.md#command-engine) and select it with the `osmia:engine:command` ticket label or as the configured default. Review follow-ups and tournament judging require a prompt-driven engine.
+
+The tool writes NDJSON to stdout, ending with a result such as `{"type":"result","success":true,"summary":"Checks passed"}`. The boolean `success` and string `summary` are required. Include `branch_name` or `merge_request_url` when available. Use stdout for diagnostics too, so the tool writes them in order. Print the result line, then exit without writing anything else to stdout or stderr. Kubernetes combines both streams in the pod logs Osmia reads. A line after the result makes the run fail without an automatic relaunch. [Kubernetes logging](https://kubernetes.io/docs/concepts/cluster-administration/logging/).
+
+A clean exit requires a valid final result to succeed. A result with `success: false` reports the summary as the failure reason. If the running log stream misses the result, Osmia reads the completed pod's logs again. If those logs remain unreadable, the TaskRun fails without relaunching the tool.
+
 ## Engine selection
 
 The controller selects engines in this order:
@@ -1002,11 +1013,7 @@ func (e *MyEngine) BuildExecutionSpec(task engine.Task, config engine.EngineConf
     return &engine.ExecutionSpec{
         Image:   image,
         Command: []string{"my-cli", "--prompt", prompt},
-        Env: map[string]string{
-            "OSMIA_TASK_ID":   task.ID,
-            "OSMIA_TICKET_ID": task.TicketID,
-            "OSMIA_REPO_URL":  task.RepoURL,
-        },
+        Env:     task.Environment(),
         SecretEnv: map[string]string{
             "MY_API_KEY": "my-api-key-secret",
         },

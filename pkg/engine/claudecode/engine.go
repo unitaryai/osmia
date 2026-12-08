@@ -214,6 +214,16 @@ func (e *ClaudeCodeEngine) APIKeyKeyCandidates() []string {
 // implements the CredentialHints capability interface.
 var _ engine.CredentialHints = (*ClaudeCodeEngine)(nil)
 
+// SupportsModelSelection reports that Claude Code honours
+// EngineConfig.Model, which it passes to the CLI as --model.
+func (e *ClaudeCodeEngine) SupportsModelSelection() bool {
+	return true
+}
+
+// var _ engine.ModelSelector asserts at compile time that ClaudeCodeEngine
+// implements the ModelSelector capability interface.
+var _ engine.ModelSelector = (*ClaudeCodeEngine)(nil)
+
 // effectiveMaxTurns returns the configured max turns, falling back to the
 // package default when none was set.
 func (e *ClaudeCodeEngine) effectiveMaxTurns() int {
@@ -284,6 +294,13 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 		command = append(command, "--json-schema", jsonSchema)
 	}
 
+	// A model chosen for this run wins over ANTHROPIC_MODEL, including the
+	// one pinned for Bedrock, because the CLI flag takes precedence over the
+	// environment.
+	if config.Model != "" {
+		command = append(command, "--model", config.Model)
+	}
+
 	// Resolve fallback model: config takes precedence over engine-level default.
 	fallbackModel := config.FallbackModel
 	if fallbackModel == "" {
@@ -329,12 +346,8 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 	// Append agent teams flags when teams are enabled.
 	command = append(command, TeamsFlags(e.teamsConfig)...)
 
-	env := map[string]string{
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-		"OSMIA_TASK_ID":   task.ID,
-		"OSMIA_TICKET_ID": task.TicketID,
-		"OSMIA_REPO_URL":  task.RepoURL,
-	}
+	env := task.Environment()
+	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
 
 	// Merge teams environment variables when teams are enabled.
 	for k, v := range TeamsEnvVars(e.teamsConfig) {

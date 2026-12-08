@@ -78,6 +78,7 @@ nav:
   - API Reference:
       - Overview: api/index.md
       - Webhook API: api/webhooks.md
+      - Review Task API: api/review-tasks.md
       - Callback API: api/callbacks.md
       - Plugin gRPC API: api/plugins.md
   - Community:

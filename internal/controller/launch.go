@@ -252,7 +252,10 @@ func (r *Reconciler) createInitialJob(ctx context.Context, tr *taskrun.TaskRun, 
 	return r.createJob(ctx, tr, job)
 }
 
-const jobCreateTimeout = 30 * time.Second
+const (
+	jobCreateTimeout = 30 * time.Second
+	jobLookupTimeout = 5 * time.Second
+)
 
 // Start settling at the client deadline so the wait exceeds kube-apiserver's default 60-second request timeout.
 const jobCreateSettleWindow = 2 * time.Minute
@@ -281,7 +284,7 @@ func (r *Reconciler) createJob(ctx context.Context, tr *taskrun.TaskRun, job *ba
 		return created, err
 	}
 
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobLookupTimeout)
 	defer cancel()
 	existing, lookupErr := r.taskRunJob(checkCtx, job.Name)
 	if lookupErr == nil && existing != nil {
@@ -305,6 +308,8 @@ func jobCreateRejected(err error) bool {
 }
 
 func (r *Reconciler) lookupPendingJob(ctx context.Context, tr *taskrun.TaskRun, name string) (*batchv1.Job, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, jobLookupTimeout)
+	defer cancel()
 	job, err := r.taskRunJob(ctx, name)
 	waiting := job == nil && err == nil && time.Since(tr.JobCreateDeadline) < jobCreateSettleWindow
 	return job, waiting, err

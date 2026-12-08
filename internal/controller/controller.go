@@ -187,6 +187,9 @@ type Reconciler struct {
 	// taskRunToTournament maps a candidate or judge task run ID to its tournament ID.
 	taskRunToTournament map[string]string
 
+	// Tournament Jobs without a coordinator still occupy admission capacity.
+	uncoordinatedTournamentJobs map[string]struct{}
+
 	// reviewPoller monitors open PRs/MRs for review comments and emits
 	// follow-up task requests. Nil when review response is disabled.
 	reviewPoller *reviewpoller.Poller
@@ -1831,7 +1834,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 // updates the run's notification, and extracts what the run learned into
 // episodic memory.
 func (r *Reconciler) reportFailedRunOnTicket(ctx context.Context, tr *taskrun.TaskRun, reason string) {
-	if r.ticketing != nil {
+	if r.ticketing != nil && !tr.PendingMissingJobReport {
 		if err := r.ticketing.MarkFailed(ctx, tr.TicketID, reason); err != nil {
 			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
 				"ticket_id", tr.TicketID,
@@ -1955,12 +1958,12 @@ func (r *Reconciler) maxConcurrentJobs() int {
 	return defaultMaxConcurrentJobs
 }
 
-// activeJobCount returns the number of currently active (non-terminal) TaskRuns.
+// activeJobCount counts active TaskRuns and uncoordinated tournament Jobs.
 func (r *Reconciler) activeJobCount() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	count := 0
+	count := len(r.uncoordinatedTournamentJobs)
 	for _, tr := range r.taskRuns {
 		if !tr.IsTerminal() && tr.State != taskrun.StateQueued {
 			count++
@@ -3348,8 +3351,6 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 		)
 	}
 
-	metrics.ActiveJobs.Inc()
-
 	if r.engineEmitsStream(tr.CurrentEngine) {
 		r.startStreamReader(ctx, tr)
 	}
@@ -3862,9 +3863,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 	}
 
 	if len(candidateTaskRunIDs) < 2 {
-		if len(candidateTaskRunIDs) == 1 {
-			r.recoverClaims.Store(true)
-		}
+		r.trackUncoordinatedTournamentJobs(createdTaskRuns...)
 		return fmt.Errorf("only %d tournament candidates launched (need at least 2)", len(candidateTaskRunIDs))
 	}
 
@@ -3877,7 +3876,7 @@ func (r *Reconciler) launchTournament(ctx context.Context, ticket ticketing.Tick
 		MaxConcurrentTournaments:  cfg.MaxConcurrentTournaments,
 	}
 	if _, err := r.tournamentCoordinator.StartTournament(ctx, tournamentID, ticket.ID, candidateTaskRunIDs, tournamentCfg); err != nil {
-		r.recoverClaims.Store(true)
+		r.trackUncoordinatedTournamentJobs(createdTaskRuns...)
 		return fmt.Errorf("starting tournament: %w", err)
 	}
 

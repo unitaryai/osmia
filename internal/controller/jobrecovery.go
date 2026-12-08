@@ -159,18 +159,20 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 			return err
 		}
 		*tr = saved
+		r.releaseUncoordinatedTournamentJob(tr.ID)
 		return nil
 	}
 	if tr.TournamentID != "" {
-		if jobFinished(job) {
-			expireTicketClaim(tr)
-			return r.taskRunStore.Save(ctx, tr)
+		if !jobFinished(job) {
+			r.trackUncoordinatedTournamentJobs(tr)
+			counts.tournament++
+			return nil
 		}
-		// Tournament progress is held by the in-memory coordinator, which
-		// a restart has lost; a lone candidate cannot be completed.
-		// Keep the rows active while the surviving Jobs still occupy capacity.
-		counts.tournament++
-		r.recoverClaims.Store(true)
+		expireTicketClaim(tr)
+		if err := r.taskRunStore.Save(ctx, tr); err != nil {
+			return err
+		}
+		r.releaseUncoordinatedTournamentJob(tr.ID)
 		return nil
 	}
 
@@ -191,6 +193,27 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		counts.restored++
 	}
 	return nil
+}
+
+func (r *Reconciler) trackUncoordinatedTournamentJobs(runs ...*taskrun.TaskRun) {
+	if len(runs) == 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.uncoordinatedTournamentJobs == nil {
+		r.uncoordinatedTournamentJobs = make(map[string]struct{})
+	}
+	for _, tr := range runs {
+		r.uncoordinatedTournamentJobs[tr.ID] = struct{}{}
+	}
+	r.mu.Unlock()
+	r.recoverClaims.Store(true)
+}
+
+func (r *Reconciler) releaseUncoordinatedTournamentJob(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.uncoordinatedTournamentJobs, id)
 }
 
 func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRun, name string) {
@@ -246,7 +269,7 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 	}
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
-		if !tr.Claimed {
+		if !tr.Claimed && !tr.PendingMissingJobReport {
 			continue
 		}
 		ticketID := recoveryTicketID(tr)
@@ -305,8 +328,14 @@ func recoveryTicketID(tr *taskrun.TaskRun) string {
 func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.mu.Lock()
 	tr.ClearPendingJob()
+	tr.PendingMissingJobReport = r.ticketing != nil && r.hasTicketLifecycle(tr)
+	pendingReport := tr.PendingMissingJobReport
 	r.mu.Unlock()
-	return r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
+	err := r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
+	if pendingReport {
+		r.recoverClaims.Store(true)
+	}
+	return err
 }
 
 func unconfirmedInitialStory(tr *taskrun.TaskRun) bool {
@@ -320,7 +349,10 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 		return r.markRelaunchRunning(tr, job.Name)
 	}
 
-	progressPending := unconfirmedInitialStory(tr) && !r.tryMarkRecoveredStoryInProgress(ctx, tr)
+	var progressPending, commentPending bool
+	if unconfirmedInitialStory(tr) {
+		progressPending, commentPending = r.updateRecoveredStoryProgress(ctx, tr, false)
+	}
 
 	r.mu.Lock()
 	if tr.State != taskrun.StateRunning {
@@ -334,6 +366,7 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 	tr.JobName = job.Name
 	tr.ClearPendingJob()
 	tr.PendingMarkInProgress = tr.PendingMarkInProgress || progressPending
+	tr.PendingStartComment = tr.PendingStartComment || commentPending
 	r.mu.Unlock()
 
 	if needsSecretOwner {
@@ -348,27 +381,41 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 // backend cannot hold up startup recovery or the Job poll.
 var recoveredStatusUpdateTimeout = 10 * time.Second
 
-// tryMarkRecoveredStoryInProgress reports whether the update has settled.
-func (r *Reconciler) tryMarkRecoveredStoryInProgress(ctx context.Context, tr *taskrun.TaskRun) bool {
+// updateRecoveredStoryProgress reports which parts of the update are still due.
+func (r *Reconciler) updateRecoveredStoryProgress(ctx context.Context, tr *taskrun.TaskRun, commentOnly bool) (pending, commentPending bool) {
 	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 	defer cancel()
-	err := r.markRunInProgress(ctx, tr)
+	var err error
+	if commentOnly {
+		backend, ok := r.ticketing.(ticketing.RunStartCommenter)
+		if !ok {
+			return false, false
+		}
+		err = backend.RetryRunStartComment(ctx, tr.TicketID, tr.ID)
+	} else {
+		err = r.markRunInProgress(ctx, tr)
+	}
 	if err == nil {
-		return true
+		return false, false
 	}
 	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
 		r.logger.WarnContext(ctx, "ticket not found while marking recovered run in progress", "ticket_id", tr.TicketID, "error", err)
-		return true
+		return false, false
 	}
 	r.logger.WarnContext(ctx, "will retry marking recovered run in progress", "ticket_id", tr.TicketID, "error", err)
-	return false
+	return true, commentOnly || errors.Is(err, ticketing.ErrRunStartCommentPending)
 }
 
 func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRun) {
 	r.mu.RLock()
 	retry := tr.PendingMarkInProgress && !tr.IsTerminal()
+	commentOnly := tr.PendingStartComment
 	r.mu.RUnlock()
-	if !retry || !r.tryMarkRecoveredStoryInProgress(ctx, tr) {
+	if !retry {
+		return
+	}
+	pending, commentPending := r.updateRecoveredStoryProgress(ctx, tr, commentOnly)
+	if pending && commentPending == commentOnly {
 		return
 	}
 
@@ -383,13 +430,15 @@ func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRu
 	}
 	saved := *tr
 	r.mu.RUnlock()
-	saved.PendingMarkInProgress = false
+	saved.PendingMarkInProgress = pending
+	saved.PendingStartComment = commentPending
 	if err := r.taskRunStore.Save(ctx, &saved); err != nil {
 		r.logger.ErrorContext(ctx, "failed to save ticket progress update", "task_run_id", tr.ID, "error", err)
 		return
 	}
 	r.mu.Lock()
-	tr.PendingMarkInProgress = false
+	tr.PendingMarkInProgress = pending
+	tr.PendingStartComment = commentPending
 	r.mu.Unlock()
 }
 

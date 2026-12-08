@@ -22,13 +22,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/tournament"
+	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing/shortcut"
 )
@@ -405,7 +408,8 @@ func TestTournamentRunsAreNotReadopted(t *testing.T) {
 	got := restarted.adoptRunningJobs(ctx, runs, nil)
 
 	assert.Equal(t, jobRecoveryCounts{tournament: 3}, got)
-	assert.Zero(t, restarted.activeJobCount())
+	assert.Empty(t, restarted.taskRuns)
+	assert.Equal(t, 3, restarted.activeJobCount())
 }
 
 // TestTick_HoldsNewWorkUntilRecovered checks that while recovery is
@@ -907,6 +911,81 @@ func TestRecoveryDoesNotRepeatStartCommentWhenStoryProgressStalls(t *testing.T) 
 	assert.Len(t, comments, 1)
 }
 
+func TestRecoveryRetriesStartCommentWithoutMovingStory(t *testing.T) {
+	ctx := t.Context()
+	tr := runningRun("tr-stall", "k-stall", "", time.Now())
+	tr.State = taskrun.StateQueued
+	tr.Claimed = true
+	tr.PendingJobName = "job-stall"
+	store := taskrun.NewMemoryStore()
+	require.NoError(t, store.Save(ctx, tr))
+	client := fake.NewSimpleClientset(agentJob(tr.PendingJobName))
+
+	comments := []map[string]string{}
+	state := 1
+	var commentAttempts int
+	transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+		body := "{}"
+		switch req.Method + " " + req.URL.Path {
+		case "GET /member":
+			body = `{"id":"osmia"}`
+		case "GET /stories/" + tr.TicketID + "/comments":
+			payload, err := json.Marshal(comments)
+			require.NoError(t, err)
+			body = string(payload)
+		case "POST /stories/" + tr.TicketID + "/comments":
+			commentAttempts++
+			if commentAttempts == 1 {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+			var comment map[string]string
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&comment))
+			comment["author_id"] = "osmia"
+			comments = append(comments, comment)
+		case "GET /workflows":
+			body = `[{"id":1,"states":[{"id":1,"name":"Ready"},{"id":2,"name":"In Progress"},{"id":3,"name":"Review"}]}]`
+		case "GET /stories/" + tr.TicketID:
+			body = fmt.Sprintf(`{"workflow_state_id":%d}`, state)
+		case "PUT /stories/" + tr.TicketID:
+			var update map[string]int
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&update))
+			state = update["workflow_state_id"]
+		case "GET /search/stories":
+			body = `{"data":[]}`
+		default:
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	restart := func(options ...ReconcilerOption) *Reconciler {
+		backend := shortcut.NewShortcutBackend("test-token", 1, testLogger(), shortcut.WithBaseURL("https://shortcut.invalid"),
+			shortcut.WithHTTPClient(&http.Client{Transport: transport}), shortcut.WithInProgressStateName("In Progress"))
+		require.NoError(t, backend.Init(ctx))
+		return NewReconciler(testConfig(), testLogger(), append([]ReconcilerOption{
+			WithTaskRunStore(store), WithTicketing(backend), WithK8sClient(client), WithNamespace(recoveryNamespace),
+		}, options...)...)
+	}
+
+	r := restart()
+	require.True(t, r.restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.StateRunning, saved.State)
+	require.True(t, saved.PendingMarkInProgress)
+	require.Equal(t, 2, state)
+	require.Empty(t, comments)
+	state = 3
+
+	r = restart()
+	require.True(t, r.restoreRunningJobs(ctx))
+	require.True(t, r.tick(ctx, true))
+	saved, err = store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.PendingMarkInProgress)
+	assert.Equal(t, 3, state)
+	assert.Len(t, comments, 1)
+}
+
 type recoveryTicketBackend struct {
 	*mockTicketing
 	fetch func() error
@@ -1051,6 +1130,7 @@ func TestTournamentSettlesUnusedClaims(t *testing.T) {
 			cfg.Engines.Default = "claude-code"
 			cfg.Engines.FallbackEngines = []string{"aider", "codex"}
 			cfg.CompetitiveExecution = config.CompetitiveExecutionConfig{Enabled: true, DefaultCandidates: 3}
+			cfg.GuardRails.MaxConcurrentJobs = 1
 			first, second, third := &mockEngine{name: "claude-code"}, &mockEngine{name: "aider"}, &mockEngine{name: "codex"}
 			buildErr := errors.New("spec unavailable")
 			if partial {
@@ -1078,6 +1158,9 @@ func TestTournamentSettlesUnusedClaims(t *testing.T) {
 				}
 				if partial {
 					require.False(t, tr.IsTerminal())
+					r.jobsRecovered.Store(true)
+					err := r.AdmitTicket(ctx, keyedStory("waiting", "", time.Now()))
+					require.ErrorIs(t, err, webhook.ErrTicketsAtCapacity)
 					require.True(t, r.tick(ctx, true))
 					jobs := k8s.BatchV1().Jobs(recoveryNamespace)
 					job, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
@@ -1086,6 +1169,7 @@ func TestTournamentSettlesUnusedClaims(t *testing.T) {
 					_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
 					require.NoError(t, err)
 					require.True(t, r.tick(ctx, true))
+					assert.Zero(t, r.activeJobCount())
 					tr, err = store.Get(ctx, tr.ID)
 					require.NoError(t, err)
 				}
@@ -1141,6 +1225,36 @@ func TestRecoveryRetriesMissingJobReportAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, saved.IsTerminal())
 	assert.Empty(t, backend.markedFailed)
+	require.True(t, saved.PendingMissingJobReport)
+
+	backend.err = nil
+	r := restart()
+	require.True(t, r.restoreRunningJobs(ctx))
+	require.True(t, r.restoreRunningJobs(ctx))
+	assert.Equal(t, []string{tr.TicketID}, backend.markedFailed)
+}
+
+func TestRecoveryRetriesMissingReplacementJobReportAfterRestart(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-missing", "missing", "gone", time.Now())
+	tr.Claimed = true
+	tr.State = taskrun.StateRetrying
+	tr.PendingJobName = "replacement"
+	tr.RetryCount = 1
+	tr.MaxRetries = 2
+	require.NoError(t, store.Save(ctx, tr))
+	backend := &missingJobReportBackend{mockTicketing: newMockTicketing(nil), err: errors.New("ticket backend unavailable")}
+	restart := func() *Reconciler {
+		return NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+			WithK8sClient(fake.NewSimpleClientset()), WithNamespace(recoveryNamespace))
+	}
+	require.True(t, restart().restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.IsTerminal())
+	assert.Empty(t, backend.markedFailed)
+	require.True(t, saved.PendingMissingJobReport)
 
 	backend.err = nil
 	r := restart()
@@ -1185,4 +1299,45 @@ func TestRecoveryRetriesTimedOutKeyLookup(t *testing.T) {
 	saved, err := store.Get(t.Context(), tr.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "shared", saved.ConcurrencyKey)
+}
+
+func TestRecoveryRetriesTimedOutJobLookup(t *testing.T) {
+	ctx := t.Context()
+	store := taskrun.NewMemoryStore()
+	tr := runningRun("tr-live", "live", "agent-job", time.Now())
+	tr.Claimed = true
+	require.NoError(t, store.Save(ctx, tr))
+	timeout := true
+	client, err := kubernetes.NewForConfig(&rest.Config{
+		Host: "http://kubernetes.invalid",
+		Transport: jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+			deadline, ok := req.Context().Deadline()
+			if assert.True(t, ok, "recovery job lookup must have a deadline") {
+				assert.WithinDuration(t, time.Now().Add(5*time.Second), deadline, time.Second)
+			}
+			if timeout {
+				return nil, context.DeadlineExceeded
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"kind":"Job","apiVersion":"batch/v1","metadata":{"name":"agent-job"}}`)),
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+	backend := newMockTicketing(nil)
+	r := NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(store),
+		WithK8sClient(client), WithNamespace(recoveryNamespace))
+
+	require.False(t, r.restoreRunningJobs(ctx))
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateRunning, saved.State)
+	assert.Empty(t, backend.markedFailed)
+
+	timeout = false
+	require.True(t, r.restoreRunningJobs(ctx))
+	_, adopted := r.GetTaskRun(tr.IdempotencyKey)
+	assert.True(t, adopted)
 }

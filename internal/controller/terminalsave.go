@@ -10,7 +10,10 @@ import (
 func (r *Reconciler) saveTerminalRun(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.terminalMu.Lock()
 	defer r.terminalMu.Unlock()
+	return r.saveTerminalRunLocked(ctx, tr)
+}
 
+func (r *Reconciler) saveTerminalRunLocked(ctx context.Context, tr *taskrun.TaskRun) error {
 	err := r.taskRunStore.Save(ctx, tr)
 	if err != nil {
 		if r.terminalSaves == nil {

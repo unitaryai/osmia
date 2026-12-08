@@ -547,3 +547,30 @@ func TestCallbackOutcomeSaveHasDeadline(t *testing.T) {
 	require.False(t, deadline.IsZero(), "the outcome save must have a deadline")
 	assert.WithinDuration(t, time.Now(), deadline, 10*time.Second)
 }
+
+func TestCallbackOutcomeSaveDeadlineStartsAfterLock(t *testing.T) {
+	tr := runningCallbackRun("")
+	r := callbackReconciler(tr, finishedJob(batchv1.JobComplete, "", ""))
+	var deadline time.Time
+	r.taskRunStore = callbackDeadlineStore{MemoryStore: taskrun.NewMemoryStore(), check: func(ctx context.Context) {
+		deadline, _ = ctx.Deadline()
+	}}
+	r.terminalMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.recordCallbackOutcome(t.Context(), callbackClaim{run: tr, snapshot: *tr}, nil)
+	}()
+	recorded := assert.Eventually(t, func() bool {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return tr.Callback != nil
+	}, time.Second, time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	unlockedAt := time.Now()
+	r.terminalMu.Unlock()
+	<-done
+
+	require.True(t, recorded)
+	assert.False(t, deadline.Before(unlockedAt.Add(5*time.Second)), "the save must get five seconds after waiting for the lock")
+}

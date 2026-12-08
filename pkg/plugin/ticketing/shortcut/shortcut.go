@@ -805,15 +805,20 @@ func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskR
 	if taskRunID == "" {
 		return b.MarkInProgress(ctx, ticketID)
 	}
-	commentErr := b.postStartComment(ctx, ticketID, taskRunID)
+	commentErr := b.RetryRunStartComment(ctx, ticketID, taskRunID)
 	if err := b.moveStoryInProgress(ctx, ticketID); err != nil {
 		return err
 	}
-	if errors.Is(commentErr, ticketing.HTTPStatusError(http.StatusNotFound)) {
-		// The story update succeeded, so recovery must keep retrying the comment.
-		return fmt.Errorf("ensuring start comment on story %s: %v", ticketID, commentErr)
-	}
 	return commentErr
+}
+
+// RetryRunStartComment ensures the run has a start comment without moving the story.
+func (b *ShortcutBackend) RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error {
+	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
+		// A comment endpoint's 404 does not mean the story is gone.
+		return fmt.Errorf("%w on story %s: %v", ticketing.ErrRunStartCommentPending, ticketID, err)
+	}
+	return nil
 }
 
 func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {

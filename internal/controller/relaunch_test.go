@@ -3,8 +3,11 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -16,6 +19,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
+	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
@@ -547,4 +551,49 @@ func heldTaskRun() *taskrun.TaskRun {
 	tr.ApprovalGateType = "pre_start"
 	_ = tr.Transition(taskrun.StateNeedsHuman)
 	return tr
+}
+
+func TestRetryAdoptedAfterCreateTimeoutCountsOneJob(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig()
+	cfg.Engines.Default = "codex"
+	k8s := fake.NewSimpleClientset()
+	k8s.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		if !strings.HasSuffix(job.Name, "-r1") {
+			return false, nil, nil
+		}
+		require.NoError(t, k8s.Tracker().Add(job))
+		return true, nil, context.DeadlineExceeded
+	})
+	store := taskrun.NewMemoryStore()
+	r := NewReconciler(cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(k8s),
+		WithNamespace(recoveryNamespace), WithEngine(&mockEngine{name: "codex"}),
+		WithJobBuilder(jobbuilder.NewJobBuilder(recoveryNamespace)), WithTicketing(newMockTicketing(nil)))
+	baseline := testutil.ToFloat64(metrics.ActiveJobs)
+	t.Cleanup(func() { metrics.ActiveJobs.Set(baseline) })
+	metrics.ActiveJobs.Set(0)
+	ticket := keyedStory("retry", "", time.Now())
+	require.NoError(t, r.ProcessTicket(ctx, ticket))
+	tr, ok := r.GetTaskRun(ticketIdempotencyKey(ticket.ID))
+	require.True(t, ok)
+	tr.MaxRetries = 1
+
+	jobs := k8s.BatchV1().Jobs(recoveryNamespace)
+	updateJob := func(condition batchv1.JobConditionType) {
+		job, err := jobs.Get(ctx, tr.JobName, metav1.GetOptions{})
+		require.NoError(t, err)
+		job.Status.Conditions = []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue}}
+		_, err = jobs.UpdateStatus(ctx, job, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, r.reconcileOnce(ctx))
+	}
+	updateJob(batchv1.JobFailed)
+	require.Equal(t, taskrun.StateRunning, tr.State)
+	require.True(t, strings.HasSuffix(tr.JobName, "-r1"))
+	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.ActiveJobs))
+
+	updateJob(batchv1.JobComplete)
+	require.Equal(t, taskrun.StateSucceeded, tr.State)
+	assert.Zero(t, testutil.ToFloat64(metrics.ActiveJobs))
 }

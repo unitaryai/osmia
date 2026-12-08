@@ -6,6 +6,7 @@ package ticketing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,6 +46,14 @@ type TicketFetcher interface {
 // RunProgressMarker marks a ticket in progress with a start comment scoped to one task run.
 type RunProgressMarker interface {
 	MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error
+}
+
+// ErrRunStartCommentPending indicates the ticket moved but its start comment is still due.
+var ErrRunStartCommentPending = errors.New("run start comment pending")
+
+// RunStartCommenter retries a run's start comment without moving the ticket.
+type RunStartCommenter interface {
+	RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error
 }
 
 // Backend is the interface that ticketing backends must implement.

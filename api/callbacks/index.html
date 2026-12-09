@@ -2189,7 +2189,7 @@ controller after rotating it.</p>
 <tr>
 <td><code>status</code></td>
 <td>string</td>
-<td><code>succeeded</code>, <code>failed</code> or <code>timed_out</code>. See <a href="#statuses">Statuses</a>.</td>
+<td><code>succeeded</code>, <code>failed</code>, <code>timed_out</code> or <code>cancelled</code>. See <a href="#statuses">Statuses</a>.</td>
 </tr>
 <tr>
 <td><code>reason</code></td>
@@ -2248,6 +2248,10 @@ for a run that failed, when the agent produced them before it failed.</p>
 <tr>
 <td><code>timed_out</code></td>
 <td>The run's last attempt was stopped at its Job's active deadline.</td>
+</tr>
+<tr>
+<td><code>cancelled</code></td>
+<td>The run's submitter <a href="../review-tasks/#cancelling-a-task">cancelled</a> it. No callback is sent for a cancelled run; the status exists so that a receiver can recognise and ignore one should it ever be reported.</td>
 </tr>
 </tbody>
 </table>

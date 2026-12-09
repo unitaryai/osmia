@@ -1620,6 +1620,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#cancelling-a-task" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cancelling a task
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-the-run-does" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2013,6 +2024,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#cancelling-a-task" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cancelling a task
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#what-the-run-does" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2066,7 +2088,10 @@ example a CI pipeline or a merge request bot. Osmia checks the repository
 out read-only, runs the agent with the review instructions it was given, and
 sends the result to the callback URL the task carried.</p>
 <p>The endpoint is implemented in <code>internal/webhook/reviewtask.go</code>; the run is
-started by <code>SubmitReviewTask</code> in <code>internal/controller/review.go</code>.</p>
+started by <code>SubmitReviewTask</code> in <code>internal/controller/review.go</code>. A task the
+submitter no longer needs can be <a href="#cancelling-a-task">cancelled</a>; that is
+served by <code>internal/webhook/reviewtask_cancel.go</code> and
+<code>internal/controller/reviewcancel.go</code>.</p>
 <hr />
 <h2 id="enabling-the-endpoint">Enabling the endpoint<a class="headerlink" href="#enabling-the-endpoint" title="Permanent link">&para;</a></h2>
 <p>The endpoint is served by the <a href="../webhooks/">webhook server</a>, next to the
@@ -2519,6 +2544,150 @@ and sent again within <code>review_tasks.replay_window_seconds</code> of its tim
 is accepted: as a duplicate while its run is in progress, but as a new run
 once that run has ended. Serve the endpoint over TLS only, and keep the
 replay window short.</p>
+<hr />
+<h2 id="cancelling-a-task">Cancelling a task<a class="headerlink" href="#cancelling-a-task" title="Permanent link">&para;</a></h2>
+<p>When a review task is no longer needed, for example because a newer push
+superseded the commit under review, cancel it so its run stops costing
+money:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>DELETE /api/v1/review-tasks/{request_id}
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>Content-Type: application/json
+<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>X-Osmia-Timestamp: 1700000000
+<a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>X-Osmia-Signature: sha256=&lt;hex digest&gt;
+</code></pre></div>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="p">{</span><span class="nt">"request_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"pipeline-8812-review"</span><span class="p">,</span><span class="w"> </span><span class="nt">"task_run_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"tr-review-3f1c0a9b7d2e-1700000000000000000"</span><span class="p">}</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Required</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>request_id</code></td>
+<td>string</td>
+<td>Yes</td>
+<td>The <code>request_id</code> the task was submitted with, which is also the callback's <code>task_id</code>. Must be the same as <code>{request_id}</code> in the path, or the request is refused with <code>400</code>.</td>
+</tr>
+<tr>
+<td><code>task_run_id</code></td>
+<td>string</td>
+<td>No</td>
+<td>The run to cancel, as the submission's answer gave it. Recommended: when the task's current run is a different one, nothing is cancelled and the answer is <code>not_running</code>, so a late or retried cancel cannot stop a newer run submitted with the same <code>request_id</code>. When absent, the task's current run is cancelled.</td>
+</tr>
+</tbody>
+</table>
+<p>The request is signed exactly as a submission is, with the same secret and
+headers; see <a href="#signing-a-request">Signing a request</a>. The body repeats the
+request ID because the signature covers the body only: a signature over an
+empty body would be valid for any task. Unknown fields are refused, and the
+body may be at most 4 KiB.</p>
+<p>Cancelling first stores the run as cancelled, then deletes its Kubernetes
+Job in the foreground, so its pods are deleted with it, and ends the run as
+failed with no further attempt. The answer is sent only once the ended run
+is stored. No callback is sent for a cancelled run, including after a
+controller restart. Should one ever be reported, its <code>status</code> is
+<code>cancelled</code>, and the receiver can ignore it.</p>
+<p>Cancelling is idempotent, so it is safe to retry and to send for a task
+whose run may already have ended:</p>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Body</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>200 OK</code></td>
+<td><code>{"request_id": "...", "task_run_id": "...", "status": "cancelled"}</code></td>
+<td>The run in progress was stopped and its Job deleted.</td>
+</tr>
+<tr>
+<td><code>200 OK</code></td>
+<td><code>{"request_id": "...", "task_run_id": "...", "status": "already_cancelled"}</code></td>
+<td>An earlier cancel had already stopped the run.</td>
+</tr>
+<tr>
+<td><code>200 OK</code></td>
+<td><code>{"request_id": "...", "status": "not_running"}</code></td>
+<td>No run is in progress for the request ID, because it ended or was never submitted, or <code>task_run_id</code> names a run that is not the current one. A run that ended before the cancel still sends its callback, so a receiver that only wants the latest run's result should still check the callback's <code>task_id</code> and <code>task_run_id</code>.</td>
+</tr>
+<tr>
+<td><code>400 Bad Request</code></td>
+<td><code>{"error": "..."}</code></td>
+<td>The body is malformed, has unknown fields, or names another task than the path.</td>
+</tr>
+<tr>
+<td><code>401 Unauthorized</code></td>
+<td><code>{"error": "..."}</code></td>
+<td>As for a submission: a signature or timestamp header is missing or malformed, the timestamp is outside the replay window, or the signature does not match.</td>
+</tr>
+<tr>
+<td><code>404 Not Found</code></td>
+<td>Plain text</td>
+<td>Review tasks are not enabled.</td>
+</tr>
+<tr>
+<td><code>405 Method Not Allowed</code></td>
+<td>Plain text</td>
+<td>The request used a method other than <code>DELETE</code>.</td>
+</tr>
+<tr>
+<td><code>409 Conflict</code></td>
+<td><code>{"error": "..."}</code></td>
+<td>The run is moving between attempts, for example its Job has just ended and the controller is deciding whether to retry it. Retry after the number of seconds in the <code>Retry-After</code> header.</td>
+</tr>
+<tr>
+<td><code>413 Content Too Large</code></td>
+<td><code>{"error": "..."}</code></td>
+<td>The body is larger than 4 KiB.</td>
+</tr>
+<tr>
+<td><code>415 Unsupported Media Type</code></td>
+<td><code>{"error": "..."}</code></td>
+<td><code>Content-Type</code> is not <code>application/json</code>.</td>
+</tr>
+<tr>
+<td><code>500 Internal Server Error</code></td>
+<td><code>{"error": "internal error"}</code></td>
+<td>The cancellation could not be stored, the Job could not be deleted within 10 seconds, or the ended run could not be stored. Retry the cancel to finish it. Once the cancellation is stored, the run makes no further attempt and sends no callback even if its Job is still running.</td>
+</tr>
+<tr>
+<td><code>503 Service Unavailable</code></td>
+<td><code>{"error": "..."}</code></td>
+<td>The controller has just started and is still adopting the Jobs a previous process left running, so it cannot yet tell whether the task is running. Retry after the number of seconds in the <code>Retry-After</code> header.</td>
+</tr>
+</tbody>
+</table>
+<p>A cancelled request ID can be submitted again, which starts a new run.</p>
+<p>Each cancel is logged with its <code>request_id</code> and, when there was a run, its
+<code>task_run_id</code>, and counted by <code>osmia_review_task_cancellations_total</code>,
+labelled with its <code>result</code> (<code>cancelled</code>, <code>already_cancelled</code> or
+<code>not_running</code>). Neither carries the prompt, the repository or the callback
+URL.</p>
+<p>A Python sender, reusing the signing of <code>submit_review_task</code> above:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">cancel_review_task</span><span class="p">(</span><span class="n">endpoint</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">secret</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">,</span> <span class="n">request_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">task_run_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>    <span class="n">body</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">({</span><span class="s2">"request_id"</span><span class="p">:</span> <span class="n">request_id</span><span class="p">,</span> <span class="s2">"task_run_id"</span><span class="p">:</span> <span class="n">task_run_id</span><span class="p">})</span><span class="o">.</span><span class="n">encode</span><span class="p">()</span>
+<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>    <span class="n">timestamp</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">time</span><span class="o">.</span><span class="n">time</span><span class="p">()))</span>
+<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>    <span class="n">digest</span> <span class="o">=</span> <span class="n">hmac</span><span class="o">.</span><span class="n">new</span><span class="p">(</span><span class="n">secret</span><span class="p">,</span> <span class="n">timestamp</span><span class="o">.</span><span class="n">encode</span><span class="p">()</span> <span class="o">+</span> <span class="sa">b</span><span class="s2">"."</span> <span class="o">+</span> <span class="n">body</span><span class="p">,</span> <span class="n">hashlib</span><span class="o">.</span><span class="n">sha256</span><span class="p">)</span><span class="o">.</span><span class="n">hexdigest</span><span class="p">()</span>
+<a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a>    <span class="n">request</span> <span class="o">=</span> <span class="n">urllib</span><span class="o">.</span><span class="n">request</span><span class="o">.</span><span class="n">Request</span><span class="p">(</span>
+<a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a>        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">endpoint</span><span class="si">}</span><span class="s2">/</span><span class="si">{</span><span class="n">request_id</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
+<a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a>        <span class="n">data</span><span class="o">=</span><span class="n">body</span><span class="p">,</span>
+<a id="__codelineno-10-8" name="__codelineno-10-8" href="#__codelineno-10-8"></a>        <span class="n">method</span><span class="o">=</span><span class="s2">"DELETE"</span><span class="p">,</span>
+<a id="__codelineno-10-9" name="__codelineno-10-9" href="#__codelineno-10-9"></a>        <span class="n">headers</span><span class="o">=</span><span class="p">{</span>
+<a id="__codelineno-10-10" name="__codelineno-10-10" href="#__codelineno-10-10"></a>            <span class="s2">"Content-Type"</span><span class="p">:</span> <span class="s2">"application/json"</span><span class="p">,</span>
+<a id="__codelineno-10-11" name="__codelineno-10-11" href="#__codelineno-10-11"></a>            <span class="s2">"X-Osmia-Timestamp"</span><span class="p">:</span> <span class="n">timestamp</span><span class="p">,</span>
+<a id="__codelineno-10-12" name="__codelineno-10-12" href="#__codelineno-10-12"></a>            <span class="s2">"X-Osmia-Signature"</span><span class="p">:</span> <span class="s2">"sha256="</span> <span class="o">+</span> <span class="n">digest</span><span class="p">,</span>
+<a id="__codelineno-10-13" name="__codelineno-10-13" href="#__codelineno-10-13"></a>        <span class="p">},</span>
+<a id="__codelineno-10-14" name="__codelineno-10-14" href="#__codelineno-10-14"></a>    <span class="p">)</span>
+<a id="__codelineno-10-15" name="__codelineno-10-15" href="#__codelineno-10-15"></a>    <span class="k">with</span> <span class="n">urllib</span><span class="o">.</span><span class="n">request</span><span class="o">.</span><span class="n">urlopen</span><span class="p">(</span><span class="n">request</span><span class="p">)</span> <span class="k">as</span> <span class="n">response</span><span class="p">:</span>
+<a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a>        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">response</span><span class="p">)</span>
+</code></pre></div>
 <hr />
 <h2 id="what-the-run-does">What the run does<a class="headerlink" href="#what-the-run-does" title="Permanent link">&para;</a></h2>
 <p>The run is a <code>read_only</code> run (see

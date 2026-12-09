@@ -14,12 +14,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/unitaryai/osmia/internal/callback"
+	"github.com/unitaryai/osmia/internal/taskrun"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/webhook"
 	"github.com/unitaryai/osmia/pkg/engine"
@@ -58,6 +60,10 @@ var _ webhook.ReviewTaskHandler = (*Reconciler)(nil)
 // neither both pass the capacity check nor both start a run for the same
 // request ID.
 func (r *Reconciler) SubmitReviewTask(ctx context.Context, req webhook.ReviewTaskRequest) (webhook.ReviewTaskResult, error) {
+	if r.config.Shadow {
+		return webhook.ReviewTaskResult{}, fmt.Errorf("%w: review tasks are unavailable in shadow mode", webhook.ErrReviewTaskInvalid)
+	}
+
 	r.admissionMu.Lock()
 	defer r.admissionMu.Unlock()
 
@@ -88,8 +94,16 @@ func (r *Reconciler) SubmitReviewTask(ctx context.Context, req webhook.ReviewTas
 		return webhook.ReviewTaskResult{}, webhook.ErrReviewTaskAtCapacity
 	}
 
-	tr := r.newLaunchTaskRun(ctx, reviewTaskRunID(req.RequestID), idempotencyKey, task.TicketID, engineName, usecase.NameReview)
+	tr := r.newLaunchTaskRun(reviewTaskRunID(req.RequestID), idempotencyKey, task.TicketID, engineName, usecase.NameReview)
 	tr.Model = req.Model
+	if err := r.reserveWebhookRun(ctx, tr); err != nil {
+		if errors.Is(err, taskrun.ErrAdmissionBlocked) {
+			return webhook.ReviewTaskResult{}, webhook.ErrReviewTaskAtCapacity
+		}
+		return webhook.ReviewTaskResult{}, err
+	}
+	defer r.finishAdmission(tr)
+	defer r.failUnlaunchedTicketClaim(ctx, tr)
 	task.TaskRunID = tr.ID
 
 	engineCfg := r.baseEngineConfig(ctx, engineName)

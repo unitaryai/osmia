@@ -21,12 +21,14 @@ import (
 // Config is the top-level configuration for the Osmia controller,
 // loaded from osmia-config.yaml.
 type Config struct {
+	Shadow               bool                       `yaml:"shadow"`
 	Ticketing            TicketingConfig            `yaml:"ticketing"`
 	Notifications        NotificationsConfig        `yaml:"notifications"`
 	Secrets              SecretsConfig              `yaml:"secrets"`
 	Engines              EnginesConfig              `yaml:"engines"`
 	Execution            ExecutionConfig            `yaml:"execution"`
 	GuardRails           GuardRailsConfig           `yaml:"guardrails"`
+	Concurrency          ConcurrencyConfig          `yaml:"concurrency"`
 	PluginHealth         PluginHealthConfig         `yaml:"plugin_health"`
 	QualityGate          QualityGateConfig          `yaml:"quality_gate"`
 	Tenancy              TenancyConfig              `yaml:"tenancy"`
@@ -47,6 +49,7 @@ type Config struct {
 	CompetitiveExecution CompetitiveExecutionConfig `yaml:"competitive_execution"`
 	Audit                AuditConfig                `yaml:"audit"`
 	ReviewResponse       ReviewResponseConfig       `yaml:"review_response"`
+	MergeRelease         MergeReleaseConfig         `yaml:"merge_release"`
 	IncidentTriage       IncidentTriageConfig       `yaml:"incident_triage"`
 	Callbacks            CallbacksConfig            `yaml:"callbacks"`
 	ReviewTasks          ReviewTasksConfig          `yaml:"review_tasks"`
@@ -87,6 +90,14 @@ type CallbacksConfig struct {
 	MaxFindingsBytes int `yaml:"max_findings_bytes,omitempty"`
 }
 
+// MergeReleaseConfig runs an installation-configured command after a merge.
+type MergeReleaseConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	Command        []string `yaml:"command"`
+	AllowedAuthors []string `yaml:"allowed_authors"`
+	TargetBranch   string   `yaml:"target_branch"`
+}
+
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.
 // When enabled, Osmia monitors open pull/merge requests it created and
 // spawns follow-up jobs to address actionable review feedback.
@@ -98,7 +109,9 @@ type ReviewResponseConfig struct {
 	// MinSeverity sets the minimum comment severity that triggers a follow-up.
 	// Must be one of "info", "warning", or "error". Default: "warning".
 	MinSeverity string `yaml:"min_severity"`
-	// MaxFollowUpJobs is the maximum number of follow-up jobs per PR. Default: 3.
+	// BotAuthors restricts actionable review comments to these usernames when set.
+	BotAuthors []string `yaml:"bot_authors"`
+	// MaxFollowUpJobs is the default per-PR revision budget. Default: 3.
 	MaxFollowUpJobs int `yaml:"max_follow_up_jobs"`
 	// ReplyToComments causes Osmia to reply to actionable comments
 	// acknowledging that it is addressing them. Default: true.
@@ -120,13 +133,35 @@ type ReviewResponseConfig struct {
 	// so that actionable review feedback is not lost. Merged with built-in
 	// defaults (e.g. "osmia", "dependabot"). Case-insensitive.
 	IgnoreSummaryAuthors []string `yaml:"ignore_summary_authors,omitempty"`
-	// FixFailedPipelines makes Osmia start a follow-up job when the CI
-	// pipeline on a pull request it opened fails, passing the failed jobs and
-	// the end of their logs. These follow-ups count against MaxFollowUpJobs,
-	// so a pipeline that fails for reasons the agent cannot fix stops being
-	// retried. Needs an SCM backend that reports pipeline status (GitHub and
-	// GitLab do). Default: false.
+	// FixFailedPipelines passes failed jobs and log tails to a follow-up.
+	// It requires SCM pipeline support. Pipeline-only jobs share the revision budget.
 	FixFailedPipelines bool `yaml:"fix_failed_pipelines"`
+}
+
+// UnmarshalYAML distinguishes an omitted bot author list from a null value.
+func (c *ReviewResponseConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain ReviewResponseConfig
+	if err := value.Decode((*plain)(c)); err != nil {
+		return err
+	}
+
+	var fields struct {
+		BotAuthors yaml.Node `yaml:"bot_authors"`
+	}
+	if err := value.Decode(&fields); err != nil {
+		return err
+	}
+	node := &fields.BotAuthors
+	for node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node.Kind == 0 {
+		return nil
+	}
+	if node.Kind != yaml.SequenceNode || len(node.Content) != len(c.BotAuthors) {
+		return fmt.Errorf("review_response.bot_authors must be a list of non-blank usernames")
+	}
+	return nil
 }
 
 // CompetitiveExecutionConfig configures competitive execution with tournament selection.
@@ -161,6 +196,11 @@ type ExecutionConfig struct {
 	// `karpenter.sh/do-not-disrupt: "true"`; an evicted agent loses its work
 	// and its cost. Annotations Osmia sets itself take precedence over these.
 	PodAnnotations map[string]string `yaml:"pod_annotations,omitempty"`
+	// ServiceAccountName is the service account every agent job's pod runs
+	// as, so that a cloud role can be bound to agents alone. The account must
+	// already exist in the namespace the jobs run in. Empty leaves the pod on
+	// the namespace's default account.
+	ServiceAccountName string `yaml:"service_account_name,omitempty"`
 }
 
 // SandboxConfig holds settings for gVisor-based sandboxed execution.
@@ -359,6 +399,49 @@ type EnginesConfig struct {
 	Cline           *ClineEngineConfig      `yaml:"cline,omitempty"`
 }
 
+// UnmarshalYAML restricts shadow commands and repository-scoped refs to the command engine.
+func (e *EnginesConfig) UnmarshalYAML(value *yaml.Node) error {
+	type fields EnginesConfig
+	if err := value.Decode((*fields)(e)); err != nil {
+		return err
+	}
+
+	var blocks map[string]yaml.Node
+	if err := value.Decode(&blocks); err != nil {
+		return err
+	}
+	if _, exists := blocks["shadow_command"]; exists {
+		return fmt.Errorf("shadow_command is only supported under engines.command")
+	}
+	type secretRefs struct {
+		SecretKeyRefs map[string]engine.SecretKeyRef `yaml:"secret_key_refs"`
+	}
+	for name, block := range blocks {
+		if name == command.Name || (block.Kind != yaml.MappingNode && block.Kind != yaml.AliasNode) {
+			continue
+		}
+		var settings struct {
+			secretRefs `yaml:",inline"`
+			Sidecars   []secretRefs         `yaml:"sidecars"`
+			Other      map[string]yaml.Node `yaml:",inline"`
+		}
+		if err := block.Decode(&settings); err != nil {
+			return fmt.Errorf("engines.%s: %w", name, err)
+		}
+		if _, exists := settings.Other["shadow_command"]; exists {
+			return fmt.Errorf("shadow_command is only supported under engines.command")
+		}
+		for _, container := range append(settings.Sidecars, settings.secretRefs) {
+			for _, ref := range container.SecretKeyRefs {
+				if ref.PerRepository {
+					return fmt.Errorf("engines.%s: per_repository is only supported by the command engine", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // DefaultChain returns the configured engines in their attempt order.
 func (e EnginesConfig) DefaultChain() []string {
 	first := e.Default
@@ -366,21 +449,6 @@ func (e EnginesConfig) DefaultChain() []string {
 		first = claudeCodeEngine
 	}
 	return append([]string{first}, e.FallbackEngines...)
-}
-
-// PromptEngineChain selects available engines that accept role-specific prompts.
-func PromptEngineChain(names []string, available func(string) bool) []string {
-	var eligible []string
-	for _, name := range names {
-		if name != command.Name && available(name) {
-			eligible = append(eligible, name)
-		}
-	}
-	return eligible
-}
-
-func (e EnginesConfig) enablesPromptEngine(name string) bool {
-	return e.configuredPromptEngine(name) != nil
 }
 
 func (e EnginesConfig) configuredPromptEngine(name string) engine.ExecutionEngine {
@@ -639,6 +707,10 @@ type ClaudeCodeEngineConfig struct {
 	// Models pins the model IDs Claude Code uses. Required, in full, when
 	// Auth.Method is "bedrock", and refused otherwise.
 	Models ClaudeCodeModels `yaml:"models,omitempty"`
+	// AllowOtherEngines lets engines other than Claude Code be given tasks
+	// when Auth.Method is "bedrock", and is refused otherwise. Those engines
+	// call their own providers, outside the Bedrock region.
+	AllowOtherEngines bool `yaml:"allow_other_engines"`
 	// MaxTurns overrides the maximum number of agentic turns (--max-turns).
 	// Defaults to 50 when unset. Increase this for tasks that require more
 	// steps, such as large refactors or multi-file changes.
@@ -708,10 +780,6 @@ type AuthConfig struct {
 	APIKeyKey         string `yaml:"api_key_key"`        // Key within the secret (default: tries ANTHROPIC_API_KEY, then api_key)
 	BedrockRegion     string `yaml:"bedrock_region"`     // AWS region for Bedrock
 	CredentialsSecret string `yaml:"credentials_secret"` // K8s Secret name for credentials file
-	// AllowOtherEngines lets engines other than Claude Code be given tasks
-	// when Claude Code's method is "bedrock". Those engines call their own
-	// providers, outside the Bedrock region.
-	AllowOtherEngines bool `yaml:"allow_other_engines"`
 }
 
 // AgentTeamsConfig configures experimental agent teams for Claude Code.
@@ -723,6 +791,16 @@ type AgentTeamsConfig struct {
 	Mode          string `yaml:"mode"` // "in-process" (default) or "tmux"
 	MaxTeammates  int    `yaml:"max_teammates"`
 	TeammateModel string `yaml:"teammate_model"` // e.g. "sonnet", "claude-sonnet-4-6"
+}
+
+// ConcurrencyConfig configures per-key ticket admission.
+type ConcurrencyConfig struct {
+	KeyFrom *ConcurrencyKeySource `yaml:"key_from"`
+}
+
+// ConcurrencyKeySource selects a Shortcut custom field by name.
+type ConcurrencyKeySource struct {
+	CustomField string `yaml:"custom_field"`
 }
 
 // GuardRailsConfig configures controller-level safety boundaries.

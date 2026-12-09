@@ -6,6 +6,9 @@ package ticketing
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"time"
 
 	"github.com/unitaryai/osmia/pkg/engine"
 )
@@ -14,16 +17,43 @@ import (
 // Bumped on breaking changes to the contract.
 const InterfaceVersion = 1
 
+// HTTPStatusError reports an unsuccessful HTTP response from a ticket backend.
+type HTTPStatusError int
+
+func (e HTTPStatusError) Error() string {
+	return fmt.Sprintf("unexpected status %d", int(e))
+}
+
 // Ticket represents a unit of work retrieved from a ticketing backend.
 type Ticket struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	Description string         `json:"description,omitempty"`
-	TicketType  string         `json:"ticket_type"`
-	Labels      []string       `json:"labels"`
-	RepoURL     string         `json:"repo_url,omitempty"`
-	ExternalURL string         `json:"external_url"`
-	Raw         map[string]any `json:"raw"` // Original ticket data from the backend
+	ID           string            `json:"id"`
+	Title        string            `json:"title"`
+	Description  string            `json:"description,omitempty"`
+	TicketType   string            `json:"ticket_type"`
+	Labels       []string          `json:"labels"`
+	RepoURL      string            `json:"repo_url,omitempty"`
+	ExternalURL  string            `json:"external_url"`
+	CustomFields map[string]string `json:"custom_fields,omitempty"`
+	ReadyAt      time.Time         `json:"ready_at,omitzero"`
+	Raw          map[string]any    `json:"raw"` // Original ticket data from the backend
+}
+
+// TicketFetcher retrieves a full ticket when an event only contains its ID.
+type TicketFetcher interface {
+	FetchTicket(ctx context.Context, ticketID string) (Ticket, error)
+}
+
+// RunProgressMarker marks a ticket in progress with a start comment scoped to one task run.
+type RunProgressMarker interface {
+	MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error
+}
+
+// ErrRunStartCommentPending indicates the ticket moved but its start comment is still due.
+var ErrRunStartCommentPending = errors.New("run start comment pending")
+
+// RunStartCommenter retries a run's start comment without moving the ticket.
+type RunStartCommenter interface {
+	RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error
 }
 
 // Backend is the interface that ticketing backends must implement.
@@ -35,7 +65,7 @@ type Backend interface {
 	PollReadyTickets(ctx context.Context) ([]Ticket, error)
 
 	// MarkInProgress updates a ticket's state to indicate that an agent
-	// is actively working on it.
+	// is actively working on it. HTTP backends return HTTPStatusError for a 404.
 	MarkInProgress(ctx context.Context, ticketID string) error
 
 	// MarkComplete updates a ticket's state to indicate successful completion
@@ -56,4 +86,9 @@ type Backend interface {
 	// InterfaceVersion returns the version of the TicketingBackend interface
 	// that this backend implements.
 	InterfaceVersion() int
+}
+
+// ReadyTicketVisitor lets a controller stop paged polling as soon as its slots are full.
+type ReadyTicketVisitor interface {
+	VisitReadyTickets(ctx context.Context, visit func(Ticket) bool) error
 }

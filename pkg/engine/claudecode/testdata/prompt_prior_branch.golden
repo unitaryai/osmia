@@ -20,7 +20,7 @@ to branch `osmia/TICKET-100`.
 
 Start by cloning that branch to recover the previous progress:
    ```
-   git clone --branch osmia/TICKET-100 --depth=50 https://github.com/org/repo /workspace/repo
+   git clone --branch 'osmia/TICKET-100' --depth=50 https://github.com/org/repo /workspace/repo
    ```
 
 Then run:
@@ -57,15 +57,10 @@ plans, configuration, and generated output. Never skip this step.**
    fi
    ```
 
-3. Create a branch for your changes (use the same branch on every retry so work is not lost):
-   ```
-   git checkout -b osmia/TICKET-100
-   ```
-
 4. Commit and push your changes to that branch at logical checkpoints:
    ```
    git add -A && git commit -m "wip: <short description>"
-   git push origin osmia/TICKET-100
+   git push -- origin 'osmia/TICKET-100'
    ```
 
 5. Open a merge request. This step is MANDATORY — do not skip it.

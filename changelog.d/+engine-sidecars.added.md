@@ -1,0 +1,1 @@
+The Kubernetes execution backend supports native engine sidecars with separate users, environment variables, Secret references and volume mounts. The command engine can configure sidecars on Kubernetes 1.29 or later.

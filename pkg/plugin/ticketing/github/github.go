@@ -374,7 +374,7 @@ func (b *GitHubBackend) doPost(ctx context.Context, url string, payload any) err
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return ticketing.HTTPStatusError(resp.StatusCode)
 	}
 	return nil
 }

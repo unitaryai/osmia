@@ -40,21 +40,36 @@ func (r *Reconciler) recordJobFailureReason(tr *taskrun.TaskRun, conditionReason
 	r.mu.Unlock()
 }
 
-// trackRun records tr as the tracked run for key. An ended run it replaces,
-// whose callback is still to be claimed, is kept in replacedRuns until the
-// next dispatch claims it, so a new trigger for the same ticket never loses
-// the previous run's callback. Callers hold r.mu.
+// trackRun records tr as the tracked run for key, keeping any unclaimed
+// completion callback for the run it replaces. Callers hold r.mu.
 func (r *Reconciler) trackRun(key string, tr *taskrun.TaskRun) {
-	if old, ok := r.taskRuns[key]; ok && old != tr && awaitsCallback(old) {
-		r.replacedRuns = append(r.replacedRuns, old)
+	if old, ok := r.taskRuns[key]; ok && old != tr && old.State != taskrun.StateFailed && awaitsCallback(old) {
+		r.endedRuns = append(r.endedRuns, old)
 	}
 	r.taskRuns[key] = tr
+}
+
+// saveFailedRun makes a failure eligible for a callback once the store accepts it.
+func (r *Reconciler) saveFailedRun(ctx context.Context, tr *taskrun.TaskRun) error {
+	if err := r.saveTerminalRun(ctx, tr); err != nil {
+		return err
+	}
+	r.queueFailedCallback(tr)
+	return nil
+}
+
+func (r *Reconciler) queueFailedCallback(tr *taskrun.TaskRun) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if awaitsCallback(tr) {
+		r.endedRuns = append(r.endedRuns, tr)
+	}
 }
 
 // awaitsCallback reports whether tr has ended, carries a callback URL and
 // has no callback record yet.
 func awaitsCallback(tr *taskrun.TaskRun) bool {
-	if tr.CallbackURL == "" || tr.Callback != nil {
+	if tr.Shadow || tr.PendingMissingJobReport || tr.CallbackURL == "" || tr.Callback != nil {
 		return false
 	}
 	_, ended := callback.EndedStatus(tr)
@@ -65,27 +80,28 @@ func awaitsCallback(tr *taskrun.TaskRun) bool {
 // the stored ones if an earlier attempt to read them failed. It runs at the
 // end of each reconcile pass.
 func (r *Reconciler) runCallbacks(ctx context.Context) {
-	r.dispatchRunCallbacks(ctx)
 	if !r.callbacksResumed {
 		r.callbacksResumed = r.resumeRunCallbacks(ctx)
 	}
+	r.dispatchRunCallbacks(ctx)
 }
 
-// dispatchRunCallbacks starts the callback of every tracked or replaced run
-// that has ended and carries a callback URL, once per run. Claiming a run
-// records the callback on it, under r.mu, before delivery starts, so a later
-// pass never sends it again. Delivery runs in the background, so a slow or
-// unreachable receiver never holds up the reconcile loop.
+// dispatchRunCallbacks claims callbacks for completed runs and saved failures
+// under r.mu so later passes cannot claim them again. Delivery runs in the
+// background so a slow receiver never holds up the reconcile loop.
 func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
-	r.mu.Lock()
-	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns)+len(r.replacedRuns))
-	for _, tr := range r.taskRuns {
-		runs = append(runs, tr)
+	if r.config.Shadow {
+		return
 	}
-	// Every replaced run has ended and awaits its callback, so this pass
-	// claims them all.
-	runs = append(runs, r.replacedRuns...)
-	r.replacedRuns = nil
+	r.mu.Lock()
+	runs := make([]*taskrun.TaskRun, 0, len(r.taskRuns)+len(r.endedRuns))
+	for _, tr := range r.taskRuns {
+		if tr.State != taskrun.StateFailed {
+			runs = append(runs, tr)
+		}
+	}
+	runs = append(runs, r.endedRuns...)
+	r.endedRuns = nil
 	claims := r.claimCallbacksLocked(runs, callbackNotTaken)
 	r.mu.Unlock()
 
@@ -101,9 +117,13 @@ func (r *Reconciler) dispatchRunCallbacks(ctx context.Context) {
 // are left alone: their stored copy can be stale. It reports false when the
 // store could not be read, so the caller can try again.
 func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
-	if r.taskRunStore == nil {
+	if r.config.Shadow || r.taskRunStore == nil {
 		return true
 	}
+	// A delivery may finish while List is reading its pending record.
+	r.mu.Lock()
+	ownedBeforeRead := r.callbackRunIDsLocked()
+	r.mu.Unlock()
 	stored, err := r.taskRunStore.List(ctx)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "could not read task runs to resume their callbacks; will retry", "error", err)
@@ -114,6 +134,9 @@ func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
 	ownedHere := r.callbackRunIDsLocked()
 	runs := make([]*taskrun.TaskRun, 0, len(stored))
 	for _, tr := range stored {
+		if _, owned := ownedBeforeRead[tr.ID]; owned {
+			continue
+		}
 		if _, owned := ownedHere[tr.ID]; !owned {
 			runs = append(runs, tr)
 		}
@@ -126,14 +149,13 @@ func (r *Reconciler) resumeRunCallbacks(ctx context.Context) bool {
 }
 
 // callbackRunIDsLocked returns the IDs of the runs whose callback this
-// process owns: those it tracks or has replaced, and those whose callback it
-// is delivering. Callers hold r.mu.
+// process owns: those it tracks, has queued or is delivering. Callers hold r.mu.
 func (r *Reconciler) callbackRunIDsLocked() map[string]struct{} {
-	ids := make(map[string]struct{}, len(r.taskRuns)+len(r.replacedRuns)+len(r.callbacksActive))
+	ids := make(map[string]struct{}, len(r.taskRuns)+len(r.endedRuns)+len(r.callbacksActive))
 	for _, tr := range r.taskRuns {
 		ids[tr.ID] = struct{}{}
 	}
-	for _, tr := range r.replacedRuns {
+	for _, tr := range r.endedRuns {
 		ids[tr.ID] = struct{}{}
 	}
 	for id := range r.callbacksActive {
@@ -165,7 +187,7 @@ func claimCallbacks(runs []*taskrun.TaskRun, eligible func(*taskrun.CallbackDeli
 	var claims []callbackClaim
 	now := time.Now()
 	for _, tr := range runs {
-		if tr.CallbackURL == "" || !eligible(tr.Callback) {
+		if tr.Shadow || tr.PendingMissingJobReport || tr.CallbackURL == "" || !eligible(tr.Callback) {
 			continue
 		}
 		status, ended := callback.EndedStatus(tr)
@@ -197,7 +219,7 @@ func callbackUnfinished(record *taskrun.CallbackDelivery) bool {
 // process, and delivers its callback in the background.
 func (r *Reconciler) startCallbacks(ctx context.Context, claims []callbackClaim) {
 	for _, claim := range claims {
-		r.saveTaskRunOrLog(ctx, claim.run)
+		_ = r.saveTerminalRun(ctx, &claim.snapshot)
 		r.callbacksInFlight.Add(1)
 		go r.deliverCallback(claim)
 	}
@@ -275,7 +297,12 @@ func (r *Reconciler) recordCallbackOutcome(ctx context.Context, claim callbackCl
 	claim.run.Callback = record
 	r.mu.Unlock()
 
-	r.saveTaskRunOrLog(context.WithoutCancel(ctx), claim.run)
+	claim.snapshot.Callback = record
+	r.terminalMu.Lock()
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = r.saveTerminalRunLocked(saveCtx, &claim.snapshot)
+	cancel()
+	r.terminalMu.Unlock()
 	metrics.CallbackDeliveriesTotal.WithLabelValues(string(outcome)).Inc()
 	r.logCallbackOutcome(ctx, claim, record)
 }

@@ -15,6 +15,11 @@ type State string
 const (
 	// StateQueued indicates the task is waiting to be executed.
 	StateQueued State = "Queued"
+	// StateLaunching indicates that a release Job may have been submitted.
+	StateLaunching State = "Launching"
+
+	// StateReserved indicates that shadow intake has reserved the task before launch.
+	StateReserved State = "Reserved"
 	// StateRunning indicates the task is actively being executed.
 	StateRunning State = "Running"
 	// StateNeedsHuman indicates the task requires human intervention.
@@ -31,9 +36,11 @@ const (
 
 // validTransitions defines the allowed state transitions for a TaskRun.
 var validTransitions = map[State][]State{
-	StateQueued:     {StateRunning, StateNeedsHuman},
+	StateQueued:     {StateLaunching, StateRunning, StateNeedsHuman, StateReserved, StateFailed},
+	StateReserved:   {StateRunning, StateFailed},
+	StateLaunching:  {StateRunning, StateFailed},
 	StateRunning:    {StateNeedsHuman, StateSucceeded, StateFailed, StateTimedOut},
-	StateNeedsHuman: {StateRunning, StateFailed},
+	StateNeedsHuman: {StateRunning, StateRetrying, StateFailed},
 	StateFailed:     {StateRetrying},
 	// Retrying can also fail, when the retry or fallback Job cannot be
 	// started.
@@ -89,6 +96,9 @@ type TaskRun struct {
 	ID             string   `json:"id"`
 	IdempotencyKey string   `json:"idempotency_key"`
 	TicketID       string   `json:"ticket_id"`
+	ConcurrencyKey string   `json:"concurrency_key,omitempty"`
+	Claimed        bool     `json:"claimed,omitempty"`
+	Shadow         bool     `json:"shadow,omitempty"`
 	Engine         string   `json:"engine"`
 	CurrentEngine  string   `json:"current_engine"`
 	EngineAttempts []string `json:"engine_attempts,omitempty"`
@@ -101,6 +111,22 @@ type TaskRun struct {
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
 	Result      *engine.TaskResult `json:"result,omitempty"`
+	// PendingJobName identifies a submitted Job whose launch is not yet confirmed.
+	PendingJobName string `json:"pending_job_name,omitempty"`
+	// PendingMarkInProgress records a ticket update still due after adopting a Job.
+	PendingMarkInProgress bool `json:"pending_mark_in_progress,omitempty"`
+	// PendingStartComment limits the pending progress update to the comment.
+	PendingStartComment bool `json:"pending_start_comment,omitempty"`
+	// PendingMissingJobReport records a failure update still due after releasing the claim.
+	PendingMissingJobReport bool `json:"pending_missing_job_report,omitempty"`
+	// JobCreateDeadline anchors the wait for an unconfirmed Job.
+	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
+	// WatchdogTerminationReason records why the current Job is being deleted.
+	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
+	// ResultEngine is the engine that reported the merge request retained on this run.
+	ResultEngine string `json:"result_engine,omitempty"`
+	// MergeRequestEngines retains the first reporter for each MR across attempts.
+	MergeRequestEngines map[string]string `json:"merge_request_engines,omitempty"`
 	// PriorBranchName and PriorMergeRequestURL are the branch and merge
 	// request an earlier attempt of this run reported. Result is cleared
 	// whenever a new attempt starts, so these keep them for later attempts,
@@ -163,8 +189,45 @@ type TaskRun struct {
 	ReviewThreadID string `json:"review_thread_id,omitempty"`
 	// ReviewPRURL is the PR/MR URL used for SCM reply and thread resolution.
 	ReviewPRURL string `json:"review_pr_url,omitempty"`
+	// ReviewFeedbackIDs records every comment delivered, independently of reply settings.
+	ReviewFeedbackIDs []string `json:"review_feedback_ids,omitempty"`
+	// ReviewPipelineID identifies any failed pipeline delivered with the run.
+	ReviewPipelineID string `json:"review_pipeline_id,omitempty"`
+	// ReviewSubmissionStarted marks a claim that may have reached Kubernetes.
+	ReviewSubmissionStarted bool `json:"review_submission_started,omitempty"`
+	// ReviewLaunchDeadline bounds a revision claim's Kubernetes submission.
+	ReviewLaunchDeadline *time.Time `json:"review_launch_deadline,omitempty"`
+	// ReviewLaunchedAt is when Osmia confirmed Kubernetes accepted the Job.
+	ReviewLaunchedAt *time.Time `json:"review_launched_at,omitempty"`
+	// ReviewClaimReleased marks a claim abandoned before any Job could start.
+	ReviewClaimReleased bool `json:"review_claim_released,omitempty"`
+	// ReviewBudgetExhausted marks the run that spent the remaining revision budget.
+	ReviewBudgetExhausted bool `json:"review_budget_exhausted,omitempty"`
 
-	// TicketTitle, TicketDescription, RepoURL and TicketLabels record the
+	// MergeRelease records the merged request that triggered this release.
+	MergeRelease *MergeRelease `json:"merge_release,omitempty"`
+	// MergeReleaseWatch records whether the originating request was registered for release.
+	MergeReleaseWatch MergeReleaseWatch `json:"merge_release_watch,omitempty"`
+	// VerifiedMergeRequest identifies the open SCM request verified at completion.
+	VerifiedMergeRequest *VerifiedMergeRequest `json:"verified_merge_request,omitempty"`
+	// ObservedMerge keeps a verified merge queued while its watch is pending.
+	ObservedMerge *ObservedMerge `json:"observed_merge,omitempty"`
+	// MergeVerificationURL holds the current attempt's request until verification finishes.
+	MergeVerificationURL string `json:"merge_verification_url,omitempty"`
+	// AttemptStartedAt is the start time of the container that produced Result.
+	AttemptStartedAt *time.Time `json:"attempt_started_at,omitempty"`
+	// AttemptFinishedAt is the termination time of that container.
+	AttemptFinishedAt *time.Time `json:"attempt_finished_at,omitempty"`
+	// AttemptPodUID identifies the pod that produced Result.
+	AttemptPodUID string `json:"attempt_pod_uid,omitempty"`
+	// CommentPending is the ticket comment still awaiting delivery.
+	CommentPending        string     `json:"comment_pending,omitempty"`
+	CommentReleaseKey     string     `json:"comment_release_key,omitempty"`
+	CommentOnMergeRequest bool       `json:"comment_on_merge_request,omitempty"`
+	CommentAttempts       int        `json:"comment_attempts,omitempty"`
+	CommentNextAttemptAt  *time.Time `json:"comment_next_attempt_at,omitempty"`
+
+	// TicketTitle, TicketURL, TicketDescription, RepoURL and TicketLabels record the
 	// ticket this run was launched for. The review poller needs them to
 	// follow up on the PR/MR the run opens, and retries, engine fallbacks and
 	// continuations give them to the engine again. The only other copy is the
@@ -172,6 +235,7 @@ type TaskRun struct {
 	// Persisting them here lets both carry on after a restart. TaskRuns
 	// persisted before TicketLabels existed load with no labels.
 	TicketTitle       string   `json:"ticket_title,omitempty"`
+	TicketURL         string   `json:"ticket_url,omitempty"`
 	TicketDescription string   `json:"ticket_description,omitempty"`
 	RepoURL           string   `json:"repo_url,omitempty"`
 	TicketLabels      []string `json:"ticket_labels,omitempty"`
@@ -235,6 +299,36 @@ type TaskRun struct {
 	TenantID string `json:"tenant_id,omitempty"`
 }
 
+// MergeRelease is the SCM identity of a release TaskRun.
+type MergeRelease struct {
+	SHA                 string               `json:"sha"`
+	OriginID            string               `json:"origin_id"`
+	ClaimedAt           time.Time            `json:"claimed_at"`
+	Request             VerifiedMergeRequest `json:"request"`
+	MergedAt            time.Time            `json:"merged_at"`
+	JobFinalizerPending bool                 `json:"job_finalizer_pending"`
+}
+
+// VerifiedMergeRequest is the identity and target of a request watched for release.
+type VerifiedMergeRequest struct {
+	URL          string `json:"url"`
+	Backend      string `json:"backend"`
+	Instance     string `json:"instance"`
+	ProjectID    int64  `json:"project_id"`
+	Number       int    `json:"number"`
+	TargetBranch string `json:"target_branch"`
+}
+
+// MergeReleaseWatch is the persisted registration state of an originating task.
+type MergeReleaseWatch string
+
+const (
+	// MergeReleasePending marks a request registered for release.
+	MergeReleasePending MergeReleaseWatch = "pending"
+	// MergeReleaseClosed marks a request whose watch has ended.
+	MergeReleaseClosed MergeReleaseWatch = "closed"
+)
+
 // Tenant identifiers partition episodic memory per use case. They mirror the
 // registered internal/usecase Definition names, but are declared here rather
 // than imported so that internal/memory can scope facts without depending on
@@ -265,9 +359,19 @@ func New(id, idempotencyKey, ticketID, engineName string) *TaskRun {
 	}
 }
 
+// ClearPendingJob removes the launch record after the Job is confirmed or abandoned.
+func (tr *TaskRun) ClearPendingJob() {
+	tr.PendingJobName = ""
+	tr.JobCreateDeadline = time.Time{}
+}
+
 // Transition attempts to move the TaskRun to the given target state.
 // It returns an error if the transition is not valid.
 func (tr *TaskRun) Transition(target State) error {
+	if tr.State == StateNeedsHuman && target == StateSucceeded && tr.ApprovalGateType == "pre_merge" {
+		tr.State, tr.UpdatedAt = target, time.Now()
+		return nil
+	}
 	allowed, ok := validTransitions[tr.State]
 	if !ok {
 		return fmt.Errorf("no transitions defined from state %q", tr.State)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 
 	"github.com/unitaryai/osmia/internal/controller"
 	"github.com/unitaryai/osmia/internal/webhook"
@@ -14,8 +15,10 @@ import (
 // webhook.EventHandler interface, bridging webhook events into the
 // controller's ticket processing pipeline.
 type webhookAdapter struct {
-	reconciler *controller.Reconciler
-	logger     *slog.Logger
+	reconciler       *controller.Reconciler
+	logger           *slog.Logger
+	shortcutTickets  ticketing.Backend
+	shortcutKeyField string
 }
 
 // HandleWebhookEvent feeds parsed webhook tickets into the controller,
@@ -30,9 +33,16 @@ func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, 
 		"source", source,
 		"ticket_count", len(tickets),
 	)
+	if source == "shortcut" && a.shortcutTickets != nil {
+		var err error
+		tickets, err = a.readyShortcutTickets(ctx, tickets)
+		if err != nil {
+			return err
+		}
+	}
 	var firstErr error
 	for i := range tickets {
-		err := a.reconciler.AdmitTicket(ctx, tickets[i])
+		err := a.reconciler.AdmitWebhookTicket(ctx, source, tickets[i])
 		if errors.Is(err, webhook.ErrTicketsAtCapacity) || errors.Is(err, webhook.ErrTicketsNotReady) {
 			return err
 		}
@@ -48,4 +58,37 @@ func (a *webhookAdapter) HandleWebhookEvent(ctx context.Context, source string, 
 		}
 	}
 	return firstErr
+}
+
+// readyShortcutTickets admits a webhook story only when it is first for its
+// key among the stories currently ready in Shortcut.
+func (a *webhookAdapter) readyShortcutTickets(ctx context.Context, events []ticketing.Ticket) ([]ticketing.Ticket, error) {
+	ready, err := a.shortcutTickets.PollReadyTickets(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	firstByKey := make(map[string]ticketing.Ticket)
+	byID := make(map[string]ticketing.Ticket, len(ready))
+	for _, ticket := range ready {
+		byID[ticket.ID] = ticket
+		key := strings.TrimSpace(ticket.CustomFields[a.shortcutKeyField])
+		first, found := firstByKey[key]
+		if !found || ticket.ReadyAt.Before(first.ReadyAt) {
+			firstByKey[key] = ticket
+		}
+	}
+
+	var tickets []ticketing.Ticket
+	for _, event := range events {
+		ticket, found := byID[event.ID]
+		if !found {
+			continue
+		}
+		key := strings.TrimSpace(ticket.CustomFields[a.shortcutKeyField])
+		if key == "" || firstByKey[key].ID == ticket.ID {
+			tickets = append(tickets, ticket)
+		}
+	}
+	return tickets, nil
 }

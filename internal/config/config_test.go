@@ -160,7 +160,8 @@ guardrails:
 	require.ErrorContains(t, err, "ticketing.config.seed_file must be a string")
 }
 
-// TestLoad_ClaudeCodeModels pins the YAML names of the Bedrock models block.
+// TestLoad_ClaudeCodeModels pins the YAML names of the Bedrock models block
+// and of allow_other_engines beside it.
 func TestLoad_ClaudeCodeModels(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "osmia-config.yaml")
 	err := os.WriteFile(tmp, []byte(`
@@ -175,6 +176,7 @@ engines:
       opus: example-opus-model
       sonnet: example-sonnet-model
       haiku: example-haiku-model
+    allow_other_engines: true
 `), 0o600)
 	require.NoError(t, err)
 
@@ -188,6 +190,7 @@ engines:
 		Sonnet: "example-sonnet-model",
 		Haiku:  "example-haiku-model",
 	}, got.Engines.ClaudeCode.Models)
+	assert.True(t, got.Engines.ClaudeCode.AllowOtherEngines)
 }
 
 func TestLoad_TaskProfiles(t *testing.T) {
@@ -1310,6 +1313,62 @@ func TestEnginesConfig_AuthFor(t *testing.T) {
 	}
 }
 
+func TestConcurrencyKeyRequiresDurableSingleJobExecution(t *testing.T) {
+	for _, tt := range []struct {
+		name, store string
+		competitive bool
+		wantError   bool
+	}{
+		{name: "memory store", store: "memory", wantError: true},
+		{name: "omitted store backend", wantError: true},
+		{name: "competitive execution", store: "sqlite", competitive: true, wantError: true},
+		{name: "sqlite", store: "sqlite"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Concurrency:          ConcurrencyConfig{KeyFrom: &ConcurrencyKeySource{CustomField: "Use Case"}},
+				Ticketing:            TicketingConfig{Backend: "shortcut"},
+				TaskRunStore:         TaskRunStoreConfig{Backend: tt.store},
+				CompetitiveExecution: CompetitiveExecutionConfig{Enabled: tt.competitive},
+			}
+			err := cfg.Validate()
+			if tt.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestShadowConfigRefusesUnsafeIntake(t *testing.T) {
+	cfg := &Config{
+		Shadow:  true,
+		Engines: EnginesConfig{Default: "claude-code"},
+	}
+	require.Error(t, cfg.Validate())
+	cfg.TaskRunStore.Backend = "sqlite"
+	require.NoError(t, cfg.Validate())
+	cfg.Webhook = WebhookConfig{Enabled: true, IncidentIO: &IncidentIOWebhookConfig{AuthMode: "svix", Secret: "test"}}
+	require.Error(t, cfg.Validate())
+}
+
+func TestShadowConfigRefusesNotificationChannels(t *testing.T) {
+	cfg := &Config{
+		Shadow:       true,
+		Engines:      EnginesConfig{Default: "claude-code"},
+		TaskRunStore: TaskRunStoreConfig{Backend: "sqlite"},
+	}
+	require.NoError(t, cfg.Validate())
+
+	for _, backend := range []string{"discord", "slack", "telegram"} {
+		t.Run(backend, func(t *testing.T) {
+			cfg.Notifications.Channels = []ChannelConfig{{Backend: backend}}
+			require.ErrorContains(t, cfg.Validate(), "notifications.channels")
+		})
+	}
+}
+
 func TestLoad_CallbacksConfig(t *testing.T) {
 	yamlConfig := `
 ticketing:
@@ -1341,4 +1400,32 @@ callbacks:
 		MaxAttempts:           3,
 		MaxFindingsBytes:      65536,
 	}, got.Callbacks)
+}
+
+func TestLoadReviewBotAuthors(t *testing.T) {
+	for _, tt := range []struct {
+		name, yaml string
+		want       []string
+		wantError  bool
+	}{
+		{name: "omitted", yaml: "  enabled: true\n"},
+		{name: "empty list", yaml: "  bot_authors: []\n", want: []string{}},
+		{name: "valid", yaml: "  bot_authors: [review-bot]\n", want: []string{"review-bot"}},
+		{name: "no value", yaml: "  bot_authors:\n", wantError: true},
+		{name: "blank entries", yaml: "  bot_authors: [review-bot, ' ', '']\n", wantError: true},
+		{name: "null entry", yaml: "  bot_authors: [review-bot, null]\n", wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			const base = "ticketing:\n  backend: github\nsecrets:\n  backend: env\nengines:\n  default: claude-code\nreview_response:\n"
+			require.NoError(t, os.WriteFile(file, []byte(base+tt.yaml), 0o600))
+			cfg, err := Load(file)
+			if tt.wantError {
+				require.ErrorContains(t, err, "review_response.bot_authors")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.ReviewResponse.BotAuthors)
+		})
+	}
 }

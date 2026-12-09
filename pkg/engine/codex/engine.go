@@ -119,6 +119,7 @@ func (e *CodexEngine) BuildExecutionSpec(task engine.Task, config engine.EngineC
 	spec := &engine.ExecutionSpec{
 		Image:                 image,
 		Command:               command,
+		LiteralCommand:        true,
 		Env:                   env,
 		SecretEnv:             secretEnv,
 		ResourceRequests:      config.ResourceRequests,
@@ -185,10 +186,14 @@ func (e *CodexEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString("project structure, and contribution guidelines.\n\n")
 
 	b.WriteString("## Instructions\n\n")
+	if task.Shadow {
+		b.WriteString(engine.ShadowInstructions)
+		b.WriteString("\n")
+	}
 	if mode == engine.ModeReadOnly {
 		b.WriteString(engine.ReadOnlyInstructions(task))
 		b.WriteString("\n")
-	} else {
+	} else if !task.Shadow {
 		b.WriteString("Complete the task described above. Work in the /workspace directory.\n")
 		b.WriteString("Write a result.json file to /workspace/result.json when finished.\n\n")
 	}

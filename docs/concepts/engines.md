@@ -60,7 +60,7 @@ The controller tries `claude-code` first. If it fails, it tries `codex`. If that
 
 Each engine in the chain gets the same task as the first: the ticket's title, description, repository and labels, and the run's execution mode. A retry that the failure diagnosis gives corrective instructions to gets those instead of the ticket's description. The controller records these fields on the task run when it first launches it, so a fallback, retry or continuation started after a controller restart still has them. Labels are recorded only from this release on, so a run saved by an earlier release and still running after the upgrade has none recorded; if the restarted controller does not have its ticket, later attempts of that run lose the labels that choose plugin profiles.
 
-Each engine in the chain calls its own provider. If Claude Code is set to call [Amazon Bedrock in one region](../getting-started/configuration.md#claude-code-on-amazon-bedrock), the engines after it, and the other candidates in a tournament, do not: they still call their own providers with their own keys. So with Bedrock the controller refuses to start when another engine is configured or named as the default, a fallback, a tournament judge or the incident triage engine, unless `engines.claude-code.auth.allow_other_engines` is `true`.
+Each engine in the chain calls its own provider. If Claude Code is set to call [Amazon Bedrock in one region](../getting-started/configuration.md#claude-code-on-amazon-bedrock), the engines after it, and the other candidates in a tournament, do not: they still call their own providers with their own keys. So with Bedrock the controller refuses to start when another engine is configured or named as the default, a fallback, a tournament judge or the incident triage engine, unless `engines.claude-code.allow_other_engines` is `true`.
 
 !!! note
     Do not use `cline` in a fallback chain. No pre-built Cline image is published. See [Engine Reference](../plugins/engines.md#cline) for details.
@@ -128,6 +128,8 @@ competitive_execution:
   early_termination_threshold: 0.6  # PRM score above which a candidate wins immediately
   max_concurrent_tournaments: 3  # cap on parallel tournaments cluster-wide
 ```
+
+Tournament candidate and judge Jobs can take the total above `guardrails.max_concurrent_jobs`.
 
 The `default_candidates` value sets how many engines are launched. Osmia selects engines from the configured fallback chain in order, so with `default: claude-code` and `fallback_engines: [codex, aider]`, a 2-candidate tournament runs Claude Code and Codex.
 

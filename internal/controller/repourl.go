@@ -3,12 +3,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
-	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
@@ -63,36 +62,23 @@ func (r *Reconciler) resolveRepoURL(ctx context.Context, ticket *ticketing.Ticke
 // URL is received the ticket cache is updated and processing resumes via
 // resumeAfterRepoURL. This method returns immediately so ProcessTicket
 // does not block the reconcile loop.
-func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Ticket, idempotencyKey string, engineChain []string) error {
-	engineName := engineChain[0]
-	tr := taskrun.New(
-		fmt.Sprintf("tr-%s-%d", ticket.ID, time.Now().UnixMilli()),
-		idempotencyKey,
-		ticket.ID,
-		engineName,
-	)
-	tr.CurrentEngine = engineName
-	tr.EngineAttempts = []string{engineName}
-	tagTaskRun(tr, usecase.NameTicketing)
-
+func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Ticket, tr *taskrun.TaskRun) error {
 	if err := tr.Transition(taskrun.StateNeedsHuman); err != nil {
 		return fmt.Errorf("transitioning to NeedsHuman: %w", err)
 	}
 	tr.HumanQuestion = "provide repository URL"
 	tr.ApprovalGateType = "missing_repo_url"
 
-	r.mu.Lock()
-	r.trackRun(idempotencyKey, tr)
-	r.engineChains[idempotencyKey] = engineChain
-	tr.EngineChain = engineChain
-	r.mu.Unlock()
-
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to save task run after repo URL gate",
-			"task_run_id", tr.ID,
-			"error", err,
-		)
+		return fmt.Errorf("saving repository URL request: %w", err)
 	}
+
+	r.mu.Lock()
+	r.ticketCache[ticket.ID] = ticket
+	r.trackRun(tr.IdempotencyKey, tr)
+	// Need engine chain for resumption after the URL arrives.
+	r.engineChains[tr.IdempotencyKey] = tr.EngineChain
+	r.mu.Unlock()
 
 	// Post a notification to get a thread reference, then start polling
 	// in that thread so the question lands in the right place.
@@ -112,8 +98,8 @@ func (r *Reconciler) startRepoURLPoll(ctx context.Context, ticket ticketing.Tick
 }
 
 // pollRepoURL runs in a background goroutine, polling the RepoURLPoller
-// for a human-provided repository URL. On success it updates the ticket
-// cache and resumes processing; on failure it marks the ticket as failed.
+// for a human-provided repository URL. On success it records the URL and
+// resumes processing; on failure it marks the ticket as failed.
 func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket ticketing.Ticket, threadRef string) {
 	url, err := r.repoURLPoller.AskForRepoURL(ctx, ticket.ID, ticket.Title, threadRef)
 	if err != nil || url == "" {
@@ -122,7 +108,12 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			reason = fmt.Sprintf("slack repo URL request failed: %v", err)
 		}
 		r.logger.WarnContext(ctx, reason, "ticket_id", ticket.ID)
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, reason)
+		r.failRepoURLTaskRun(ctx, taskRunID, reason)
+		return
+	}
+
+	if err := validateRepositoryURLForStorage(url); err != nil {
+		r.failRepoURLTaskRun(ctx, taskRunID, err.Error())
 		return
 	}
 
@@ -140,13 +131,20 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 			"ticket_id", ticket.ID,
 			"reason", err,
 		)
-		r.failRepoURLTaskRun(ctx, taskRunID, ticket.ID, fmt.Sprintf("guard rail violation: %v", err))
+		r.failRepoURLTaskRun(ctx, taskRunID, fmt.Sprintf("guard rail violation: %v", err))
 		return
 	}
 
-	// Update the ticket cache with the resolved URL.
 	r.mu.Lock()
+	// Update the ticket cache with the resolved URL.
 	r.ticketCache[ticket.ID] = ticket
+	// Record the resolved URL on the run before releasing the approval gate.
+	for _, tr := range r.taskRuns {
+		if tr.ID == taskRunID {
+			tr.RepoURL = url
+			break
+		}
+	}
 	r.mu.Unlock()
 
 	// Resume processing by resolving the approval gate.
@@ -158,6 +156,22 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 	}
 }
 
+// validateRepositoryURLForStorage refuses URLs whose userinfo would be a
+// credential; SSH and SCP-style addresses keep their user name.
+func validateRepositoryURLForStorage(raw string) error {
+	scheme, _, _ := strings.Cut(strings.TrimSpace(raw), ":")
+	isHTTP := strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
+	parsed, err := url.Parse(raw)
+	if err != nil && !isHTTP {
+		return nil
+	}
+	if err != nil || (parsed.User != nil && !strings.EqualFold(parsed.Scheme, "ssh")) ||
+		(isHTTP && parsed.Host == "" && strings.Contains(raw, "@")) {
+		return fmt.Errorf("repository URL is malformed or contains userinfo")
+	}
+	return nil
+}
+
 // failRepoURLTaskRun marks the ticket and the TaskRun held at the
 // missing_repo_url gate as failed, and persists the TaskRun so the failure
 // survives a restart.
@@ -167,29 +181,33 @@ func (r *Reconciler) pollRepoURL(ctx context.Context, taskRunID string, ticket t
 // TaskRun terminal. Otherwise IsTerminal reports it as retryable, so
 // activeJobCount counts it against MaxConcurrentJobs although no job exists,
 // and enough of them stop the controller polling for new tickets.
-func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, ticketID, reason string) {
-	if r.ticketing != nil {
-		if markErr := r.ticketing.MarkFailed(ctx, ticketID, reason); markErr != nil {
-			r.logger.ErrorContext(ctx, "failed to mark ticket failed",
-				"ticket_id", ticketID,
-				"error", markErr,
-			)
-		}
-	}
-
-	var failed *taskrun.TaskRun
+func (r *Reconciler) failRepoURLTaskRun(ctx context.Context, taskRunID, reason string) {
 	r.mu.Lock()
+	var target *taskrun.TaskRun
 	for _, tr := range r.taskRuns {
 		if tr.ID == taskRunID {
-			_ = tr.Transition(taskrun.StateFailed)
-			tr.RetryCount = tr.MaxRetries
-			failed = tr
+			target = tr
 			break
 		}
 	}
-	r.mu.Unlock()
-
-	if failed != nil && r.taskRunStore != nil {
-		r.saveTaskRunOrLog(ctx, failed)
+	if target == nil || !r.failWaitingTaskRunLocked(ctx, target) {
+		r.mu.Unlock()
+		return
 	}
+	key := target.IdempotencyKey
+	if r.repoURLHandbacks == nil {
+		r.repoURLHandbacks = make(map[string]struct{})
+	}
+	r.repoURLHandbacks[key] = struct{}{}
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.repoURLHandbacks, key)
+		r.mu.Unlock()
+	}()
+
+	if r.taskRunStore != nil {
+		_ = r.saveFailedRun(ctx, target)
+	}
+	_ = r.markTicketFailed(ctx, target.TicketID, target.NotificationThreadRef, failureReason{summary: reason})
 }

@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,7 +130,7 @@ func TestNewLaunchTaskRunSetsTenant(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := NewReconciler(&config.Config{}, testLogger())
 
-			tr := r.newLaunchTaskRun(context.Background(), "tr-1", "key-1", "TICKET-1", "claude-code", tt.useCase)
+			tr := r.newLaunchTaskRun("tr-1", "key-1", "TICKET-1", "claude-code", tt.useCase)
 
 			assert.Equal(t, tt.useCase, tr.UseCase)
 			assert.Equal(t, tt.wantTenant, tr.TenantID)

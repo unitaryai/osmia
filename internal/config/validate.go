@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/unitaryai/osmia/internal/agentstream/adapters"
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
@@ -152,8 +153,8 @@ func validateClaudeCodeNotBedrock(cc *ClaudeCodeEngineConfig) error {
 	if cc.Models != (ClaudeCodeModels{}) {
 		return fmt.Errorf("engines.claude-code.models is only used when engines.claude-code.auth.method is %q", AuthMethodBedrock)
 	}
-	if cc.Auth.AllowOtherEngines {
-		return fmt.Errorf("engines.claude-code.auth.allow_other_engines is only used when engines.claude-code.auth.method is %q", AuthMethodBedrock)
+	if cc.AllowOtherEngines {
+		return fmt.Errorf("engines.claude-code.allow_other_engines is only used when engines.claude-code.auth.method is %q", AuthMethodBedrock)
 	}
 	return nil
 }
@@ -205,7 +206,7 @@ func validateOnlyClaudeCodeEngine(c *Config) error {
 // otherEngineError refuses field, which could give a task to an engine that
 // calls its own provider outside the Bedrock region.
 func otherEngineError(field string) error {
-	return fmt.Errorf("%s lets an engine other than %q take a task outside the Bedrock region, which is refused when engines.claude-code.auth.method is %q unless engines.claude-code.auth.allow_other_engines is true", field, claudeCodeEngine, AuthMethodBedrock)
+	return fmt.Errorf("%s lets an engine other than %q take a task outside the Bedrock region, which is refused when engines.claude-code.auth.method is %q unless engines.claude-code.allow_other_engines is true", field, claudeCodeEngine, AuthMethodBedrock)
 }
 
 // trimClaudeCodeModelSettings trims the region and model names in place, so
@@ -223,12 +224,37 @@ func trimClaudeCodeModelSettings(cc *ClaudeCodeEngineConfig) {
 // Validate checks all configuration fields for correctness.
 // It is called automatically by Load after unmarshalling.
 func (c *Config) Validate() error {
+	if source := c.Concurrency.KeyFrom; source != nil {
+		source.CustomField = strings.TrimSpace(source.CustomField)
+		if source.CustomField == "" || c.Ticketing.Backend != "shortcut" {
+			return fmt.Errorf("concurrency.key_from requires a custom_field name and the shortcut ticketing backend")
+		}
+		if c.TaskRunStore.Backend != "sqlite" {
+			return fmt.Errorf("concurrency.key_from requires taskrun_store.backend sqlite")
+		}
+		if c.CompetitiveExecution.Enabled {
+			return fmt.Errorf("concurrency.key_from cannot be combined with competitive_execution")
+		}
+	}
+
 	if cfg := c.Engines.Command; cfg != nil {
+		if err := validateCommandBackend(cfg, c.Execution.Backend); err != nil {
+			return err
+		}
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("engines.command: %w", err)
 		}
-		if err := validateCommandResources(cfg); err != nil {
+		if c.CompetitiveExecution.Enabled && cfg.UsesRepositorySecrets() {
+			return fmt.Errorf("competitive_execution cannot be enabled with per_repository secret references")
+		}
+		if err := validateCommandResources("engines.command", cfg.ResourceRequests, cfg.ResourceLimits); err != nil {
 			return err
+		}
+		for _, sidecar := range cfg.Sidecars {
+			prefix := fmt.Sprintf("engines.command.sidecars[%s]", sidecar.Name)
+			if err := validateCommandResources(prefix, sidecar.ResourceRequests, sidecar.ResourceLimits); err != nil {
+				return err
+			}
 		}
 	} else if c.Engines.Default == command.Name ||
 		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
@@ -240,6 +266,12 @@ func (c *Config) Validate() error {
 	// sign would be every agent Job failing to create.
 	if errs := apivalidation.ValidateAnnotations(c.Execution.PodAnnotations, field.NewPath("execution", "pod_annotations")); len(errs) > 0 {
 		return errs.ToAggregate()
+	}
+
+	if name := c.Execution.ServiceAccountName; name != "" {
+		if msgs := apivalidation.ValidateServiceAccountName(name, false); len(msgs) > 0 {
+			return field.Invalid(field.NewPath("execution", "service_account_name"), name, strings.Join(msgs, "; "))
+		}
 	}
 
 	if err := validateNonNegativeFloat("guardrails.max_job_duration_minutes", float64(c.GuardRails.MaxJobDurationMinutes)); err != nil {
@@ -351,6 +383,12 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	for i, author := range c.ReviewResponse.BotAuthors {
+		if strings.TrimSpace(author) == "" {
+			return fmt.Errorf("review_response.bot_authors[%d] must not be blank", i)
+		}
+	}
+
 	for i, pat := range c.ReviewResponse.IgnoreSummaryAuthors {
 		if strings.TrimSpace(pat) == "" {
 			return fmt.Errorf("review_response.ignore_summary_authors[%d] must not be blank", i)
@@ -376,14 +414,33 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
-		if cc.Auth.Method == AuthMethodBedrock && !cc.Auth.AllowOtherEngines {
+		if cc.Auth.Method == AuthMethodBedrock && !cc.AllowOtherEngines {
 			if err := validateOnlyClaudeCodeEngine(c); err != nil {
 				return err
 			}
 		}
 	}
-	if c.ReviewResponse.Enabled && len(PromptEngineChain(c.Engines.DefaultChain(), c.Engines.enablesPromptEngine)) == 0 {
-		return fmt.Errorf("review_response requires an eligible engine in the default or fallback chain")
+	if c.MergeRelease.Enabled {
+		if c.Engines.Command == nil {
+			return fmt.Errorf("merge_release requires engines.command")
+		}
+		if c.Engines.Command.ActiveDeadlineSeconds <= 0 && c.GuardRails.MaxJobDurationMinutes <= 0 {
+			return fmt.Errorf("merge_release requires a positive job deadline in engines.command.active_deadline_seconds or guardrails.max_job_duration_minutes")
+		}
+		if err := command.ValidateArgv("merge_release.command", c.MergeRelease.Command); err != nil {
+			return err
+		}
+		if len(c.MergeRelease.AllowedAuthors) == 0 {
+			return fmt.Errorf("merge_release.allowed_authors must contain at least one scm username")
+		}
+		for _, author := range c.MergeRelease.AllowedAuthors {
+			if strings.TrimSpace(author) == "" || strings.TrimSpace(author) != author {
+				return fmt.Errorf("merge_release.allowed_authors must contain non-blank scm usernames without surrounding whitespace")
+			}
+		}
+		if strings.TrimSpace(c.MergeRelease.TargetBranch) == "" || strings.TrimSpace(c.MergeRelease.TargetBranch) != c.MergeRelease.TargetBranch {
+			return fmt.Errorf("merge_release.target_branch must be a non-blank branch name without surrounding whitespace")
+		}
 	}
 	if judge := c.CompetitiveExecution.JudgeEngine; c.CompetitiveExecution.Enabled && judge != "" {
 		if _, ok := adapters.ForEngine(c.Engines.configuredPromptEngine(judge)); !ok {
@@ -405,6 +462,16 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Shadow && c.Webhook.Enabled && c.Webhook.IncidentIO != nil {
+		return fmt.Errorf("shadow mode cannot be used with incident triage intake")
+	}
+	if c.Shadow && len(c.Notifications.Channels) > 0 {
+		return fmt.Errorf("shadow mode requires notifications.channels to be empty")
+	}
+	if c.Shadow && c.TaskRunStore.Backend != "sqlite" {
+		return fmt.Errorf("shadow mode requires taskrun_store.backend to be sqlite")
+	}
+
 	switch c.TaskRunStore.Backend {
 	case "", "memory", "sqlite":
 		// supported
@@ -413,7 +480,10 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("taskrun_store.backend %q is not recognised; use \"memory\" or \"sqlite\"", c.TaskRunStore.Backend)
 	}
-	if c.TaskRunStore.Backend == "sqlite" && c.TaskRunStore.SQLite.Path != "" {
+	if c.MergeRelease.Enabled && c.TaskRunStore.Backend == "memory" {
+		return fmt.Errorf("merge_release requires a durable taskrun store")
+	}
+	if (c.TaskRunStore.Backend == "sqlite" || c.MergeRelease.Enabled) && c.TaskRunStore.SQLite.Path != "" {
 		if !filepath.IsAbs(c.TaskRunStore.SQLite.Path) {
 			return fmt.Errorf("taskrun_store.sqlite.path must be an absolute path, got %q", c.TaskRunStore.SQLite.Path)
 		}
@@ -436,19 +506,33 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateCommandResources(cfg *command.Config) error {
+func validateCommandBackend(cfg *command.Config, backend string) error {
+	if len(cfg.Sidecars) > 0 && backend != "" && backend != "job" {
+		return fmt.Errorf("engines.command.sidecars require execution.backend: job, got %q", backend)
+	}
+	if backend == "sandbox" {
+		for _, volume := range cfg.Volumes {
+			if volume.ConfigMapName != "" || volume.MountPath == "" {
+				return fmt.Errorf("execution.backend: sandbox requires mounted emptyDir command volumes")
+			}
+		}
+	}
+	return nil
+}
+
+func validateCommandResources(prefix string, requests, limits engine.Resources) error {
 	for _, setting := range []struct{ field, value string }{
-		{"resource_requests.cpu", cfg.ResourceRequests.CPU},
-		{"resource_requests.memory", cfg.ResourceRequests.Memory},
-		{"resource_limits.cpu", cfg.ResourceLimits.CPU},
-		{"resource_limits.memory", cfg.ResourceLimits.Memory},
+		{"resource_requests.cpu", requests.CPU},
+		{"resource_requests.memory", requests.Memory},
+		{"resource_limits.cpu", limits.CPU},
+		{"resource_limits.memory", limits.Memory},
 	} {
 		if setting.value == "" {
 			continue
 		}
 		quantity, err := resource.ParseQuantity(setting.value)
 		if err != nil || quantity.Sign() < 0 {
-			return fmt.Errorf("engines.command.%s must be a non-negative resource quantity", setting.field)
+			return fmt.Errorf("%s.%s must be a non-negative resource quantity", prefix, setting.field)
 		}
 	}
 	return nil

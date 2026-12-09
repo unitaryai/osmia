@@ -123,6 +123,9 @@ type TaskRun struct {
 	JobCreateDeadline time.Time `json:"job_create_deadline,omitzero"`
 	// WatchdogTerminationReason records why the current Job is being deleted.
 	WatchdogTerminationReason string `json:"watchdog_termination_reason,omitempty"`
+	// Cancelled records that the run's submitter cancelled it. A cancelled
+	// run is Failed with no attempts left, and sends no callback.
+	Cancelled bool `json:"cancelled,omitempty"`
 	// ResultEngine is the engine that reported the merge request retained on this run.
 	ResultEngine string `json:"result_engine,omitempty"`
 	// MergeRequestEngines retains the first reporter for each MR across attempts.

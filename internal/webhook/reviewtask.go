@@ -104,6 +104,9 @@ type ReviewTaskConfig struct {
 	ReplayWindow time.Duration
 	// Handler starts runs for accepted review tasks. Must not be nil.
 	Handler ReviewTaskHandler
+	// Canceller cancels the runs of review tasks their submitter no longer
+	// needs. Must not be nil.
+	Canceller ReviewTaskCanceller
 
 	// now returns the current time; tests replace it.
 	now func() time.Time
@@ -132,6 +135,9 @@ func WithReviewTasks(cfg ReviewTaskConfig) Option {
 		}
 		if cfg.Handler == nil {
 			return fmt.Errorf("review tasks: handler is nil")
+		}
+		if cfg.Canceller == nil {
+			return fmt.Errorf("review tasks: canceller is nil")
 		}
 		if cfg.now == nil {
 			cfg.now = time.Now

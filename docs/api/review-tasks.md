@@ -7,7 +7,10 @@ out read-only, runs the agent with the review instructions it was given, and
 sends the result to the callback URL the task carried.
 
 The endpoint is implemented in `internal/webhook/reviewtask.go`; the run is
-started by `SubmitReviewTask` in `internal/controller/review.go`.
+started by `SubmitReviewTask` in `internal/controller/review.go`. A task the
+submitter no longer needs can be [cancelled](#cancelling-a-task); that is
+served by `internal/webhook/reviewtask_cancel.go` and
+`internal/controller/reviewcancel.go`.
 
 ---
 
@@ -310,6 +313,87 @@ and sent again within `review_tasks.replay_window_seconds` of its timestamp
 is accepted: as a duplicate while its run is in progress, but as a new run
 once that run has ended. Serve the endpoint over TLS only, and keep the
 replay window short.
+
+---
+
+## Cancelling a task
+
+When a review task is no longer needed, for example because a newer push
+superseded the commit under review, cancel it so its run stops costing
+money:
+
+```
+DELETE /api/v1/review-tasks/{request_id}
+Content-Type: application/json
+X-Osmia-Timestamp: 1700000000
+X-Osmia-Signature: sha256=<hex digest>
+```
+
+```json
+{"request_id": "pipeline-8812-review"}
+```
+
+`{request_id}` is the `request_id` the task was submitted with, which is
+also the callback's `task_id`. The request is signed exactly as a
+submission is, with the same secret and headers; see
+[Signing a request](#signing-a-request). The body repeats the request ID
+because the signature covers the body only: a signature over an empty body
+would be valid for any task. A body that names another task than the path
+is refused with `400`. It has the single field `request_id`; unknown fields
+are refused, and the body may be at most 4 KiB.
+
+Cancelling deletes the run's Kubernetes Job in the foreground, so its pods
+are deleted with it, and ends the run as failed with no further attempt.
+No callback is sent for a cancelled run, including after a controller
+restart. Should one ever be reported, its `status` is `cancelled`, and the
+receiver can ignore it.
+
+Cancelling is idempotent, so it is safe to retry and to send for a task
+whose run may already have ended:
+
+| Status | Body | Meaning |
+|---|---|---|
+| `200 OK` | `{"request_id": "...", "task_run_id": "...", "status": "cancelled"}` | The run in progress was stopped and its Job deleted. |
+| `200 OK` | `{"request_id": "...", "task_run_id": "...", "status": "already_cancelled"}` | An earlier cancel had already stopped the run. |
+| `200 OK` | `{"request_id": "...", "status": "not_running"}` | No run is in progress for the request ID: it ended, or was never submitted. A run that ended before the cancel still sends its callback, so a receiver that only wants the latest run's result should still check the callback's `task_id` and `task_run_id`. |
+| `400 Bad Request` | `{"error": "..."}` | The body is malformed, has unknown fields, or names another task than the path. |
+| `401 Unauthorized` | `{"error": "..."}` | As for a submission: a signature or timestamp header is missing or malformed, the timestamp is outside the replay window, or the signature does not match. |
+| `404 Not Found` | Plain text | Review tasks are not enabled. |
+| `405 Method Not Allowed` | Plain text | The request used a method other than `DELETE`. |
+| `409 Conflict` | `{"error": "..."}` | The run is moving between attempts, for example its Job has just ended and the controller is deciding whether to retry it. Retry after the number of seconds in the `Retry-After` header. |
+| `413 Content Too Large` | `{"error": "..."}` | The body is larger than 4 KiB. |
+| `415 Unsupported Media Type` | `{"error": "..."}` | `Content-Type` is not `application/json`. |
+| `500 Internal Server Error` | `{"error": "internal error"}` | The Job could not be deleted. The run is left as it was; retry the cancel. |
+| `503 Service Unavailable` | `{"error": "..."}` | The controller has just started and is still adopting the Jobs a previous process left running, so it cannot yet tell whether the task is running. Retry after the number of seconds in the `Retry-After` header. |
+
+A cancelled request ID can be submitted again, which starts a new run.
+
+Each cancel is logged with its `request_id` and, when there was a run, its
+`task_run_id`, and counted by `osmia_review_task_cancellations_total`,
+labelled with its `result` (`cancelled`, `already_cancelled` or
+`not_running`). Neither carries the prompt, the repository or the callback
+URL.
+
+A Python sender, reusing the signing of `submit_review_task` above:
+
+```python
+def cancel_review_task(endpoint: str, secret: bytes, request_id: str) -> dict:
+    body = json.dumps({"request_id": request_id}).encode()
+    timestamp = str(int(time.time()))
+    digest = hmac.new(secret, timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    request = urllib.request.Request(
+        f"{endpoint}/{request_id}",
+        data=body,
+        method="DELETE",
+        headers={
+            "Content-Type": "application/json",
+            "X-Osmia-Timestamp": timestamp,
+            "X-Osmia-Signature": "sha256=" + digest,
+        },
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.load(response)
+```
 
 ---
 

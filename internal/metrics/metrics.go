@@ -375,3 +375,21 @@ var (
 		[]string{"outcome"},
 	)
 )
+
+// Review task metrics.
+var (
+	// ReviewTaskCancellationsTotal counts accepted review task cancel
+	// requests by what they found: "cancelled" (a run in progress was
+	// stopped), "already_cancelled" (an earlier request had stopped it) or
+	// "not_running" (no run in progress for the request ID). Each
+	// cancellation is identified in the logs by its request and task run IDs.
+	ReviewTaskCancellationsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: "review_task",
+			Name:      "cancellations_total",
+			Help:      "Total number of review task cancel requests by result.",
+		},
+		[]string{"result"},
+	)
+)

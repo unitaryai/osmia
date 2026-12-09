@@ -15,6 +15,10 @@ const (
 	// StatusTimedOut reports a run whose last attempt was stopped at its
 	// Job's active deadline.
 	StatusTimedOut Status = "timed_out"
+	// StatusCancelled reports a run its submitter cancelled. No callback is
+	// sent for a cancelled run; the status names it should one ever be
+	// reported, so the receiver can recognise and ignore it.
+	StatusCancelled Status = "cancelled"
 )
 
 // EndedStatus returns the status a callback reports for tr, and false while
@@ -28,6 +32,9 @@ func EndedStatus(tr *taskrun.TaskRun) (Status, bool) {
 	case taskrun.StateTimedOut:
 		return StatusTimedOut, true
 	case taskrun.StateFailed:
+		if tr.Cancelled {
+			return StatusCancelled, true
+		}
 		if tr.DeadlineExceeded {
 			return StatusTimedOut, true
 		}

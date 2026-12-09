@@ -102,10 +102,16 @@ func (b *reviewTaskBody) validate() error {
 }
 
 func (b *reviewTaskBody) validateRequestID() error {
-	if b.RequestID == "" {
+	return validateReviewRequestID(b.RequestID)
+}
+
+// validateReviewRequestID checks a request ID, as submitted with a review
+// task or named by a request to cancel one.
+func validateReviewRequestID(requestID string) error {
+	if requestID == "" {
 		return fmt.Errorf("request_id is required")
 	}
-	if len(b.RequestID) > maxReviewRequestIDLength || !reviewRequestIDPattern.MatchString(b.RequestID) {
+	if len(requestID) > maxReviewRequestIDLength || !reviewRequestIDPattern.MatchString(requestID) {
 		return fmt.Errorf("request_id must be at most %d characters of letters, digits, '.', '_', ':' and '-', starting with a letter or digit", maxReviewRequestIDLength)
 	}
 	return nil

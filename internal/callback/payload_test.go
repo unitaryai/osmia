@@ -123,6 +123,7 @@ func TestEndedStatus(t *testing.T) {
 		name             string
 		state            taskrun.State
 		deadlineExceeded bool
+		cancelled        bool
 		want             Status
 		wantEnded        bool
 	}{
@@ -130,6 +131,8 @@ func TestEndedStatus(t *testing.T) {
 		{name: "failed", state: taskrun.StateFailed, want: StatusFailed, wantEnded: true},
 		{name: "failed at the deadline", state: taskrun.StateFailed, deadlineExceeded: true, want: StatusTimedOut, wantEnded: true},
 		{name: "timed out", state: taskrun.StateTimedOut, want: StatusTimedOut, wantEnded: true},
+		{name: "cancelled", state: taskrun.StateFailed, cancelled: true, want: StatusCancelled, wantEnded: true},
+		{name: "cancelled after an attempt hit the deadline", state: taskrun.StateFailed, deadlineExceeded: true, cancelled: true, want: StatusCancelled, wantEnded: true},
 		{name: "queued", state: taskrun.StateQueued},
 		{name: "running", state: taskrun.StateRunning},
 		{name: "running after an attempt hit the deadline", state: taskrun.StateRunning, deadlineExceeded: true},
@@ -139,7 +142,7 @@ func TestEndedStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			status, ended := EndedStatus(&taskrun.TaskRun{State: tt.state, DeadlineExceeded: tt.deadlineExceeded})
+			status, ended := EndedStatus(&taskrun.TaskRun{State: tt.state, DeadlineExceeded: tt.deadlineExceeded, Cancelled: tt.cancelled})
 
 			assert.Equal(t, tt.wantEnded, ended)
 			assert.Equal(t, tt.want, status)

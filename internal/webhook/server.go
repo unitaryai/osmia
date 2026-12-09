@@ -174,6 +174,7 @@ func NewServer(logger *slog.Logger, handler EventHandler, opts ...Option) (*Serv
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	if s.reviewTasks != nil {
 		s.mux.HandleFunc("POST "+ReviewTasksPath, s.handleReviewTask)
+		s.mux.HandleFunc("DELETE "+ReviewTaskPathPattern, s.handleReviewTaskCancel)
 	}
 
 	return s, nil

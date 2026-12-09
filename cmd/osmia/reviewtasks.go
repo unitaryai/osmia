@@ -15,12 +15,18 @@ import (
 // signing Secret when review_tasks.signing_secret_key is not set.
 const defaultReviewTasksSigningSecretKey = "signing_secret"
 
+// reviewTaskService submits and cancels review tasks.
+type reviewTaskService interface {
+	webhook.ReviewTaskHandler
+	webhook.ReviewTaskCanceller
+}
+
 // reviewTasksOption returns the webhook server option that registers the
 // review task endpoint, or nil when review tasks are not enabled. The
 // signing secret is read once, here; a secret that is missing, unreadable
 // or empty is an error, so a controller asked to accept review tasks never
 // runs unable to authenticate them.
-func reviewTasksOption(ctx context.Context, cfg config.ReviewTasksConfig, handler webhook.ReviewTaskHandler, k8sClient kubernetes.Interface, namespace string) (webhook.Option, error) {
+func reviewTasksOption(ctx context.Context, cfg config.ReviewTasksConfig, service reviewTaskService, k8sClient kubernetes.Interface, namespace string) (webhook.Option, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -31,7 +37,8 @@ func reviewTasksOption(ctx context.Context, cfg config.ReviewTasksConfig, handle
 	return webhook.WithReviewTasks(webhook.ReviewTaskConfig{
 		Secret:       secret,
 		ReplayWindow: time.Duration(cfg.EffectiveReplayWindowSeconds()) * time.Second,
-		Handler:      handler,
+		Handler:      service,
+		Canceller:    service,
 	}), nil
 }
 

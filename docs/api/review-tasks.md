@@ -336,13 +336,21 @@ X-Osmia-Signature: sha256=<hex digest>
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `request_id` | string | Yes | The `request_id` the task was submitted with, which is also the callback's `task_id`. Must be the same as `{request_id}` in the path, or the request is refused with `400`. |
-| `task_run_id` | string | No | The run to cancel, as the submission's answer gave it. Recommended: when the task's current run is a different one, nothing is cancelled and the answer is `not_running`, so a late or retried cancel cannot stop a newer run submitted with the same `request_id`. When absent, the task's current run is cancelled. |
+| `task_run_id` | string | No | The run to cancel, as the submission's answer gave it. Callers should always send it (see below). When the task's current run is a different one, nothing is cancelled and the answer is `not_running`. When absent, the task's current run is cancelled, whichever run that is. |
 
 The request is signed exactly as a submission is, with the same secret and
 headers; see [Signing a request](#signing-a-request). The body repeats the
 request ID because the signature covers the body only: a signature over an
 empty body would be valid for any task. Unknown fields are refused, and the
 body may be at most 4 KiB.
+
+Send `task_run_id` with every cancel. Without it, a cancel names only the
+request ID, so it stops whichever run that request ID has when it arrives.
+A cancelled request ID can be submitted again, so a cancel that arrives
+late, is retried by the client, or is captured and replayed within
+`review_tasks.replay_window_seconds` can stop the resubmission's run
+instead of the one it was meant for. With `task_run_id`, such a cancel
+answers `not_running` and the newer run carries on.
 
 Cancelling first stores the run as cancelled, then deletes its Kubernetes
 Job in the foreground, so its pods are deleted with it, and ends the run as

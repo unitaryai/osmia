@@ -38,8 +38,6 @@ const (
 	containerName          = "agent"
 	taintKey               = "osmia.io/agent"
 
-	serviceAccountTokenVolume              = "osmia-service-account-token"
-	serviceAccountTokenPath                = "/var/run/secrets/kubernetes.io/serviceaccount"
 	serviceAccountTokenExpirySeconds int64 = 3600
 )
 
@@ -191,7 +189,7 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 func addServiceAccountToken(pod *corev1.PodSpec) {
 	expiry := serviceAccountTokenExpirySeconds
 	pod.Volumes = append(pod.Volumes, corev1.Volume{
-		Name: serviceAccountTokenVolume,
+		Name: engine.ServiceAccountTokenVolumeName,
 		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 			Sources: []corev1.VolumeProjection{
 				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", ExpirationSeconds: &expiry}},
@@ -208,8 +206,8 @@ func addServiceAccountToken(pod *corev1.PodSpec) {
 	})
 	agent := &pod.Containers[0]
 	agent.VolumeMounts = append(agent.VolumeMounts, corev1.VolumeMount{
-		Name:      serviceAccountTokenVolume,
-		MountPath: serviceAccountTokenPath,
+		Name:      engine.ServiceAccountTokenVolumeName,
+		MountPath: engine.ServiceAccountTokenMountPath,
 		ReadOnly:  true,
 	})
 }

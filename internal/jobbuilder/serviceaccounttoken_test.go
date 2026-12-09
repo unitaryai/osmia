@@ -31,7 +31,11 @@ engines:
         volume_mounts:
           - {name: socket, mount_path: /run/session}
 `
-	tokenMount := corev1.VolumeMount{Name: serviceAccountTokenVolume, MountPath: serviceAccountTokenPath, ReadOnly: true}
+	tokenMount := corev1.VolumeMount{
+		Name:      "osmia-service-account-token",
+		MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+		ReadOnly:  true,
+	}
 
 	for _, tt := range []struct {
 		name    string
@@ -56,7 +60,7 @@ engines:
 			require.Len(t, pod.InitContainers, 1)
 			for _, container := range pod.InitContainers {
 				for _, mount := range container.VolumeMounts {
-					assert.NotEqual(t, serviceAccountTokenVolume, mount.Name, "init container %q", container.Name)
+					assert.NotEqual(t, tokenMount.Name, mount.Name, "init container %q", container.Name)
 				}
 			}
 
@@ -69,7 +73,7 @@ engines:
 			assert.Contains(t, pod.Containers[0].VolumeMounts, tokenMount)
 			expiry := int64(3600)
 			assert.Equal(t, []corev1.Volume{{
-				Name: serviceAccountTokenVolume,
+				Name: tokenMount.Name,
 				VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
 					{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", ExpirationSeconds: &expiry}},
 					{ConfigMap: &corev1.ConfigMapProjection{

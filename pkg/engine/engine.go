@@ -239,6 +239,13 @@ type SecretKeyRef struct {
 // CommandName is the identifier of the command engine.
 const CommandName = "command"
 
+const (
+	// ServiceAccountTokenVolumeName is reserved for the projected Kubernetes API token volume.
+	ServiceAccountTokenVolumeName = "osmia-service-account-token"
+	// ServiceAccountTokenMountPath is the agent's mount path for the projected Kubernetes API token.
+	ServiceAccountTokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+)
+
 // IsModelCredentialEnv reports whether the name is reserved for a model credential.
 func IsModelCredentialEnv(name string) bool {
 	switch name {

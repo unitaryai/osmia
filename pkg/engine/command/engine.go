@@ -99,6 +99,9 @@ func (c Config) validatePodVolumes() error {
 		if len(validation.IsDNS1123Label(volume.Name)) > 0 {
 			return fmt.Errorf("volume name must be a DNS label")
 		}
+		if c.ServiceAccountToken && volume.Name == engine.ServiceAccountTokenVolumeName {
+			return fmt.Errorf("volume name %q is reserved when service_account_token is enabled", volume.Name)
+		}
 		if _, exists := volumes[volume.Name]; exists {
 			return fmt.Errorf("duplicate volume name %q", volume.Name)
 		}
@@ -107,6 +110,9 @@ func (c Config) validatePodVolumes() error {
 		}
 		if volume.MountPath != "" && !path.IsAbs(volume.MountPath) {
 			return fmt.Errorf("volume %q mount_path must be absolute", volume.Name)
+		}
+		if c.ServiceAccountToken && path.Clean(volume.MountPath) == engine.ServiceAccountTokenMountPath {
+			return fmt.Errorf("volume %q mount_path %q is reserved when service_account_token is enabled", volume.Name, volume.MountPath)
 		}
 		volumes[volume.Name] = struct{}{}
 	}

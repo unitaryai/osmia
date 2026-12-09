@@ -18,14 +18,6 @@ import (
 // gitleaks' github-pat rule. It is not a real token.
 const plantedToken = "ghp_R8k2Lm9QxV4tB7nY1cZ5wJ3hF6dS0pA2gE8u"
 
-func TestSecretsConfigUsesTheDefaultRulesAndTheSecretFileNames(t *testing.T) {
-	config := secretsConfig()
-
-	assert.Contains(t, config, "useDefault = true")
-	assert.Contains(t, config, `id = "`+secretFileRuleID+`"`)
-	assert.Contains(t, config, engine.SecretFilePathPattern())
-}
-
 // The injection rules are run by gitleaks, which uses Go's regexp syntax, so
 // they are checked here against the lines they must and must not flag.
 func TestInjectionRulesMatchTextAimedAtTheReviewer(t *testing.T) {
@@ -77,9 +69,7 @@ func injectionRules(t *testing.T) []*regexp.Regexp {
 // token and a planted injection line. It needs gitleaks on PATH; CI images
 // without it skip it.
 func TestScriptWithholdsSecretsAndFlagsInjection(t *testing.T) {
-	if _, err := exec.LookPath("gitleaks"); err != nil {
-		t.Skip("gitleaks is not installed")
-	}
+	requireGitleaks(t)
 	root := t.TempDir()
 	workspace := filepath.Join(root, "workspace")
 	context := filepath.Join(root, "context")
@@ -143,9 +133,7 @@ func writeFile(t *testing.T, path, content string) {
 // next to the repository is scanned like any other file: a secret in it
 // withholds the whole diff, and a line aimed at the reviewer is flagged.
 func TestScriptCoversTheReviewDiff(t *testing.T) {
-	if _, err := exec.LookPath("gitleaks"); err != nil {
-		t.Skip("gitleaks is not installed")
-	}
+	requireGitleaks(t)
 	tests := []struct {
 		name         string
 		diff         string
@@ -187,5 +175,81 @@ func TestScriptCoversTheReviewDiff(t *testing.T) {
 			assert.Equal(t, tt.wantFlagged, report.FlaggedCount > 0)
 			assert.Equal(t, tt.wantWithheld || tt.wantFlagged, report.ApprovalBlocked())
 		})
+	}
+}
+
+// TestScriptWithholdsSecretsInPathsGitleaksAllowsByDefault plants secrets
+// where gitleaks' default global allowlist would skip them, and secret
+// files gitleaks never reads: empty, or sniffed as a zip archive. Every one
+// is withheld and counted.
+func TestScriptWithholdsSecretsInPathsGitleaksAllowsByDefault(t *testing.T) {
+	requireGitleaks(t)
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	repo := filepath.Join(workspace, "repo")
+	zipHeader := "PK\x03\x04\x14\x00\x00\x00\x08\x00"
+	planted := []struct {
+		path    string
+		content string
+		rule    string
+	}{
+		{path: ".env", content: "DB_PASSWORD=hunter2\n", rule: secretFileRuleID},
+		{path: "node_modules/pkg/.env", content: "DB_PASSWORD=hunter2\n", rule: secretFileRuleID},
+		{path: "node_modules/pkg/index.js", content: "const token = \"" + plantedToken + "\";\n", rule: "github-pat"},
+		{path: "vendor/github.com/acme/lib/config.go", content: "var token = \"" + plantedToken + "\"\n", rule: "github-pat"},
+		{path: "lib/python3.12/site-packages/acme/settings.py", content: "TOKEN = \"" + plantedToken + "\"\n", rule: "github-pat"},
+		{path: "x/gitleaks.toml/notes.txt", content: "token: " + plantedToken + "\n", rule: "github-pat"},
+		{path: "go.sum", content: "token " + plantedToken + "\n", rule: "github-pat"},
+		{path: "keys/id_rsa", content: "", rule: secretFileRuleID},
+		{path: "keys/bundle.pem", content: zipHeader, rule: secretFileRuleID},
+		{path: "keys/we\"ird\\\nname.key", content: "", rule: secretFileRuleID},
+	}
+	want := make([]WithheldFile, 0, len(planted))
+	for _, p := range planted {
+		path := filepath.Join(repo, filepath.FromSlash(p.path))
+		writeFile(t, path, p.content)
+		want = append(want, WithheldFile{Path: path, Rule: p.rule})
+	}
+	writeFile(t, filepath.Join(repo, "node_modules", "pkg", "README.md"), "# pkg\n")
+
+	report := runScript(t, workspace)
+
+	for _, w := range want {
+		assert.NoFileExists(t, w.Path)
+	}
+	assert.FileExists(t, filepath.Join(repo, "node_modules", "pkg", "README.md"))
+	assert.ElementsMatch(t, want, report.WithheldFiles)
+	assert.Equal(t, len(want), report.WithheldCount)
+	assert.False(t, report.Complete())
+}
+
+// TestScriptWithholdsEverySecretFileName checks the find expression the
+// script builds covers every name in engine.SecretFileNames.
+func TestScriptWithholdsEverySecretFileName(t *testing.T) {
+	requireGitleaks(t)
+	workspace := filepath.Join(t.TempDir(), "workspace")
+	want := make([]WithheldFile, 0, len(engine.SecretFileNames))
+	for _, name := range engine.SecretFileNames {
+		path := filepath.Join(workspace, "repo", "sub", strings.ReplaceAll(name, "*", "x"))
+		writeFile(t, path, "")
+		want = append(want, WithheldFile{Path: path, Rule: secretFileRuleID})
+	}
+	writeFile(t, filepath.Join(workspace, "repo", "sub", ".env.example"), "DB_PASSWORD=\n")
+
+	report := runScript(t, workspace)
+
+	assert.ElementsMatch(t, want, report.WithheldFiles)
+	assert.FileExists(t, filepath.Join(workspace, "repo", "sub", ".env.example"))
+}
+
+// requireGitleaks skips a test that runs the scan when gitleaks is not
+// installed, except in CI, which installs it, so the test cannot be skipped
+// there unnoticed.
+func requireGitleaks(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("gitleaks"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("gitleaks is not installed; CI must install it to run the workspace scan tests")
+		}
+		t.Skip("gitleaks is not installed")
 	}
 }

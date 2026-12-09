@@ -112,7 +112,7 @@ Its callback says what the scan found:
 |---|---|---|
 | `complete` | boolean | `false` when a file was withheld from the agent, or the scan's result could not be read: the review did not see everything. |
 | `approval_blocked` | boolean | `true` when the review is incomplete or a line aimed at the reviewer was flagged. An AI must not approve the change. |
-| `withheld_files` | array | Files deleted before the agent started, each with its `path` and the gitleaks `rule` that matched. Never the secret itself. |
+| `withheld_files` | array | Files deleted before the agent started, each with its `path` and the `rule` that matched: `osmia-secret-file` for a file withheld for its name, otherwise the ID of the gitleaks rule that found a secret in it. Never the secret itself. |
 | `flagged_lines` | array | Lines that look like instructions to the reviewer, each with its `path`, `line` and `rule`. They were left in place. |
 | `withheld_count`, `flagged_count` | integer | How many there were. The lists hold as many as fit in the scan's report, about 3.5 KB; the counts are always complete. |
 | `error` | string | Why the scan's result could not be read, for example because the attempt ended before the scan finished. Omitted when it was read. |

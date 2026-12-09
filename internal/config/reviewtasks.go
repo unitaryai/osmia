@@ -83,7 +83,7 @@ type ReviewTasksConfig struct {
 // agent and flags text aimed at the reviewer.
 type WorkspaceScanConfig struct {
 	// Image is the image the checkout and scan init containers run. It
-	// needs a shell with awk and xargs, git 2.30 or later, and gitleaks
+	// needs a shell with awk, find and xargs, git 2.30 or later, and gitleaks
 	// 8.30 or a later 8.x release. Default: the official gitleaks image
 	// osmia was tested with.
 	Image string `yaml:"image,omitempty"`

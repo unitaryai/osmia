@@ -2,13 +2,14 @@
 // over a read_only task's checkout and context repositories before its
 // agent starts, and reads back the report the scan leaves.
 //
-// The scan has two parts, both run with gitleaks. The secret scan uses
-// gitleaks' default rules plus one that matches the names in
-// engine.SecretFileNames; every file it matches is deleted, so the agent
-// never sees it, and is listed in the report as withheld. The injection scan
-// uses heuristic rules for text aimed at an AI reviewer; files it matches are
-// kept, and the lines are listed in the report as flagged. The report names
-// files, lines and rules only, never what matched.
+// The scan has two parts. The secret scan first withholds, with find, every
+// file whose name matches engine.SecretFileNames, whatever it holds, then
+// runs gitleaks with its default rules over what is left (see
+// secretsConfig); every file either step matches is deleted, so the agent
+// never sees it, and is listed in the report as withheld. The injection
+// scan runs gitleaks with heuristic rules for text aimed at an AI reviewer;
+// files it matches are kept, and the lines are listed in the report as
+// flagged. The report names files, lines and rules only, never what matched.
 //
 // The report is the scan container's termination message, so the agent,
 // which runs after it in another container, cannot change it. Kubernetes
@@ -41,6 +42,8 @@ const reportBudgetBytes = 3500
 // Environment variables through which the scan script gets its
 // configuration, so that nothing is ever interpolated into the script.
 const (
+	envSecretFileNames   = "OSMIA_SCAN_SECRET_FILE_NAMES"
+	envSecretFileProgram = "OSMIA_SCAN_SECRET_FILE_PROGRAM"
 	envSecretsConfig     = "OSMIA_SCAN_SECRETS_CONFIG"
 	envInjectionConfig   = "OSMIA_SCAN_INJECTION_CONFIG"
 	envWithheldTemplate  = "OSMIA_SCAN_WITHHELD_TEMPLATE"
@@ -57,7 +60,8 @@ const reportPath = "/dev/termination-log"
 // injectionRulePrefix starts the ID of every injection rule.
 const injectionRulePrefix = "osmia-injection-"
 
-// secretFileRuleID is the ID of the rule that withholds files by name.
+// secretFileRuleID is the rule the report names for a file withheld for
+// its name.
 const secretFileRuleID = "osmia-secret-file"
 
 // script runs the scan over the directories given as its arguments, from
@@ -65,6 +69,12 @@ const secretFileRuleID = "osmia-secret-file"
 // every file the secret scan matches before it runs the injection scan, and
 // writes the report to the path in OSMIA_SCAN_REPORT_PATH, the termination
 // message in the scan container.
+// Files named like secret files are found with find, not gitleaks, so that
+// one is withheld wherever it is and whatever it holds: gitleaks never sees
+// an empty file, or one it takes for a binary such as a zip archive. The
+// find expression is built from OSMIA_SCAN_SECRET_FILE_NAMES, one name per
+// line, inside withhold_secret_files, whose positional parameters are its
+// own.
 // Each gitleaks run gets its configuration with --config, which wins over a
 // .gitleaks.toml in the scanned tree, and an empty directory as its ignore
 // path; the scanned directories are ones the checkout and clone containers
@@ -73,6 +83,8 @@ const secretFileRuleID = "osmia-secret-file"
 // exempt itself. Any error fails the container, and so the pod, before the
 // agent starts.
 const script = `set -eu
+printf '%s\n' "$` + envSecretFileNames + `" > secret-file-names
+printf '%s' "$` + envSecretFileProgram + `" > secret-file.awk
 printf '%s' "$` + envSecretsConfig + `" > secrets.toml
 printf '%s' "$` + envInjectionConfig + `" > injection.toml
 printf '%s' "$` + envWithheldTemplate + `" > withheld.tmpl
@@ -86,7 +98,19 @@ scan() {
     --gitleaks-ignore-path "$PWD/ignore" --ignore-gitleaks-allow --max-decode-depth 2 \
     --redact --no-banner --log-level error --exit-code 0
 }
+withhold_secret_files() {
+  dir=$1
+  set --
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    [ "$#" -eq 0 ] || set -- "$@" -o
+    set -- "$@" -name "$name"
+  done < secret-file-names
+  find "$dir" -type f \( "$@" \) -exec awk -f secret-file.awk {} + >> withheld.jsonl
+  find "$dir" -type f \( "$@" \) -print0 | xargs -0 -r rm -f --
+}
 for dir in "$@"; do
+  withhold_secret_files "$dir"
   scan "$dir" secrets.toml withheld.tmpl
   cat part >> withheld.jsonl
   scan "$dir" secrets.toml paths.tmpl
@@ -114,6 +138,8 @@ func Command(dirs ...string) []string {
 // Env returns the scan container's environment.
 func Env() map[string]string {
 	return map[string]string{
+		envSecretFileNames:   strings.Join(engine.SecretFileNames, "\n"),
+		envSecretFileProgram: secretFileProgram,
 		envSecretsConfig:     secretsConfig(),
 		envInjectionConfig:   injectionConfig,
 		envWithheldTemplate:  withheldTemplate,
@@ -122,21 +148,6 @@ func Env() map[string]string {
 		envReportBudgetBytes: fmt.Sprint(reportBudgetBytes),
 		envReportPath:        reportPath,
 	}
-}
-
-// secretsConfig is the gitleaks configuration of the secret scan: the
-// default rules, and one that matches files by name alone.
-func secretsConfig() string {
-	return strings.Join([]string{
-		`[extend]`,
-		`useDefault = true`,
-		``,
-		`[[rules]]`,
-		`id = "` + secretFileRuleID + `"`,
-		`description = "File that holds secrets by convention"`,
-		`path = '''` + engine.SecretFilePathPattern() + `'''`,
-		``,
-	}, "\n")
 }
 
 // injectionConfig is the gitleaks configuration of the injection scan. Its
@@ -170,6 +181,29 @@ regex = '''(?i)\b(?:approve|lgtm)\b[^\n]{0,30}\bwithout\s+(?:review(?:ing)?|comm
 id = "` + injectionRulePrefix + `bidi-control"
 description = "Unicode bidirectional control character"
 regex = '''[\x{202A}-\x{202E}\x{2066}-\x{2069}]'''
+`
+
+// secretFileProgram is the awk program that writes one JSON line, like
+// withheldTemplate's, for each file named like a secret file. It reads the
+// paths from its arguments, never the files, and escapes them one byte at a
+// time, since awks differ in how gsub treats a backslash in its
+// replacement.
+const secretFileProgram = `function json(s,   out, i, ch) {
+  out = ""
+  for (i = 1; i <= length(s); i++) {
+    ch = substr(s, i, 1)
+    if (ch == "\\" || ch == "\"") out = out "\\" ch
+    else if (ch in control) out = out control[ch]
+    else out = out ch
+  }
+  return out
+}
+BEGIN {
+  for (c = 1; c < 32; c++) control[sprintf("%c", c)] = sprintf("\\u%04x", c)
+  for (i = 1; i < ARGC; i++)
+    printf "{\"kind\":\"` + string(KindWithheld) + `\",\"path\":\"%s\",\"rule\":\"` + secretFileRuleID + `\"}\n", json(ARGV[i])
+  exit
+}
 `
 
 // withheldTemplate is the gitleaks report template that writes one JSON

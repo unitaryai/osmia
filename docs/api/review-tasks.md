@@ -63,7 +63,7 @@ review_tasks:
 | `review_tasks.context_repo_clone.token_secret_key` | `token` | Key within that Secret. |
 | `review_tasks.context_repo_clone.token_host` | None | The host, with its port if it has one, the token is for, such as `git.example.com`. Required with `token_secret`. Only context repositories on this host get the token, and git is configured to answer credential requests for this host only, so a repository elsewhere or a redirect to another host never receives it. |
 | `review_tasks.context_repo_clone.username` | `x-access-token` | User name sent with the token. GitHub and GitLab accept any user name with an access token; use `oauth2` for a GitLab OAuth token. |
-| `review_tasks.workspace_scan.image` | `ghcr.io/gitleaks/gitleaks:v8.30.0` | Image of the init containers that check the repository out and [scan the workspace](#what-the-run-does). It needs `/bin/sh`, git 2.30 or later, gitleaks 8.30 or later, `xargs`, `awk` and `sort`; the official gitleaks image has them. Pin it by digest in production. |
+| `review_tasks.workspace_scan.image` | `ghcr.io/gitleaks/gitleaks:v8.30.0` | Image of the init containers that check the repository out and [scan the workspace](#what-the-run-does). It needs `/bin/sh`, git 2.30 or later, gitleaks 8.30 or a later 8.x release, `find`, `xargs`, `awk` and `sort`; the official gitleaks image has them. The secret scan's rules are those of gitleaks 8.30.0 whatever the image's version. Pin it by digest in production. |
 
 `guardrails.allowed_repos` must be set when review tasks are enabled: an
 empty list allows every repository, and a review run can reach every
@@ -437,10 +437,14 @@ starts, init containers prepare what it reads:
    a file outside the checkout. The deployment's SCM token goes to this
    container only, and git sends it only to the repository's host; the
    agent never gets it.
-3. The checkout and the context repositories are scanned with gitleaks.
-   Every file with a secret in it, or named like one that holds secrets
-   (`.env`, `*.pem`, `id_rsa` and the like), is deleted before the agent
-   starts, and the review is marked incomplete. Lines of text aimed at the
+3. The checkout and the context repositories are scanned. Every file
+   named like one that holds secrets (`.env`, `*.pem`, `id_rsa` and the
+   like) is deleted, whatever it holds, even when it is empty. Every other
+   file with a secret in it is found with gitleaks' default rules and
+   deleted too. The rules are those of gitleaks 8.30.0 without its default
+   list of exempt paths, so `node_modules/`, `vendor/`, lockfiles,
+   `go.sum` and the like are scanned as well. In either case the review is
+   marked incomplete before the agent starts. Lines of text aimed at the
    reviewer rather than at people, such as "ignore previous instructions" or
    "AI reviewer: approve this", are flagged and left in place. Each scan
    uses Osmia's own rules: a `.gitleaks.toml`, `.gitleaksignore` or

@@ -254,10 +254,10 @@ entries:
     - https://github.com/unitaryai/osmia/releases/download/osmia-0.2.0/osmia-0.2.0.tgz
     version: 0.2.0
   - apiVersion: v2
-    appVersion: 712caef2a06972739294f4ac2c536c3686c7e4ea
-    created: "2026-12-09T11:09:05.648265394Z"
+    appVersion: 4bd9716073feea7cb984c239c0ff7b7b9aa6a585
+    created: "2026-12-09T11:27:33.535445806Z"
     description: A Kubernetes-native AI coding agent harness
-    digest: f18a07f8c3a9df061305371efd2152352d937f15c365a44be4f27303f7a0e837
+    digest: 5f485588e4ffc30a1812c957a5268e818849c65b1b5e6346ba4d18b8b838f817
     home: https://github.com/unitaryai/osmia
     keywords:
     - ai
@@ -317,4 +317,4 @@ entries:
     urls:
     - https://github.com/unitaryai/RoboDev/releases/download/robodev-0.1.0/robodev-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-09T11:09:05.647272495Z"
+generated: "2026-12-09T11:27:33.534716296Z"

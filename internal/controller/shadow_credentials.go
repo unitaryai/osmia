@@ -44,7 +44,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 			}
 			spec.Env["OSMIA_REPO_URL"] = canonical
 		}
-		liveSecretRefs = resolvedLiveCommandRefs(cfg, repositorySecret)
+		liveSecretRefs = resolvedLiveCommandRefs(cfg)
 		// Claude's model Secret is available to Claude, but the controller
 		// also reads it to select the API key and must withhold it from commands.
 		if claude := r.config.Engines.ClaudeCode; claude != nil && claude.Auth.APIKeySecret != "" {
@@ -118,11 +118,17 @@ func validateShadowContainerCredentials(env map[string]string, refs map[string]e
 	return nil
 }
 
-func resolvedLiveCommandRefs(cfg *command.Config, repositorySecret string) map[engine.SecretKeyRef]struct{} {
+func resolvedLiveCommandRefs(cfg *command.Config) map[engine.SecretKeyRef]struct{} {
 	resolved := make(map[engine.SecretKeyRef]struct{})
 	collect := func(refs map[string]engine.SecretKeyRef) {
-		for _, ref := range command.ResolveSecretRefs(refs, repositorySecret) {
-			resolved[ref] = struct{}{}
+		for _, ref := range refs {
+			if !ref.PerRepository {
+				resolved[ref] = struct{}{}
+				continue
+			}
+			for _, secret := range cfg.RepositorySecrets {
+				resolved[engine.SecretKeyRef{SecretName: secret, Key: ref.Key}] = struct{}{}
+			}
 		}
 	}
 	collect(cfg.SecretKeyRefs)

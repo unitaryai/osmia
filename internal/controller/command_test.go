@@ -117,6 +117,13 @@ func TestCommandJobDispatch(t *testing.T) {
 			wantError: "sidecar \"session\": shadow reference \"GITLAB_TOKEN\" resolves to the same Secret key as a live reference",
 		},
 		{
+			name: "shadow refuses a static ref matching another repository's live ref", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/repo: repo-auth, https://gitlab.com/team/other: other-auth}\n" +
+				"secret_key_refs: {TOOL_TOKEN: {per_repository: true, key: writer}}\n" +
+				"sidecars: [{name: session, run_as_user: 10001, shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: other-auth, key: writer}}}]\n",
+			wantError: "sidecar \"session\": shadow reference \"GITLAB_TOKEN\" resolves to the same Secret key as a live reference",
+		},
+		{
 			name: "shadow refuses the context repository clone Secret", shadow: true, configuredShadow: "shadow_command: [tool, check]",
 			repositorySecrets:      "shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: context-repo-auth, key: token}}\n",
 			contextRepoTokenSecret: "context-repo-auth",

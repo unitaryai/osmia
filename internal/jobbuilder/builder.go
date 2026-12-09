@@ -174,6 +174,9 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 	if err := AddContextRepos(&job.Spec.Template.Spec, spec); err != nil {
 		return nil, err
 	}
+	if err := AddReadOnlyWorkspace(&job.Spec.Template.Spec, spec); err != nil {
+		return nil, err
+	}
 
 	return job, nil
 }

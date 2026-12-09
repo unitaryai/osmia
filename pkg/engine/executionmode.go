@@ -65,6 +65,12 @@ const (
 	minAbbrevLength = 7
 )
 
+// IsFullSHA1 reports whether s is a full, lower-case SHA-1 commit ID. Such
+// a value can never be read by git as an option or a refspec.
+func IsFullSHA1(s string) bool {
+	return len(s) == sha1HexLength && hexPattern.MatchString(s)
+}
+
 // ResolveExecutionMode returns the mode an engine should run the task in,
 // or an error when the task does not fit that mode. An explicit
 // Task.ExecutionMode wins; when it is unset the mode is inferred from
@@ -88,6 +94,9 @@ func (t Task) ResolveExecutionMode() (ExecutionMode, error) {
 		if err := t.validateCheckoutRef(); err != nil {
 			return "", err
 		}
+		if t.BaseRef != "" && !IsFullSHA1(t.BaseRef) {
+			return "", fmt.Errorf("base ref must be a full %d-character commit ID", sha1HexLength)
+		}
 		return ModeReadOnly, nil
 	default:
 		return "", fmt.Errorf("unknown execution mode %q", t.ExecutionMode)
@@ -95,34 +104,46 @@ func (t Task) ResolveExecutionMode() (ExecutionMode, error) {
 }
 
 // ReadOnlyInstructions returns the body of the prompt's Instructions section
-// for a read_only task: the agent clones the repository, checks out
-// Task.CheckoutRef (or the default branch) without creating a branch, and reports through
-// result.json without branching, committing, pushing, or opening a merge
-// request. Every engine uses it so the read-only contract reads the same
-// whichever agent runs the task.
+// for a read_only task. The job builder checks the repository out at
+// ReadOnlyRepoPath, at Task.CheckoutRef or the default branch, and scans it
+// before the agent starts (see ReadOnlyWorkspace), so the agent only reads
+// it and reports its result in its final response. Every engine uses it so
+// the read-only contract reads the same whichever agent runs the task.
 func ReadOnlyInstructions(task Task) string {
 	var b strings.Builder
-	b.WriteString("**IMPORTANT: This task is read-only. Do NOT create branches, commit, push,\n")
-	b.WriteString("or open merge requests, and do not edit files in the repository. Report what\n")
-	b.WriteString("you find in /workspace/result.json instead.**\n\n")
+	b.WriteString("**IMPORTANT: This task is read-only. Do NOT edit files, run commands that change\n")
+	b.WriteString("anything, reach the network, or try to create branches, commit, push or open merge\n")
+	b.WriteString("requests. Read the code and report what you find.**\n\n")
 
-	b.WriteString("1. Configure git credentials so you can read the repository:\n")
-	b.WriteString("   ```\n")
-	b.WriteString(GitCredentialCommands)
-	b.WriteString("   ```\n\n")
-
-	b.WriteString("2. Clone the repository to /workspace/repo, unless a previous session already did:\n")
-	b.WriteString("   ```\n")
-	b.WriteString("   [ -d /workspace/repo/.git ] || git clone --depth=50 ")
+	b.WriteString("The repository ")
 	b.WriteString(task.RepoURL)
-	b.WriteString(" /workspace/repo\n")
-	b.WriteString("   ```\n\n")
+	b.WriteString(" is already checked out at ")
+	b.WriteString(ReadOnlyRepoPath)
+	if task.CheckoutRef == "" {
+		b.WriteString(", at its default branch")
+	} else {
+		b.WriteString(", at `")
+		b.WriteString(task.CheckoutRef)
+		b.WriteString("`")
+	}
+	b.WriteString(". It has no git history and no remote, so do not clone or fetch it.\n\n")
 
-	writeDetachedCheckoutStep(&b, task.CheckoutRef, 3)
+	if task.BaseRef != "" {
+		b.WriteString("The change under review, as a unified diff from commit `")
+		b.WriteString(task.BaseRef)
+		b.WriteString("` to the checked-out\ncommit, is in ")
+		b.WriteString(ReviewDiffPath)
+		b.WriteString(". Read it first. If it is missing, the workspace scan withheld it\n")
+		b.WriteString("because it held a secret, and you must review the checkout without it.\n\n")
+	}
+
 	writeContextRepos(&b, task.ContextRepos)
 
-	b.WriteString("4. When you have finished, write /workspace/result.json containing:\n")
-	b.WriteString("   `{\"success\": true, \"summary\": \"<one-line summary>\"}`\n")
+	b.WriteString("Files that hold, or look like they hold, secrets were removed from these checkouts\n")
+	b.WriteString("before you started; their absence is not a finding.\n\n")
+
+	b.WriteString("When you have finished, give your result as your final response:\n")
+	b.WriteString("`{\"success\": true, \"summary\": \"<one-line summary>\"}`\n")
 	return b.String()
 }
 
@@ -190,23 +211,4 @@ func isAbbreviatedCommitID(ref string) bool {
 		return false
 	}
 	return len(ref) != sha1HexLength && len(ref) != sha256HexLength
-}
-
-// writeDetachedCheckoutStep writes the prompt step that checks out ref
-// detached, or the remote's default branch when ref is empty. It always
-// fetches, so a reused workspace never keeps a ref from an earlier session,
-// and it chains the checkout to the fetch so a failed fetch cannot fall back
-// to a stale FETCH_HEAD.
-func writeDetachedCheckoutStep(b *strings.Builder, ref string, step int) {
-	fetchRef := ref
-	if ref == "" {
-		fmt.Fprintf(b, "%d. Check out the repository's default branch without creating a branch:\n", step)
-		fetchRef = "HEAD"
-	} else {
-		fmt.Fprintf(b, "%d. Check out `%s` without creating a branch:\n", step, ref)
-	}
-	b.WriteString("   ```\n")
-	b.WriteString("   cd /workspace/repo\n")
-	fmt.Fprintf(b, "   git fetch --depth=50 origin %s && git checkout --detach FETCH_HEAD\n", fetchRef)
-	b.WriteString("   ```\n\n")
 }

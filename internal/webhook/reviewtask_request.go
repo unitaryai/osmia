@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 // Limits on the fields of a review task request.
@@ -42,6 +44,7 @@ type reviewTaskBody struct {
 	RequestID    string                  `json:"request_id"`
 	RepoURL      string                  `json:"repo_url"`
 	CheckoutRef  string                  `json:"checkout_ref"`
+	BaseRef      string                  `json:"base_ref"`
 	Title        string                  `json:"title"`
 	Prompt       string                  `json:"prompt"`
 	Engine       string                  `json:"engine"`
@@ -71,6 +74,7 @@ func parseReviewTaskRequest(body []byte) (ReviewTaskRequest, error) {
 		RequestID:    b.RequestID,
 		RepoURL:      b.RepoURL,
 		CheckoutRef:  b.CheckoutRef,
+		BaseRef:      b.BaseRef,
 		Title:        b.Title,
 		Prompt:       b.Prompt,
 		Engine:       b.Engine,
@@ -87,6 +91,7 @@ func (b *reviewTaskBody) validate() error {
 		b.validateRequestID,
 		b.validateRepoURL,
 		b.validateCheckoutRef,
+		b.validateBaseRef,
 		b.validateText,
 		b.validateNames,
 		b.validateContextRepos,
@@ -150,6 +155,16 @@ func (b *reviewTaskBody) validateCheckoutRef() error {
 	}
 	if len(b.CheckoutRef) > maxReviewRefLength {
 		return fmt.Errorf("checkout_ref must be at most %d characters", maxReviewRefLength)
+	}
+	return nil
+}
+
+// validateBaseRef accepts only a full, lower-case SHA-1 commit ID, never a
+// branch or other ref name, so the value can never reach git as an option
+// or a refspec.
+func (b *reviewTaskBody) validateBaseRef() error {
+	if b.BaseRef != "" && !engine.IsFullSHA1(b.BaseRef) {
+		return fmt.Errorf("base_ref must be a full 40-character lower-case commit ID")
 	}
 	return nil
 }

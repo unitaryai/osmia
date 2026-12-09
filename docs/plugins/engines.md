@@ -72,18 +72,19 @@ On first attempts, the controller does not set either field. When session persis
 | Mode | What the agent does | Selected when |
 |---|---|---|
 | `clone_push_mr` | Clones the repository, branches, commits, pushes and opens a merge request | `ExecutionMode` is empty and `RepoURL` is set (the ticketing default), or set explicitly |
-| `read_only` | Clones the repository and checks out `CheckoutRef` detached (the default branch when it is empty, even in a reused workspace), then reports in `result.json`. The agent is told never to branch, commit, push or open a merge request; the agent still has whatever SCM credentials the run is given | Set explicitly; requires `RepoURL` |
+| `read_only` | Reads a checkout of `CheckoutRef` (the default branch when it is empty) that the controller made before the agent started, at `/workspace/repo`, with no git history and no remote, and gives its result as its final response. It cannot branch, commit, push or open a merge request, and gets no SCM credentials | Set explicitly; requires `RepoURL` |
 | `api_read` | Works in `/workspace` with no checkout and only calls SCM or ticketing APIs (incident triage) | `ExecutionMode` is empty and `RepoURL` is empty, or set explicitly |
 
 Leaving `ExecutionMode` empty keeps the prompts and specs the prompt-driven engines produced before modes existed. These engines pass an explicitly set mode to the agent container as `OSMIA_EXECUTION_MODE`, after the engine configuration's own environment so it cannot be overridden.
 
-How each engine enforces `read_only`:
+How `read_only` is enforced:
 
-- **Prompt-driven engines** use the shared read-only steps, which forbid branching, committing, pushing and opening merge requests. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.
-- **Claude Code**: the job spec also denies `git push`, `git commit`, `git checkout -b`/`-B`, `git switch -c`/`-C`/`--create`/`--force-create`, `glab mr create` and `gh pr create` through `--disallowedTools`, after any configured `tool_blacklist`. These rules match by command prefix, so they stop the usual spellings rather than every one.
+- **The controller** checks the repository out, and runs the context repository clones, in init containers before the agent starts (see `jobbuilder.AddReadOnlyWorkspace`). The SCM token goes to the checkout container only, so the agent never holds it. A last init container scans the checkout and the context repositories with gitleaks: it deletes every file that holds, or by its name looks like it holds, a secret, and flags lines of text aimed at the reviewer, such as "ignore previous instructions". The result reaches the run's [callback](../api/callbacks.md#workspace-scan) as `workspace_scan`. This needs init containers, so the local Docker backend refuses `read_only` tasks.
+- **Prompt-driven engines** use the shared read-only instructions, which say where the checkout and the context repositories are and forbid editing, running commands that change anything and reaching the network. Engines with prompt-embedded guard rails also swap "commit locally only" for a read-only rule.
+- **Claude Code** runs with `--tools Agent,Glob,Grep,Read,Skill`, whatever `tool_whitelist` says, and denies `Bash`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Write` and every MCP tool through `--disallowedTools`, after any configured `tool_blacklist`. It also denies reading `/proc`, `/sys`, `/run/secrets` and `/var/run/secrets`, and any file named like a secret (`.env`, `.env.local`, `*.pem`, `*.key`, `id_rsa` and the rest of `engine.SecretFileNames`) anywhere on the filesystem; those Read rules also apply to Grep and Glob.
+- **Codex** runs `codex exec --sandbox read-only`, whose commands can read files but neither write them nor reach the network, so a `git fetch` fails. Its commands get only the core environment variables, without any whose name holds `KEY`, `SECRET` or `TOKEN`. Codex has no rule that denies reading a file, so it relies on the scan to have removed secret files.
+- **Aider, Cline and OpenCode** get the read-only instructions, the controller's checkout and the scan, but their tools are not restricted.
 - **Command** rejects `read_only` tasks before creating a job.
-
-The agent still clones with whatever SCM token the deployment injects. For a guarantee that does not depend on the agent, give `read_only` work a token with read-only scope.
 
 ### EngineConfig
 

@@ -857,6 +857,8 @@ review_tasks:
     token_secret_key: ""                 # key within it; set only with token_secret (default: token)
     token_host: ""                       # the only host the token is sent to (required with token_secret)
     username: "x-access-token"           # user name sent with the token (default: x-access-token)
+  workspace_scan:                        # checkout and secret/injection scan before the agent starts
+    image: "ghcr.io/gitleaks/gitleaks:v8.30.0"  # image with sh, git and gitleaks (default shown)
 ```
 
 Enabling review tasks requires `webhook.enabled` and a complete
@@ -867,9 +869,9 @@ refused when it is submitted. With `engines.claude-code.auth.method: bedrock`,
 `allowed_engines` may only name `claude-code` unless
 `engines.claude-code.allow_other_engines` is set. Enabling review tasks
 also requires `guardrails.allowed_repos`, and a review task's repository must
-match it: a review run gets the deployment's SCM credentials, so the
-[signing key grants](../api/review-tasks.md#what-the-signing-key-grants)
-an agent with them. A task submitted while `guardrails.max_concurrent_jobs` jobs are running is
+match it: a review run's checkout uses the deployment's SCM credentials, so
+the [signing key grants](../api/review-tasks.md#what-the-signing-key-grants)
+read access to whatever they reach. A task submitted while `guardrails.max_concurrent_jobs` jobs are running is
 refused with `429` rather than queued.
 
 The signing secret is read once at start-up, and a secret that is missing,

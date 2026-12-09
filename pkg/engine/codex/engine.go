@@ -87,6 +87,9 @@ func (e *CodexEngine) BuildExecutionSpec(task engine.Task, config engine.EngineC
 		"--full-stdout",
 		prompt,
 	}
+	if task.ExecutionMode == engine.ModeReadOnly {
+		command = readOnlyCommand(prompt)
+	}
 
 	env := task.Environment()
 
@@ -208,4 +211,24 @@ func (e *CodexEngine) BuildPrompt(task engine.Task) (string, error) {
 	b.WriteString(engine.GitGuardRail(mode))
 
 	return b.String(), nil
+}
+
+// readOnlyCommand runs a read_only task with `codex exec` in Codex's
+// read-only sandbox, which lets the commands the model runs read files but
+// neither write them nor reach the network, so a `git fetch` fails. Those
+// commands get only the core environment variables, such as PATH and HOME,
+// without any whose name holds KEY, SECRET or TOKEN, so printing the
+// environment shows no credential. Codex has no rule that denies reading a
+// file, so files that hold secrets are kept from it by the workspace scan,
+// which removes them before it starts.
+func readOnlyCommand(prompt string) []string {
+	return []string{
+		"codex", "exec",
+		"--sandbox", "read-only",
+		"--skip-git-repo-check",
+		"--cd", engine.ReadOnlyRepoPath,
+		"-c", "shell_environment_policy.inherit=core",
+		"-c", "shell_environment_policy.ignore_default_excludes=false",
+		prompt,
+	}
 }

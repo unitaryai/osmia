@@ -74,6 +74,10 @@ func TestParseReviewTaskRequestRejectsInvalidTask(t *testing.T) {
 		{name: "repo_url with credentials", change: func(f map[string]any) { f["repo_url"] = "https://user:token@git.example.com/acme/app.git" }, wantErr: "must not contain credentials"},
 		{name: "repo_url with a query", change: func(f map[string]any) { f["repo_url"] = "https://git.example.com/acme/app.git?x=1" }, wantErr: "must not contain credentials, a query"},
 		{name: "missing checkout_ref", change: func(f map[string]any) { delete(f, "checkout_ref") }, wantErr: "checkout_ref is required"},
+		{name: "branch base_ref", change: func(f map[string]any) { f["base_ref"] = "main" }, wantErr: "base_ref must be a full 40-character"},
+		{name: "abbreviated base_ref", change: func(f map[string]any) { f["base_ref"] = "0123456" }, wantErr: "base_ref must be a full 40-character"},
+		{name: "upper-case base_ref", change: func(f map[string]any) { f["base_ref"] = strings.Repeat("A", 40) }, wantErr: "base_ref must be a full 40-character"},
+		{name: "option base_ref", change: func(f map[string]any) { f["base_ref"] = "--upload-pack=touch /tmp/x" }, wantErr: "base_ref must be a full 40-character"},
 		{name: "missing prompt", change: func(f map[string]any) { delete(f, "prompt") }, wantErr: "prompt is required"},
 		{name: "blank prompt", change: func(f map[string]any) { f["prompt"] = "  \n" }, wantErr: "prompt is required"},
 		{name: "prompt too long", change: func(f map[string]any) { f["prompt"] = strings.Repeat("p", 64<<10+1) }, wantErr: "prompt must be at most 65536 bytes"},
@@ -133,4 +137,15 @@ func TestParseReviewTaskRequestErrorsNeverQuoteTheCallbackURL(t *testing.T) {
 
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret-token")
+}
+
+func TestParseReviewTaskRequestAcceptsABaseRef(t *testing.T) {
+	const base = "89abcdef0123456789abcdef0123456789abcdef"
+	fields := validReviewTaskFields()
+	fields["base_ref"] = base
+
+	got, err := parseReviewTaskRequest(reviewTaskJSON(t, fields))
+
+	require.NoError(t, err)
+	assert.Equal(t, base, got.BaseRef)
 }

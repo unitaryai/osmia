@@ -17,6 +17,12 @@ const DefaultReviewTasksReplayWindowSeconds = 300
 // when token_secret_key is not set.
 const DefaultContextRepoCloneTokenSecretKey = "token"
 
+// DefaultWorkspaceScanImage is the image that checks a read_only task's
+// repository out and scans its workspace when
+// review_tasks.workspace_scan.image is not set: the official gitleaks
+// image, which also has a shell and git.
+const DefaultWorkspaceScanImage = "ghcr.io/gitleaks/gitleaks:v8.30.0"
+
 // DefaultContextRepoCloneUsername is the user name sent with the clone token
 // when review_tasks.context_repo_clone.username is not set. GitHub expects it
 // with an app installation token, and GitHub and GitLab accept any user name
@@ -66,6 +72,29 @@ type ReviewTasksConfig struct {
 	// ContextRepoClone configures the init containers that fetch context
 	// repositories.
 	ContextRepoClone ContextRepoCloneConfig `yaml:"context_repo_clone,omitempty"`
+	// WorkspaceScan configures the init containers that check a review
+	// task's repository out and scan it, with its context repositories,
+	// before the agent starts.
+	WorkspaceScan WorkspaceScanConfig `yaml:"workspace_scan,omitempty"`
+}
+
+// WorkspaceScanConfig configures the checkout and scan of a read_only
+// task's workspace. The scan withholds files that hold secrets from the
+// agent and flags text aimed at the reviewer.
+type WorkspaceScanConfig struct {
+	// Image is the image the checkout and scan init containers run. It
+	// needs a shell with awk and xargs, git 2.30 or later, and gitleaks
+	// 8.30 or a later 8.x release. Default: the official gitleaks image
+	// osmia was tested with.
+	Image string `yaml:"image,omitempty"`
+}
+
+// EffectiveImage returns Image, or its default when unset.
+func (c WorkspaceScanConfig) EffectiveImage() string {
+	if c.Image != "" {
+		return c.Image
+	}
+	return DefaultWorkspaceScanImage
 }
 
 // ContextRepoCloneConfig configures how context repositories are fetched.

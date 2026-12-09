@@ -538,7 +538,8 @@ func TestContextCloneScriptTurnsOffRedirectsOnEveryRemoteCommand(t *testing.T) {
 		if !found || strings.HasPrefix(line, "remote_git ") {
 			continue
 		}
-		assert.True(t, strings.HasPrefix(after, "init ") || strings.HasPrefix(after, "sparse-checkout "),
+		assert.True(t, strings.HasPrefix(after, "init ") || strings.HasPrefix(after, "sparse-checkout ") ||
+			strings.HasPrefix(after, "config core.symlinks "),
 			"%q calls git directly; a command that can reach the remote must use remote_git", line)
 	}
 }

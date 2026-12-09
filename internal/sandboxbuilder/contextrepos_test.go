@@ -54,3 +54,20 @@ func TestBuildContextRepos(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildChecksOutAndScansAReadOnlyWorkspace(t *testing.T) {
+	spec := validSpec()
+	spec.Workspace = &engine.ReadOnlyWorkspace{
+		RepoURL: "https://git.example.com/acme/app",
+		Image:   "ghcr.io/gitleaks/gitleaks:v8.30.0",
+	}
+
+	job, err := New("osmia-agents", defaultSandboxConfig()).Build("tr-1", "claude-code", spec)
+
+	require.NoError(t, err)
+	var names []string
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		names = append(names, c.Name)
+	}
+	assert.Equal(t, []string{"repo-checkout", "workspace-scan"}, names)
+}

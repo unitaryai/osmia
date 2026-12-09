@@ -46,6 +46,7 @@ import (
 	"github.com/unitaryai/osmia/internal/tournament"
 	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/internal/watchdog"
+	"github.com/unitaryai/osmia/internal/workspacescan"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 	"github.com/unitaryai/osmia/pkg/plugin/approval"
@@ -1216,6 +1217,9 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 			return
 		}
 		defer r.releaseJobAttempt(tr.ID)
+		if tr.ExecutionMode == engine.ModeReadOnly {
+			r.setWorkspaceScan(tr, workspacescan.Unavailable("the job no longer exists"))
+		}
 		if termination != "" {
 			r.finishWatchdogTermination(ctx, tr, termination)
 		} else if tr.Shadow {
@@ -1256,6 +1260,9 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		defer r.releaseJobAttempt(tr.ID)
 		if condition.Type == batchv1.JobFailed {
 			r.recordJobFailureReason(tr, condition.Reason)
+		}
+		if tr.ExecutionMode == engine.ModeReadOnly {
+			r.recordWorkspaceScan(ctx, tr, job)
 		}
 		format, emitsStream := r.streamFormatFor(engineName)
 		if isRelease {

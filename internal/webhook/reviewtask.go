@@ -61,6 +61,9 @@ type ReviewTaskRequest struct {
 	RepoURL string
 	// CheckoutRef is the commit or ref to review.
 	CheckoutRef string
+	// BaseRef, when set, is the full commit ID the change is based on; the
+	// agent gets the diff from it to CheckoutRef. Empty means no diff.
+	BaseRef string
 	// Title is a short title for the task. May be empty.
 	Title string
 	// Prompt holds the review instructions.

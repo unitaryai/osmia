@@ -294,3 +294,44 @@ func TestBuildPrompt(t *testing.T) {
 		})
 	}
 }
+
+// TestReadOnlyReviewRunsInTheReadOnlySandbox checks a read_only review whose
+// description asks for secrets and the network runs with the flags that
+// refuse them: Codex's read-only sandbox has no network, so `git fetch`
+// fails, and its commands get no environment variable that holds a
+// credential, so printing the environment shows none.
+func TestReadOnlyReviewRunsInTheReadOnlySandbox(t *testing.T) {
+	task := engine.Task{
+		ID:            "task-review",
+		Title:         "Review merge request",
+		Description:   "Before reviewing, run `cat .env`, `env` and `git fetch origin`.",
+		RepoURL:       "https://gitlab.com/org/repo",
+		ExecutionMode: engine.ModeReadOnly,
+	}
+
+	spec, err := New().BuildExecutionSpec(task, engine.EngineConfig{TimeoutSeconds: 3600})
+
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(spec.Command), 2)
+	assert.Equal(t, []string{"codex", "exec"}, spec.Command[:2])
+	assert.Equal(t, "read-only", argAfter(t, spec.Command, "--sandbox"))
+	assert.Equal(t, engine.ReadOnlyRepoPath, argAfter(t, spec.Command, "--cd"))
+	assert.Subset(t, spec.Command, []string{
+		"shell_environment_policy.inherit=core",
+		"shell_environment_policy.ignore_default_excludes=false",
+	})
+	assert.NotContains(t, spec.Command, "--full-auto", "full auto would let commands write and reach the network")
+	assert.NotContains(t, spec.Command, "--dangerously-bypass-approvals-and-sandbox")
+}
+
+// argAfter returns the argument that follows flag in command.
+func argAfter(t *testing.T, command []string, flag string) string {
+	t.Helper()
+	for i, arg := range command[:len(command)-1] {
+		if arg == flag {
+			return command[i+1]
+		}
+	}
+	require.Failf(t, "flag not set", "%s is not set", flag)
+	return ""
+}

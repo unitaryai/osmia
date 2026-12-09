@@ -1,1 +1,0 @@
-Shadow command Jobs can read private repositories using read-only SCM credentials configured through shadow_secret_key_refs on the command engine or its sidecars. Shadow Jobs refuse SCM references from live command configuration and any environment variable name shared by secret_key_refs and shadow_secret_key_refs in the same container.

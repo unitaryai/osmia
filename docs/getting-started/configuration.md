@@ -285,6 +285,11 @@ repository fails the TaskRun before a Job is created.
 Any `per_repository` reference in `secret_key_refs`, including a sidecar reference, requires
 `competitive_execution.enabled: false`.
 
+Per-repository references in `shadow_secret_key_refs` read the same Secrets
+from `repository_secrets` as live per-repository references. Store the read-only
+token under a different key from every key used by a live per-repository
+reference on the command or any of its sidecars.
+
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 
 See the [command result format](../plugins/engines.md#command).

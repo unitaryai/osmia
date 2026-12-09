@@ -75,11 +75,12 @@ type SidecarMount struct {
 // Sidecar describes an auxiliary container with its own environment and mounts.
 // An empty Image uses the primary container's image.
 type Sidecar struct {
-	Name                string                  `json:"name" yaml:"name"`
-	Image               string                  `json:"image,omitempty" yaml:"image,omitempty"`
-	Command             []string                `json:"command,omitempty" yaml:"command,omitempty"`
-	Env                 map[string]string       `json:"env,omitempty" yaml:"env,omitempty"`
-	SecretKeyRefs       map[string]SecretKeyRef `json:"secret_key_refs,omitempty" yaml:"secret_key_refs,omitempty"`
+	Name          string                  `json:"name" yaml:"name"`
+	Image         string                  `json:"image,omitempty" yaml:"image,omitempty"`
+	Command       []string                `json:"command,omitempty" yaml:"command,omitempty"`
+	Env           map[string]string       `json:"env,omitempty" yaml:"env,omitempty"`
+	SecretKeyRefs map[string]SecretKeyRef `json:"secret_key_refs,omitempty" yaml:"secret_key_refs,omitempty"`
+	// ShadowSecretKeyRefs is read only by the command engine.
 	ShadowSecretKeyRefs map[string]SecretKeyRef `json:"-" yaml:"shadow_secret_key_refs,omitempty"`
 	VolumeMounts        []SidecarMount          `json:"volume_mounts,omitempty" yaml:"volume_mounts,omitempty"`
 	RunAsUser           int64                   `json:"run_as_user" yaml:"run_as_user"`

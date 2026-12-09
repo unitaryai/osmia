@@ -473,7 +473,7 @@ func TestCommandDispatchUsesShadowOnlySCMRefs(t *testing.T) {
 		shadow  bool
 	}{
 		{name: "shadow command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}, shadow: true},
-		{name: "shadow per-repository sidecar", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true, shadow: true},
+		{name: "shadow per-repository sidecar uses a separate key", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true, shadow: true},
 		{name: "live command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}},
 		{name: "live per-repository sidecar", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true},
 	} {
@@ -486,6 +486,9 @@ func TestCommandDispatchUsesShadowOnlySCMRefs(t *testing.T) {
 			if tt.sidecar {
 				cfg.RepositorySecrets = map[string]string{repoURL: "repo-reader"}
 				cfg.Sidecars = []engine.Sidecar{{Name: "reader", RunAsUser: 10001, ShadowSecretKeyRefs: refs}}
+				if tt.shadow {
+					cfg.SecretKeyRefs = map[string]engine.SecretKeyRef{"TOOL_TOKEN": {PerRepository: true, Key: "tool-token"}}
+				}
 			} else {
 				cfg.ShadowSecretKeyRefs = refs
 			}

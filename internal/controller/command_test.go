@@ -50,6 +50,7 @@ func TestCommandJobDispatch(t *testing.T) {
 		name, configuredShadow string
 		shadow                 bool
 		repositorySecrets      string
+		contextRepoTokenSecret string
 		wantError              string
 		wantArgv               []string
 	}{
@@ -88,6 +89,26 @@ func TestCommandJobDispatch(t *testing.T) {
 				"    shadow_secret_key_refs: {REPO_TOKEN: {secret_name: repo-reader, key: token}}\n",
 			wantError: "sidecar \"session\": environment variable \"REPO_TOKEN\" is configured in both secret_key_refs and shadow_secret_key_refs",
 		},
+		{
+			name: "shadow refuses a sidecar repository key in the command", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/repo: repo-auth}\n" +
+				"shadow_secret_key_refs: {GITLAB_TOKEN: {per_repository: true, key: writer}}\n" +
+				"sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {SESSION_TOKEN: {per_repository: true, key: writer}}}]\n",
+			wantError: "per_repository shadow reference \"GITLAB_TOKEN\" shares a Secret key with a live per_repository reference",
+		},
+		{
+			name: "shadow refuses a command repository key in a sidecar", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/repo: repo-auth}\n" +
+				"secret_key_refs: {TOOL_TOKEN: {per_repository: true, key: writer}}\n" +
+				"sidecars: [{name: session, run_as_user: 10001, shadow_secret_key_refs: {GITLAB_TOKEN: {per_repository: true, key: writer}}}]\n",
+			wantError: "sidecar \"session\": per_repository shadow reference \"GITLAB_TOKEN\" shares a Secret key with a live per_repository reference",
+		},
+		{
+			name: "shadow refuses the context repository clone Secret", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets:      "shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: context-repo-auth, key: token}}\n",
+			contextRepoTokenSecret: "context-repo-auth",
+			wantError:              "engine requests a credential outside the model credentials allowed in shadow mode",
+		},
 		{name: "live uses the normal argv", configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "apply"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -95,6 +116,7 @@ func TestCommandJobDispatch(t *testing.T) {
 			cfg := testConfig()
 			cfg.Shadow = tt.shadow
 			cfg.Engines.Default = command.Name
+			cfg.ReviewTasks.ContextRepoClone.TokenSecret = tt.contextRepoTokenSecret
 			var commandCfg command.Config
 			credentialConfig := tt.repositorySecrets
 			if credentialConfig == "" {

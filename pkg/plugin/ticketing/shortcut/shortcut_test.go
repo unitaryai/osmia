@@ -1095,29 +1095,44 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 }
 
 func TestShortcutBackend_MarkRunFailed_HandsBackAfterLookupTimeout(t *testing.T) {
-	var writes []string
-	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
-		switch request := r.Method + " " + r.URL.Path; request {
-		case "GET /stories/7/comments":
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		case "PUT /stories/bulk", "POST /stories/7/comments":
-			if err := r.Context().Err(); err != nil {
-				return nil, err
-			}
-			writes = append(writes, request)
-			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
-		default:
-			t.Fatalf("unexpected request %s", request)
-			return nil, nil
-		}
-	})}
-	backend := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL("http://shortcut.invalid"), WithHTTPClient(client))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
+	for _, tt := range []struct {
+		name   string
+		budget time.Duration
+	}{
+		{name: "half the remaining budget", budget: 2 * time.Second},
+		{name: "two-second cap", budget: 10 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parentDeadline := time.Now().Add(tt.budget)
+			ctx, cancel := context.WithDeadline(t.Context(), parentDeadline)
+			defer cancel()
 
-	require.NoError(t, backend.MarkRunFailed(ctx, "7", "run", "job gone"))
-	assert.Equal(t, []string{"PUT /stories/bulk", "POST /stories/7/comments"}, writes)
+			var writes []string
+			client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+				deadline, ok := r.Context().Deadline()
+				require.True(t, ok, "request must have a deadline")
+				switch request := r.Method + " " + r.URL.Path; request {
+				case "GET /stories/7/comments":
+					now := time.Now()
+					lookupBudget := min(2*time.Second, parentDeadline.Sub(now)/2)
+					assert.WithinDuration(t, now.Add(lookupBudget), deadline, 100*time.Millisecond)
+					return nil, context.DeadlineExceeded
+				case "PUT /stories/bulk", "POST /stories/7/comments":
+					assert.Equal(t, parentDeadline, deadline)
+					require.NoError(t, r.Context().Err())
+					writes = append(writes, request)
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				default:
+					t.Fatalf("unexpected request %s", request)
+					return nil, nil
+				}
+			})}
+			backend := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL("http://shortcut.invalid"), WithHTTPClient(client))
+
+			require.NoError(t, backend.MarkRunFailed(ctx, "7", "run", "job gone"))
+			assert.Equal(t, []string{"PUT /stories/bulk", "POST /stories/7/comments"}, writes)
+		})
+	}
 }
 
 func TestShortcutBackend_AddComment(t *testing.T) {

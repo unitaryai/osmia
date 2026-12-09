@@ -2014,6 +2014,7 @@ func TestMissingJobReportRetriesNotificationWhenStoryIsDeleted(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, saved.PendingMissingJobReport)
 	assert.Len(t, receiver.received(), 0)
+	assert.True(t, r.recoverClaims.Load(), "a failed notification edit must schedule another recovery pass")
 
 	notifier.err = nil
 	require.True(t, r.restoreRunningJobs(ctx))

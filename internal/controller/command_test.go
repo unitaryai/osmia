@@ -94,14 +94,27 @@ func TestCommandJobDispatch(t *testing.T) {
 			repositorySecrets: "repository_secrets: {https://gitlab.com/team/repo: repo-auth}\n" +
 				"shadow_secret_key_refs: {GITLAB_TOKEN: {per_repository: true, key: writer}}\n" +
 				"sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {SESSION_TOKEN: {per_repository: true, key: writer}}}]\n",
-			wantError: "per_repository shadow reference \"GITLAB_TOKEN\" shares a Secret key with a live per_repository reference",
+			wantError: "shadow reference \"GITLAB_TOKEN\" resolves to the same Secret key as a live reference",
 		},
 		{
 			name: "shadow refuses a command repository key in a sidecar", shadow: true, configuredShadow: "shadow_command: [tool, check]",
 			repositorySecrets: "repository_secrets: {https://gitlab.com/team/repo: repo-auth}\n" +
 				"secret_key_refs: {TOOL_TOKEN: {per_repository: true, key: writer}}\n" +
 				"sidecars: [{name: session, run_as_user: 10001, shadow_secret_key_refs: {GITLAB_TOKEN: {per_repository: true, key: writer}}}]\n",
-			wantError: "sidecar \"session\": per_repository shadow reference \"GITLAB_TOKEN\" shares a Secret key with a live per_repository reference",
+			wantError: "sidecar \"session\": shadow reference \"GITLAB_TOKEN\" resolves to the same Secret key as a live reference",
+		},
+		{
+			name: "shadow refuses a static ref matching a resolved live repository ref", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/repo: repo-auth}\n" +
+				"shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: repo-auth, key: writer}}\n" +
+				"sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {SESSION_TOKEN: {per_repository: true, key: writer}}}]\n",
+			wantError: "shadow reference \"GITLAB_TOKEN\" resolves to the same Secret key as a live reference",
+		},
+		{
+			name: "shadow refuses a static ref matching a live static ref", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "secret_key_refs: {TOOL_TOKEN: {secret_name: repo-auth, key: writer}}\n" +
+				"sidecars: [{name: session, run_as_user: 10001, shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: repo-auth, key: writer}}}]\n",
+			wantError: "sidecar \"session\": shadow reference \"GITLAB_TOKEN\" resolves to the same Secret key as a live reference",
 		},
 		{
 			name: "shadow refuses the context repository clone Secret", shadow: true, configuredShadow: "shadow_command: [tool, check]",

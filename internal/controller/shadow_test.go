@@ -472,7 +472,7 @@ func TestCommandDispatchUsesShadowOnlySCMRefs(t *testing.T) {
 		sidecar bool
 		shadow  bool
 	}{
-		{name: "shadow command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}, shadow: true},
+		{name: "shadow command uses the same key in a different Secret", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}, shadow: true},
 		{name: "shadow per-repository sidecar uses a separate key", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true, shadow: true},
 		{name: "live command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}},
 		{name: "live per-repository sidecar", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true},
@@ -491,6 +491,9 @@ func TestCommandDispatchUsesShadowOnlySCMRefs(t *testing.T) {
 				}
 			} else {
 				cfg.ShadowSecretKeyRefs = refs
+				if tt.shadow {
+					cfg.SecretKeyRefs = map[string]engine.SecretKeyRef{"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"}}
+				}
 			}
 			r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s,
 				WithEngine(command.New(cfg)), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")))

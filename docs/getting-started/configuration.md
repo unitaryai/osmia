@@ -286,9 +286,10 @@ Any `per_repository` reference in `secret_key_refs`, including a sidecar referen
 `competitive_execution.enabled: false`.
 
 Per-repository references in `shadow_secret_key_refs` read the same Secrets
-from `repository_secrets` as live per-repository references. Store the read-only
-token under a different key from every key used by a live per-repository
-reference on the command or any of its sidecars.
+from `repository_secrets` as live per-repository references. A shadow reference
+can use a Secret key only if no live reference on the command or any sidecar
+resolves to the same Secret name and key. This applies to both static and
+per-repository references.
 
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 

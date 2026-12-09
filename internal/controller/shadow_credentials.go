@@ -30,14 +30,13 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 	controllerSecrets := r.controllerCredentialSecrets()
 	isCommand := engineName == command.Name
 	var commandRefs, shadowRefs map[string]engine.SecretKeyRef
-	var liveRepositoryKeys map[string]struct{}
+	var liveSecretRefs map[engine.SecretKeyRef]struct{}
 	var repositorySecret string
 	if isCommand {
 		cfg := r.config.Engines.Command
 		commandRefs = cfg.SecretKeyRefs
 		shadowRefs = cfg.ShadowSecretKeyRefs
 		if cfg.UsesRepositorySecrets() || cfg.UsesShadowRepositorySecrets() {
-			liveRepositoryKeys = commandLiveRepositoryKeys(cfg)
 			var canonical string
 			canonical, repositorySecret, err = cfg.ResolveRepositorySecret(task.RepoURL)
 			if err != nil {
@@ -45,6 +44,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 			}
 			spec.Env["OSMIA_REPO_URL"] = canonical
 		}
+		liveSecretRefs = resolvedLiveCommandRefs(cfg, repositorySecret)
 		// Claude's model Secret is available to Claude, but the controller
 		// also reads it to select the API key and must withhold it from commands.
 		if claude := r.config.Engines.ClaudeCode; claude != nil && claude.Auth.APIKeySecret != "" {
@@ -57,7 +57,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 	if err := validateShadowContainerCredentials(spec.Env, spec.SecretKeyRefs, controllerSecrets, command.ResolveSecretRefs(commandRefs, repositorySecret), shadowRefs, isCommand); err != nil {
 		return err
 	}
-	if err := addShadowCommandRefs(&spec.SecretKeyRefs, shadowRefs, controllerSecrets, liveRepositoryKeys, repositorySecret); err != nil {
+	if err := addShadowCommandRefs(&spec.SecretKeyRefs, shadowRefs, controllerSecrets, liveSecretRefs, repositorySecret); err != nil {
 		return err
 	}
 	for i := range spec.Sidecars {
@@ -75,7 +75,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 		if err := validateShadowContainerCredentials(sidecar.Env, sidecar.SecretKeyRefs, controllerSecrets, command.ResolveSecretRefs(refs, repositorySecret), shadowRefs, isCommand); err != nil {
 			return fmt.Errorf("sidecar %q: %w", sidecar.Name, err)
 		}
-		if err := addShadowCommandRefs(&sidecar.SecretKeyRefs, shadowRefs, controllerSecrets, liveRepositoryKeys, repositorySecret); err != nil {
+		if err := addShadowCommandRefs(&sidecar.SecretKeyRefs, shadowRefs, controllerSecrets, liveSecretRefs, repositorySecret); err != nil {
 			return fmt.Errorf("sidecar %q: %w", sidecar.Name, err)
 		}
 	}
@@ -118,33 +118,31 @@ func validateShadowContainerCredentials(env map[string]string, refs map[string]e
 	return nil
 }
 
-func commandLiveRepositoryKeys(cfg *command.Config) map[string]struct{} {
-	keys := make(map[string]struct{})
+func resolvedLiveCommandRefs(cfg *command.Config, repositorySecret string) map[engine.SecretKeyRef]struct{} {
+	resolved := make(map[engine.SecretKeyRef]struct{})
 	collect := func(refs map[string]engine.SecretKeyRef) {
-		for _, ref := range refs {
-			if ref.PerRepository {
-				keys[ref.Key] = struct{}{}
-			}
+		for _, ref := range command.ResolveSecretRefs(refs, repositorySecret) {
+			resolved[ref] = struct{}{}
 		}
 	}
 	collect(cfg.SecretKeyRefs)
 	for _, sidecar := range cfg.Sidecars {
 		collect(sidecar.SecretKeyRefs)
 	}
-	return keys
+	return resolved
 }
 
-func addShadowCommandRefs(refs *map[string]engine.SecretKeyRef, configured map[string]engine.SecretKeyRef, controllerSecrets, liveRepositoryKeys map[string]struct{}, repositorySecret string) error {
+func addShadowCommandRefs(refs *map[string]engine.SecretKeyRef, configured map[string]engine.SecretKeyRef, controllerSecrets map[string]struct{}, liveSecretRefs map[engine.SecretKeyRef]struct{}, repositorySecret string) error {
 	if len(configured) == 0 {
 		return nil
 	}
 	// Only references built directly from operator configuration can add SCM credentials.
 	resolved := command.ResolveSecretRefs(configured, repositorySecret)
-	for name, ref := range configured {
-		if _, shared := liveRepositoryKeys[ref.Key]; ref.PerRepository && shared {
-			return fmt.Errorf("per_repository shadow reference %q shares a Secret key with a live per_repository reference", name)
+	for name, ref := range resolved {
+		if _, shared := liveSecretRefs[ref]; shared {
+			return fmt.Errorf("shadow reference %q resolves to the same Secret key as a live reference", name)
 		}
-		if err := validateShadowSecretRef(name, resolved[name], controllerSecrets, true, true); err != nil {
+		if err := validateShadowSecretRef(name, ref, controllerSecrets, true, true); err != nil {
 			return err
 		}
 	}

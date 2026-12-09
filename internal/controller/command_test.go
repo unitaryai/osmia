@@ -58,8 +58,8 @@ func TestCommandJobDispatch(t *testing.T) {
 		{name: "shadow records a repository secret refusal", shadow: true, configuredShadow: "shadow_command: [tool, check]",
 			repositorySecrets: "repository_secrets: {https://gitlab.com/team/other: other-auth}\nsecret_key_refs: {TOOL_TOKEN: {per_repository: true, key: token}}\n",
 			wantError:         command.ErrNoRepositorySecret.Error()},
-		{name: "shadow refuses a sidecar with SCM credentials", shadow: true, configuredShadow: "shadow_command: [tool, check]",
-			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
+		{name: "shadow refuses a sidecar with Slack credentials", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {SLACK_BOT_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
 			wantError:         "sidecar \"session\": engine requests an SCM or Slack secret reference"},
 		{name: "live uses the normal argv", configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "apply"}},
 	} {

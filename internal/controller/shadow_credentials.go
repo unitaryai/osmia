@@ -96,7 +96,7 @@ func validateShadowContainerCredentials(env map[string]string, refs map[string]e
 			allowed = configured && configuredRef == ref
 		}
 		_, blocked := controllerSecrets[ref.SecretName]
-		if shadowCredentialEnv(name) {
+		if shadowCredentialEnv(name) && (!isCommand || !allowed || !shadowSCMTokenEnv(name)) {
 			return fmt.Errorf("engine requests an SCM or Slack secret reference, which is unavailable in shadow mode")
 		}
 		if blocked || !allowed {
@@ -156,7 +156,15 @@ func shadowPublicSCMOrigin(name, value string) bool {
 
 func shadowCredentialEnv(name string) bool {
 	name = strings.ToUpper(name)
-	for _, prefix := range []string{"GITHUB_", "GITLAB_", "GH_", "GLAB_", "GIT_ASKPASS", "GIT_TOKEN", "SLACK_", "OSMIA_PLUGIN_TOKEN_"} {
+	return shadowSCMTokenEnv(name) ||
+		strings.HasPrefix(name, "GIT_ASKPASS") ||
+		strings.HasPrefix(name, "OSMIA_PLUGIN_TOKEN_") ||
+		strings.HasPrefix(name, "SLACK_")
+}
+
+func shadowSCMTokenEnv(name string) bool {
+	name = strings.ToUpper(name)
+	for _, prefix := range []string{"GH_", "GITHUB_", "GITLAB_", "GIT_TOKEN", "GLAB_"} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}

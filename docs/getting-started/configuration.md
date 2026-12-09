@@ -64,7 +64,7 @@ Keep the SQLite database on a persistent volume so shadow runs are deduplicated 
 
 The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run.
 
-To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Any `secret_key_refs` must point to read-only credentials in a Secret the controller does not use and must use environment names outside the SCM and Slack credential prefixes. The sandbox backend accepts only model secret references in shadow mode.
+To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. The command and its configured sidecars can use explicitly configured SCM `secret_key_refs` with the prefixes `GITHUB_`, `GITLAB_`, `GH_`, `GLAB_` and `GIT_TOKEN`, including per-repository references. Use read-only credentials in Secrets the controller does not use, and ensure the shadow command and its sidecars perform no external writes. The sandbox backend accepts only model secret references in shadow mode.
 
 ### GitHub Issues
 

@@ -216,6 +216,9 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 	if err := jobbuilder.AddContextRepos(&job.Spec.Template.Spec, spec); err != nil {
 		return nil, err
 	}
+	if err := jobbuilder.AddReadOnlyWorkspace(&job.Spec.Template.Spec, spec); err != nil {
+		return nil, err
+	}
 
 	return job, nil
 }

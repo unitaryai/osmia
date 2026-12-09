@@ -192,16 +192,21 @@ func TestReviewTaskRejectsContextReposTheJobBuilderCannotMount(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	var resp map[string]string
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Contains(t, resp["error"], "context_repos are not supported")
+	assert.Contains(t, resp["error"], "not supported by this deployment's execution backend")
 	assert.Empty(t, h.engine.tasks, "no run may start")
 	assert.Empty(t, jobs.specs)
 }
 
-func TestReviewTaskWithoutContextReposRunsOnAJobBuilderThatCannotMountThem(t *testing.T) {
+// The checkout and scan of every review's workspace run in init containers,
+// so a backend that cannot run them refuses review tasks even without
+// context repositories, rather than start one unscanned.
+func TestReviewTaskWithoutContextReposIsRefusedOnAJobBuilderThatCannotRunInitContainers(t *testing.T) {
 	jobs := &noContextReposJobBuilder{}
 	h := newReviewHarness(t, contextReviewConfig(), WithJobBuilder(jobs))
 
-	h.accepted(h.submit(h.validReviewFields()))
+	rec := h.submit(h.validReviewFields())
 
-	assert.Len(t, jobs.specs, 1)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "review tasks are not supported by this deployment's execution backend")
+	assert.Empty(t, jobs.specs)
 }

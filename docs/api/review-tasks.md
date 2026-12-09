@@ -63,6 +63,7 @@ review_tasks:
 | `review_tasks.context_repo_clone.token_secret_key` | `token` | Key within that Secret. |
 | `review_tasks.context_repo_clone.token_host` | None | The host, with its port if it has one, the token is for, such as `git.example.com`. Required with `token_secret`. Only context repositories on this host get the token, and git is configured to answer credential requests for this host only, so a repository elsewhere or a redirect to another host never receives it. |
 | `review_tasks.context_repo_clone.username` | `x-access-token` | User name sent with the token. GitHub and GitLab accept any user name with an access token; use `oauth2` for a GitLab OAuth token. |
+| `review_tasks.workspace_scan.image` | `ghcr.io/gitleaks/gitleaks:v8.30.0` | Image of the init containers that check the repository out and [scan the workspace](#what-the-run-does). It needs `/bin/sh`, git 2.30 or later, gitleaks 8.30 or a later 8.x release, `find`, `xargs`, `awk` and `sort`; the official gitleaks image has them. The secret scan's rules are those of gitleaks 8.30.0 whatever the image's version. Pin it by digest in production. |
 
 `guardrails.allowed_repos` must be set when review tasks are enabled: an
 empty list allows every repository, and a review run can reach every
@@ -120,6 +121,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | `request_id` | string | Yes | Your idempotency key for this task; see [Idempotency](#idempotency). 1 to 128 characters: letters, digits, `.`, `_`, `:` and `-`, starting with a letter or digit. It is reported back as the callback's `task_id`. |
 | `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `guardrails.allowed_repos`, which must be set when review tasks are enabled. |
 | `checkout_ref` | string | Yes | The commit or ref to review: a full 40- or 64-character commit ID, a branch name, or a ref such as `refs/merge-requests/12/head`. Abbreviated commit IDs cannot be fetched and are refused. |
+| `base_ref` | string | No | The full 40-character, lower-case commit ID the change is based on, such as GitLab's `diff_refs.base_sha`. When set, the agent also gets the [review diff](#review-diff). Branch names and other refs are refused. |
 | `title` | string | No | A short title for the task, at most 256 characters. Defaults to `Review <checkout_ref>`. |
 | `prompt` | string | Yes | The review instructions, at most 64 KiB. They become the task's description. |
 | `engine` | string | No | The engine to run. Must be in `review_tasks.allowed_engines` and registered with the controller. Defaults to `review_tasks.default_engine`. |
@@ -138,6 +140,27 @@ or a label of the form `osmia:secret:<ENV_NAME>=<URI>`, is refused with
 configured. A review agent only reads code, and its output goes back to the
 submitter, so resolving secrets for it would let anyone holding the signing
 key read them.
+
+### Review diff
+
+When a task sets `base_ref`, the checkout init container also fetches that
+commit and writes the diff from it to `checkout_ref`, as a unified diff, to
+`/workspace/review.diff`, before it deletes the git metadata. The agent is
+told to read it first. Use the merge request's base commit (GitLab's
+`diff_refs.base_sha`, or the merge base on GitHub) so the diff holds only
+the change under review. Without `base_ref` no diff is written and the agent
+reviews the checkout as it is.
+
+`base_ref` must be a full commit ID, so it can never reach git as an option
+or a refspec, and the repository's server must allow fetching a commit by
+its ID, as GitHub and GitLab do. The diff runs with no external diff or
+text conversion driver, so a `.gitattributes` in the change cannot run one.
+Files named like secret files (`.env`, `*.pem`, `id_rsa` and the like) are
+left out of it, as they are removed from the checkout. The workspace scan
+covers the diff like any other file: a secret in it removes the whole diff
+and marks the review incomplete, and a line aimed at the reviewer is
+flagged, both reported in the callback's
+[`workspace_scan`](callbacks.md#workspace-scan).
 
 ### Context repositories
 
@@ -177,8 +200,8 @@ that host only; repositories on other hosts are fetched without credentials.
 The fetches do not follow HTTP redirects, so `repo_url` must be the
 repository's final, canonical URL: a renamed or moved repository whose old
 URL redirects fails to fetch rather than being followed.
-The agent's container gets no environment variable or volume carrying it. A Job in which any other container,
-including an init container or native sidecar, would get that Secret
+The agent's container gets no environment variable or volume carrying it.
+A Job in which any other container, including an init container or native sidecar, would get that Secret
 through `env` or `envFrom`, or which has a `secret` or `projected` volume
 holding it, is refused, so use a Secret of its own: not, for example, one an
 engine reads its own credentials from. The init containers run as a
@@ -190,9 +213,9 @@ what a clone writes. A repository or ref that cannot be fetched fails the
 init container, so the agent never starts and the attempt fails like any
 other; a path that does not exist at `ref` is simply absent.
 
-Context repositories need the Kubernetes job builder or the sandbox
-builder; on the local Docker backend a task that asks for them is refused
-with `400`. Every attempt checks them against the current
+Context repositories, like every review task, need the Kubernetes job
+builder or the sandbox builder; on the local Docker backend a review task is
+refused with `400`. Every attempt checks them against the current
 `review_tasks.allowed_context_repos`, so a retry or fallback after the list
 changed, for example across a controller restart, fails the run rather than
 fetch a repository the list no longer names.
@@ -411,15 +434,48 @@ def cancel_review_task(endpoint: str, secret: bytes, request_id: str, task_run_i
 ## What the run does
 
 The run is a `read_only` run (see
-[execution modes](../plugins/engines.md#execution-modes)): the agent is told
-to clone the repository, check out `checkout_ref` without creating a branch,
-and report in `result.json`, and not to branch, commit, push or open a merge
-request. That is an instruction, not a boundary; see
-[What the signing key grants](#what-the-signing-key-grants). A failed attempt is retried like any other run, with the same
-checkout ref, prompt and callback URL. A retry on the same engine keeps the
-task's model; when the run falls back to another engine, that engine runs
-with its own default model, since a model name only means something to the
-engine it was chosen for.
+[execution modes](../plugins/engines.md#execution-modes)). Before the agent
+starts, init containers prepare what it reads:
+
+1. Each [context repository](#context-repositories) is fetched.
+2. The repository under review is checked out at `checkout_ref`, whole but
+   shallow, into `/workspace/repo`, then its `.git` directory is deleted, so
+   the agent gets no history and no remote. Symbolic links are checked out
+   as plain files holding their target, so a link cannot point the agent at
+   a file outside the checkout. The deployment's SCM token goes to this
+   container only, and git sends it only to the repository's host; the
+   agent never gets it.
+3. The checkout and the context repositories are scanned. Every file
+   named like one that holds secrets (`.env`, `*.pem`, `id_rsa` and the
+   like) is deleted, whatever it holds, even when it is empty. Every other
+   file with a secret in it is found with gitleaks' default rules and
+   deleted too. The rules are those of gitleaks 8.30.0 without its default
+   list of exempt paths, so `node_modules/`, `vendor/`, lockfiles,
+   `go.sum` and the like are scanned as well. In either case the review is
+   marked incomplete before the agent starts. Lines of text aimed at the
+   reviewer rather than at people, such as "ignore previous instructions" or
+   "AI reviewer: approve this", are flagged and left in place. Each scan
+   uses Osmia's own rules: a `.gitleaks.toml`, `.gitleaksignore` or
+   `gitleaks:allow` comment in the code under review is ignored, so the code
+   cannot exempt itself. A scan that fails stops the attempt before the
+   agent starts.
+
+The agent is then told where the checkout and context repositories are, that
+secret files were removed, and to give its result as its final response.
+Claude Code and Codex are limited to tools that read files (see
+[execution modes](../plugins/engines.md#execution-modes)); with any other
+engine the read-only rule is an instruction only. A failed attempt is
+retried like any other run, with the same checkout ref, prompt and callback
+URL. A retry on the same engine keeps the task's model; when the run falls
+back to another engine, that engine runs with its own default model, since a
+model name only means something to the engine it was chosen for.
+
+The scan's result is sent in the callback's
+[`workspace_scan`](callbacks.md#workspace-scan) field. When it says
+`approval_blocked`, do not let an AI approve the change: either the agent
+did not see every file, or something in the code tried to instruct it. The
+callback names the withheld files and the rule that matched, never the
+secret itself.
 
 No ticketing backend is involved: the run is never marked in progress,
 complete or failed on a ticket, sends no ticket notifications, is not held at
@@ -442,21 +498,18 @@ Anyone holding the review task signing key can run an agent, with a prompt
 they wrote, against any repository `guardrails.allowed_repos` allows. Treat
 the key as you would the credentials that agent gets:
 
-- **SCM credentials.** The run gets the deployment's SCM credentials, the
-  same as a ticket's run, so that it can clone private repositories. Whatever
-  those credentials can do, the agent can do, including pushing to any
-  repository they reach. `read_only` does not take that away: it is a prompt
-  instruction, and for Claude Code also a deny list of `git push`,
-  `git commit` and similar commands, which matches command prefixes and can
-  be worked around. Give the deployment read-only SCM credentials if it only
-  serves review tasks, and keep `guardrails.allowed_repos` as narrow as
-  you can.
+- **SCM credentials, to read.** The checkout uses the deployment's SCM
+  token to clone the repository under review, but the agent never gets it.
+  Any repository the token can read and `guardrails.allowed_repos` allows
+  can be checked out and read by the agent, and what it reads can end up in
+  its findings, so keep `guardrails.allowed_repos` as narrow as you can and
+  prefer a token with read-only scope.
 - **The model provider's API key** for the engine the task runs on.
 - **Read access to context repositories** in
   `review_tasks.allowed_context_repos`, through the context clone token for
   those on `review_tasks.context_repo_clone.token_host`. The agent never
-  holds the token, and it is never sent to another host, but it can read what was fetched and put
-  it in its findings, so allow only repositories you would let any key
+  holds the token, and it is never sent to another host, but it can read
+  what was fetched and put it in its findings, so allow only repositories you would let any key
   holder read.
 - **Plugin profiles** in `review_tasks.allowed_plugin_profiles` only. A
   profile can change the engine image, run an init script and mount plugin

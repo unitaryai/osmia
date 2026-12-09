@@ -2,7 +2,7 @@
   "command": [
     "setup-claude.sh",
     "-p",
-    "# Task: Review merge request !12\n\n## Description\n\nReview the change for correctness bugs.\n\n## Repository\n\nhttps://gitlab.com/org/repo\n\n## Instructions\n\n**IMPORTANT: This task is read-only. Do NOT create branches, commit, push,\nor open merge requests, and do not edit files in the repository. Report what\nyou find in /workspace/result.json instead.**\n\n1. Configure git credentials so you can read the repository:\n   ```\n   # Configure git credentials from SCM token env vars\n   if [ -n \"${GITLAB_TOKEN:-}\" ]; then\n     git config --global credential.helper store\n     echo \"https://oauth2:${GITLAB_TOKEN}@gitlab.com\" \u003e\u003e ~/.git-credentials\n   fi\n   if [ -n \"${GITHUB_TOKEN:-}\" ]; then\n     git config --global credential.helper store\n     echo \"https://x-access-token:${GITHUB_TOKEN}@github.com\" \u003e\u003e ~/.git-credentials\n   fi\n   ```\n\n2. Clone the repository to /workspace/repo, unless a previous session already did:\n   ```\n   [ -d /workspace/repo/.git ] || git clone --depth=50 https://gitlab.com/org/repo /workspace/repo\n   ```\n\n3. Check out `refs/merge-requests/12/head` without creating a branch:\n   ```\n   cd /workspace/repo\n   git fetch --depth=50 origin refs/merge-requests/12/head \u0026\u0026 git checkout --detach FETCH_HEAD\n   ```\n\n4. When you have finished, write /workspace/result.json containing:\n   `{\"success\": true, \"summary\": \"\u003cone-line summary\u003e\"}`\n",
+    "# Task: Review merge request !12\n\n## Description\n\nReview the change for correctness bugs.\n\n## Repository\n\nhttps://gitlab.com/org/repo\n\n## Instructions\n\n**IMPORTANT: This task is read-only. Do NOT edit files, run commands that change\nanything, reach the network, or try to create branches, commit, push or open merge\nrequests. Read the code and report what you find.**\n\nThe repository https://gitlab.com/org/repo is already checked out at /workspace/repo, at `refs/merge-requests/12/head`. It has no git history and no remote, so do not clone or fetch it.\n\nFiles that hold, or look like they hold, secrets were removed from these checkouts\nbefore you started; their absence is not a finding.\n\nWhen you have finished, give your result as your final response:\n`{\"success\": true, \"summary\": \"\u003cone-line summary\u003e\"}`\n",
     "--output-format",
     "stream-json",
     "--max-turns",
@@ -13,8 +13,10 @@
     "/workspace/.mcp.json",
     "--json-schema",
     "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"success\": {\"type\": \"boolean\"},\n    \"summary\": {\"type\": \"string\"},\n    \"merge_request_url\": {\"type\": \"string\"},\n    \"branch_name\": {\"type\": \"string\"},\n    \"tests_passed\": {\"type\": \"integer\"},\n    \"tests_failed\": {\"type\": \"integer\"},\n    \"tests_added\": {\"type\": \"integer\"}\n  },\n  \"required\": [\"success\", \"summary\"]\n}",
+    "--tools",
+    "Agent,Glob,Grep,Read,Skill",
     "--disallowedTools",
-    "Bash(gh pr create:*),Bash(git checkout -B:*),Bash(git checkout -b:*),Bash(git commit:*),Bash(git push:*),Bash(git switch --create:*),Bash(git switch --force-create:*),Bash(git switch -C:*),Bash(git switch -c:*),Bash(glab mr create:*)"
+    "Bash,Edit,NotebookEdit,WebFetch,WebSearch,Write,mcp__*,Read(//proc/**),Read(//run/secrets/**),Read(//sys/**),Read(//var/run/secrets/**),Read(//**/*.jks),Read(//**/*.key),Read(//**/*.keystore),Read(//**/*.p12),Read(//**/*.pem),Read(//**/*.pfx),Read(//**/.env),Read(//**/.env.*.local),Read(//**/.env.local),Read(//**/.env.prod),Read(//**/.env.production),Read(//**/.git-credentials),Read(//**/.netrc),Read(//**/id_dsa),Read(//**/id_ecdsa),Read(//**/id_ed25519),Read(//**/id_rsa)"
   ],
   "env": {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",

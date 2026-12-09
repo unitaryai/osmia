@@ -158,6 +158,11 @@ type Task struct {
 	// merge request's source branch or refs/merge-requests/12/head. Empty
 	// means the repository's default branch. Ignored in other modes.
 	CheckoutRef string `json:"checkout_ref,omitempty"`
+	// BaseRef, when non-empty, is the full 40-character commit ID a
+	// read_only task's change is based on, such as a merge request's base
+	// commit. The diff from it to CheckoutRef is written to ReviewDiffPath
+	// for the agent. Ignored in other modes.
+	BaseRef string `json:"base_ref,omitempty"`
 	// CallbackURL, when non-empty, is where the controller posts the run's
 	// result once the run has ended. Engines do not use it.
 	CallbackURL string `json:"callback_url,omitempty"`
@@ -274,6 +279,10 @@ type ExecutionSpec struct {
 	// ContextRepos, when set, are repositories fetched before the agent
 	// starts and mounted read-only in its container.
 	ContextRepos *ContextRepoMounts `json:"context_repos,omitempty"`
+	// Workspace, when set, has the repository checked out and the
+	// workspace scanned before the agent starts. The controller sets it
+	// for every read_only task.
+	Workspace *ReadOnlyWorkspace `json:"workspace,omitempty"`
 }
 
 // SessionStore manages persistent storage for agent session state between pod

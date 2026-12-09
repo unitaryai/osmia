@@ -19,6 +19,7 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 	tr.TicketLabels = slices.Clone(task.Labels)
 	tr.ExecutionMode = task.ExecutionMode
 	tr.CheckoutRef = task.CheckoutRef
+	tr.BaseRef = task.BaseRef
 	tr.ContextRepos = slices.Clone(task.ContextRepos)
 	if !tr.Shadow {
 		tr.CallbackURL = task.CallbackURL
@@ -45,6 +46,7 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		BranchPrefix:  r.branchPrefix(),
 		ExecutionMode: tr.ExecutionMode,
 		CheckoutRef:   tr.CheckoutRef,
+		BaseRef:       tr.BaseRef,
 		ContextRepos:  slices.Clone(tr.ContextRepos),
 		Shadow:        tr.Shadow,
 	}

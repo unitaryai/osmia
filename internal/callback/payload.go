@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/workspacescan"
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
@@ -36,10 +37,25 @@ type Payload struct {
 	Findings json.RawMessage `json:"findings"`
 	// FindingsError says why Findings is null. Empty when Findings is set.
 	FindingsError string `json:"findings_error,omitempty"`
+	// WorkspaceScan is what the scan of a read_only run's workspace found
+	// before its agent started. Only read_only runs carry it.
+	WorkspaceScan *WorkspaceScan `json:"workspace_scan,omitempty"`
 	// Usage is the cost and token usage the agent reported.
 	Usage Usage `json:"usage"`
 	// EndedAt is when the run reached its final status.
 	EndedAt time.Time `json:"ended_at"`
+}
+
+// WorkspaceScan is the report of the workspace scan, with the two verdicts
+// a receiver acts on worked out from it.
+type WorkspaceScan struct {
+	// Complete is false when a file was withheld from the agent, or the
+	// scan's report could not be read: the review did not see everything.
+	Complete bool `json:"complete"`
+	// ApprovalBlocked is true when the review is incomplete or text aimed
+	// at the reviewer was found, so an AI must not approve the change.
+	ApprovalBlocked bool `json:"approval_blocked"`
+	workspacescan.Report
 }
 
 // Usage is the cost and token usage of a run's latest attempt, as reported
@@ -70,6 +86,7 @@ func newPayload(tr *taskrun.TaskRun, status Status, result *engine.TaskResult, r
 		Summary:       summaryOf(result),
 		Findings:      findings,
 		FindingsError: findingsErr,
+		WorkspaceScan: workspaceScanOf(tr),
 		Usage:         usageOf(result),
 		EndedAt:       tr.UpdatedAt.UTC(),
 	}
@@ -94,6 +111,25 @@ func findingsOf(result *engine.TaskResult, maxBytes int) (json.RawMessage, strin
 		return nil, findingsInvalid
 	}
 	return json.RawMessage(raw), ""
+}
+
+// workspaceScanOf returns the workspace scan of a read_only run, or nil for
+// any other run. A read_only run without a recorded report, whose Job never
+// reported one, is sent as incomplete rather than without one, so a
+// receiver never takes a missing scan for a clean one.
+func workspaceScanOf(tr *taskrun.TaskRun) *WorkspaceScan {
+	if tr.ExecutionMode != engine.ModeReadOnly {
+		return nil
+	}
+	report := tr.WorkspaceScan
+	if report == nil {
+		report = workspacescan.Unavailable("the run ended before the scan reported")
+	}
+	return &WorkspaceScan{
+		Complete:        report.Complete(),
+		ApprovalBlocked: report.ApprovalBlocked(),
+		Report:          *report,
+	}
 }
 
 func summaryOf(result *engine.TaskResult) string {

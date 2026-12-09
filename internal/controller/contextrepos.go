@@ -15,13 +15,19 @@ import (
 )
 
 // buildExecutionSpec asks eng for the spec of task and adds the context
-// repositories task asks for. Every launch of a task that can carry
-// context repositories, first or later attempt, builds its spec here, so
-// it checks them against the current allow-list: a retry or fallback of a
-// run recovered after a restart must not fetch a repository the allow-list
-// no longer names. The caller's relaunch handling fails such a run.
+// repositories task asks for and, for a read_only task, the checkout and
+// scan of its workspace, which take the SCM token from the agent. Every
+// launch of a task that can carry context repositories, first or later
+// attempt, builds its spec here, so it checks them against the current
+// allow-list: a retry or fallback of a run recovered after a restart must
+// not fetch a repository the allow-list no longer names. The caller's
+// relaunch handling fails such a run.
 func (r *Reconciler) buildExecutionSpec(eng engine.ExecutionEngine, task engine.Task, cfg engine.EngineConfig) (*engine.ExecutionSpec, error) {
 	if err := r.checkReviewContextRepos(task.ContextRepos); err != nil {
+		return nil, err
+	}
+	cfg, workspace, err := r.withReadOnlyWorkspace(task, cfg)
+	if err != nil {
 		return nil, err
 	}
 	spec, err := eng.BuildExecutionSpec(task, cfg)
@@ -29,6 +35,7 @@ func (r *Reconciler) buildExecutionSpec(eng engine.ExecutionEngine, task engine.
 		return nil, err
 	}
 	spec.ContextRepos = r.contextRepoMounts(task.ContextRepos)
+	spec.Workspace = workspace
 	return spec, nil
 }
 

@@ -67,10 +67,21 @@ const contextCredentialHelper = `!f() { test "$1" = get && printf "username=%s\n
 // repository on another host, or a redirect to one, never gets the token.
 const contextCredentialConfig = `credential.https://${` + contextCloneHostEnv + `}.helper=${` + contextCredentialHelperEnv + `}`
 
+// remoteGitFunction defines remote_git, which runs git so that it refuses
+// HTTP redirects and offers the token, when there is one, to its host only.
+const remoteGitFunction = `if [ -n "${OSMIA_CONTEXT_CLONE_TOKEN:-}" ]; then
+  remote_git() { git -c http.followRedirects=false -c "` + contextCredentialConfig + `" "$@"; }
+else
+  remote_git() { git -c http.followRedirects=false "$@"; }
+fi
+`
+
 // contextCloneScript fetches one repository, shallow and sparse, into a
 // directory, then deletes its git metadata so that nothing in the directory
-// names the remote or can fetch from it. Every git command that can reach
-// the remote, the fetch and the checkout (which fetches the blobs the
+// names the remote or can fetch from it. Symbolic links are checked out as
+// plain files holding their target, so that no link in the tree can point
+// the agent, or the workspace scan, at a file outside it. Every git
+// command that can reach the remote, the fetch and the checkout (which fetches the blobs the
 // partial fetch left out), runs through remote_git, so it refuses HTTP
 // redirects (http.followRedirects=false, not git's default of following
 // the first one) and only offers the token to its host; git passes -c
@@ -83,13 +94,9 @@ const contextCredentialConfig = `credential.https://${` + contextCloneHostEnv + 
 const contextCloneScript = `set -eu
 url=$1 ref=$2 dest=$3
 shift 3
-if [ -n "${OSMIA_CONTEXT_CLONE_TOKEN:-}" ]; then
-  remote_git() { git -c http.followRedirects=false -c "` + contextCredentialConfig + `" "$@"; }
-else
-  remote_git() { git -c http.followRedirects=false "$@"; }
-fi
-git init -q "$dest"
+` + remoteGitFunction + `git init -q "$dest"
 cd "$dest"
+git config core.symlinks false
 printf '%s\n' "$@" | git sparse-checkout set --no-cone --stdin
 remote_git fetch -q --depth=1 --filter=blob:none --no-tags -- "$url" "$ref:"
 remote_git checkout -q FETCH_HEAD
@@ -112,8 +119,8 @@ func AddContextRepos(pod *corev1.PodSpec, spec *engine.ExecutionSpec) error {
 		if mounts.TokenHost == "" {
 			return fmt.Errorf("context clone token has no host to be limited to")
 		}
-		if err := checkSecretNotGiven(pod, mounts.Token.SecretName); err != nil {
-			return err
+		if err := checkSecretNotGiven(pod, pod.InitContainers, mounts.Token.SecretName); err != nil {
+			return fmt.Errorf("context clone %w", err)
 		}
 	}
 
@@ -162,24 +169,8 @@ func contextCloneContainer(index int, repo engine.ContextRepo, dir string, mount
 		command = append(command, "/"+p)
 	}
 
-	env := []corev1.EnvVar{
-		{Name: "GIT_TERMINAL_PROMPT", Value: "0"},
-		{Name: "GIT_CONFIG_NOSYSTEM", Value: "1"},
-	}
-	if mounts.Token != nil && strings.EqualFold(repoHost(repo.RepoURL), mounts.TokenHost) {
-		env = append(env,
-			corev1.EnvVar{Name: contextCloneHostEnv, Value: strings.ToLower(mounts.TokenHost)},
-			corev1.EnvVar{Name: contextCredentialHelperEnv, Value: contextCredentialHelper},
-			corev1.EnvVar{Name: contextCloneUsernameEnv, Value: mounts.Username},
-			corev1.EnvVar{
-				Name: contextCloneTokenEnv,
-				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{Name: mounts.Token.SecretName},
-					Key:                  mounts.Token.Key,
-				}},
-			},
-		)
-	}
+	creds := cloneCredentials{token: mounts.Token, host: mounts.TokenHost, username: mounts.Username}
+	env := cloneEnv(repo.RepoURL, creds)
 
 	return corev1.Container{
 		Name:            fmt.Sprintf("%s%d", contextCloneContainerPrefix, index),
@@ -196,6 +187,39 @@ func contextCloneContainer(index int, repo engine.ContextRepo, dir string, mount
 	}
 }
 
+// cloneCredentials is the token a clone container may fetch with, and the
+// only host it may send it to.
+type cloneCredentials struct {
+	token    *engine.SecretKeyRef
+	host     string
+	username string
+}
+
+// cloneEnv returns the environment of a container that runs
+// contextCloneScript for repoURL. It carries the token only when repoURL is
+// on the token's host.
+func cloneEnv(repoURL string, creds cloneCredentials) []corev1.EnvVar {
+	env := []corev1.EnvVar{
+		{Name: "GIT_TERMINAL_PROMPT", Value: "0"},
+		{Name: "GIT_CONFIG_NOSYSTEM", Value: "1"},
+	}
+	if creds.token == nil || !strings.EqualFold(repoHost(repoURL), creds.host) {
+		return env
+	}
+	return append(env,
+		corev1.EnvVar{Name: contextCloneHostEnv, Value: strings.ToLower(creds.host)},
+		corev1.EnvVar{Name: contextCredentialHelperEnv, Value: contextCredentialHelper},
+		corev1.EnvVar{Name: contextCloneUsernameEnv, Value: creds.username},
+		corev1.EnvVar{
+			Name: contextCloneTokenEnv,
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: creds.token.SecretName},
+				Key:                  creds.token.Key,
+			}},
+		},
+	)
+}
+
 // repoHost returns the host, with its port if any, of an https repository
 // URL that engine.ContextRepoDir has accepted.
 func repoHost(repoURL string) string {
@@ -206,15 +230,15 @@ func repoHost(repoURL string) string {
 	return u.Host
 }
 
-// checkSecretNotGiven refuses a pod that already exposes secretName: a
-// container or init container (a native sidecar is one) that gets it
-// through its environment, or a volume that holds it, whether or not a
-// container mounts it. It runs before the clone containers are added, so
-// they are the only containers that ever get the Secret. Ephemeral
+// checkSecretNotGiven refuses a pod that already exposes secretName: one of
+// its containers, or of initContainers (a native sidecar is one), that gets
+// it through its environment, or a volume that holds it, whether or not a
+// container mounts it. It runs before the containers that need the Secret
+// are added, so they are the only containers that ever get it. Ephemeral
 // containers are not checked: no builder sets them.
-func checkSecretNotGiven(pod *corev1.PodSpec, secretName string) error {
-	given := fmt.Errorf("context clone Secret %q cannot be used: the agent would also get it", secretName)
-	for _, c := range slices.Concat(pod.InitContainers, pod.Containers) {
+func checkSecretNotGiven(pod *corev1.PodSpec, initContainers []corev1.Container, secretName string) error {
+	given := fmt.Errorf("secret %q cannot be used: the agent would also get it", secretName)
+	for _, c := range slices.Concat(initContainers, pod.Containers) {
 		if containerGetsSecret(c, secretName) {
 			return given
 		}

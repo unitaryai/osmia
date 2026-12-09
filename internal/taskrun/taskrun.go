@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/unitaryai/osmia/internal/workspacescan"
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
@@ -254,6 +255,9 @@ type TaskRun struct {
 	// persisted before these fields existed behave.
 	ExecutionMode engine.ExecutionMode `json:"execution_mode,omitempty"`
 	CheckoutRef   string               `json:"checkout_ref,omitempty"`
+	// BaseRef records engine.Task.BaseRef, so that every attempt writes
+	// the same review diff.
+	BaseRef string `json:"base_ref,omitempty"`
 
 	// CallbackURL records the engine.Task field of the same name: where the
 	// run's result is posted once the run has ended. It is recorded with the
@@ -265,6 +269,10 @@ type TaskRun struct {
 	// repositories mounted read-only for the agent. It is recorded for the
 	// same reason as CallbackURL. Empty means none.
 	ContextRepos []engine.ContextRepo `json:"context_repos,omitempty"`
+	// WorkspaceScan is the report of the workspace scan of a read_only
+	// run's latest attempt: the files withheld from its agent and the lines
+	// flagged as aimed at the reviewer. Nil until an attempt's Job ends.
+	WorkspaceScan *workspacescan.Report `json:"workspace_scan,omitempty"`
 	// Model records the model the run was launched with when its task chose
 	// one, so that retries and continuations on the same engine run on it
 	// too. Empty means the engine's own default.

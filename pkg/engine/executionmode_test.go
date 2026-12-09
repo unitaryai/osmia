@@ -204,22 +204,59 @@ func TestReadOnlyInstructionsWithCheckoutRef(t *testing.T) {
 	got := ReadOnlyInstructions(task)
 
 	assert.Contains(t, got, "This task is read-only")
-	assert.Contains(t, got, "git clone --depth=50 https://gitlab.com/org/repo /workspace/repo")
-	assert.Contains(t, got, "3. Check out `refs/merge-requests/12/head` without creating a branch")
-	assert.Contains(t, got, "git fetch --depth=50 origin refs/merge-requests/12/head && git checkout --detach FETCH_HEAD")
-	assert.Contains(t, got, "4. When you have finished, write /workspace/result.json")
+	assert.Contains(t, got, "https://gitlab.com/org/repo is already checked out at /workspace/repo, at `refs/merge-requests/12/head`")
+	assert.Contains(t, got, "their absence is not a finding")
+	assert.Contains(t, got, "give your result as your final response")
+	assert.NotContains(t, got, "git clone", "the checkout is done before the agent starts")
+	assert.NotContains(t, got, "git fetch")
 }
 
-// A reused workspace may hold a ref an earlier session checked out, so an
-// empty CheckoutRef must still select the default branch explicitly.
+func TestReadOnlyInstructionsWithBaseRefPointAtTheReviewDiff(t *testing.T) {
+	task := Task{
+		RepoURL:       "https://gitlab.com/org/repo",
+		ExecutionMode: ModeReadOnly,
+		CheckoutRef:   "refs/merge-requests/12/head",
+		BaseRef:       "0123456789abcdef0123456789abcdef01234567",
+	}
+
+	got := ReadOnlyInstructions(task)
+
+	assert.Contains(t, got, "from commit `0123456789abcdef0123456789abcdef01234567`")
+	assert.Contains(t, got, "/workspace/review.diff")
+	assert.NotContains(t, ReadOnlyInstructions(Task{RepoURL: task.RepoURL, ExecutionMode: ModeReadOnly}), "review.diff",
+		"without a base commit there is no diff to point at")
+}
+
+func TestResolveExecutionModeChecksTheBaseRef(t *testing.T) {
+	tests := []struct {
+		baseRef string
+		wantErr bool
+	}{
+		{baseRef: ""},
+		{baseRef: "0123456789abcdef0123456789abcdef01234567"},
+		{baseRef: "main", wantErr: true},
+		{baseRef: "0123456", wantErr: true},
+		{baseRef: "-0123456789abcdef0123456789abcdef0123456", wantErr: true},
+		{baseRef: "0123456789ABCDEF0123456789ABCDEF01234567", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.baseRef, func(t *testing.T) {
+			task := Task{RepoURL: "https://gitlab.com/org/repo", ExecutionMode: ModeReadOnly, BaseRef: tt.baseRef}
+
+			_, err := task.ResolveExecutionMode()
+
+			assert.Equal(t, tt.wantErr, err != nil)
+		})
+	}
+}
+
 func TestReadOnlyInstructionsWithoutCheckoutRef(t *testing.T) {
 	task := Task{RepoURL: "https://gitlab.com/org/repo", ExecutionMode: ModeReadOnly}
 
 	got := ReadOnlyInstructions(task)
 
-	assert.Contains(t, got, "3. Check out the repository's default branch without creating a branch")
-	assert.Contains(t, got, "git fetch --depth=50 origin HEAD && git checkout --detach FETCH_HEAD")
-	assert.Contains(t, got, "4. When you have finished, write /workspace/result.json")
+	assert.Contains(t, got, "already checked out at /workspace/repo, at its default branch")
+	assert.NotContains(t, got, "git fetch")
 }
 
 func TestGitGuardRail(t *testing.T) {

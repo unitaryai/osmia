@@ -177,6 +177,12 @@ func (r *Reconciler) checkReviewModel(engineName string, eng engine.ExecutionEng
 // configuration to a review task's repository, ref, context repositories
 // and callback URL.
 func (r *Reconciler) checkReviewTask(task engine.Task) error {
+	if s, ok := r.jobBuilder.(ContextReposSupporter); ok && !s.SupportsContextRepos() {
+		// The checkout and scan of a review's workspace run in init
+		// containers too, and a review must never start unscanned.
+		return fmt.Errorf("%w: review tasks are not supported by this deployment's execution backend",
+			webhook.ErrReviewTaskInvalid)
+	}
 	if err := checkReviewTaskRequestsNoSecrets(task); err != nil {
 		return err
 	}
@@ -251,6 +257,7 @@ func reviewTask(req webhook.ReviewTaskRequest) engine.Task {
 		Labels:        slices.Clone(req.Labels),
 		ExecutionMode: engine.ModeReadOnly,
 		CheckoutRef:   req.CheckoutRef,
+		BaseRef:       req.BaseRef,
 		CallbackURL:   req.CallbackURL,
 		ContextRepos:  reviewContextRepos(req.ContextRepos),
 	}

@@ -6,6 +6,7 @@ package claudecode
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -326,10 +327,14 @@ func (e *ClaudeCodeEngine) BuildExecutionSpec(task engine.Task, config engine.En
 		command = append(command, "--append-system-prompt", config.AppendSystemPrompt)
 	}
 
-	// Resolve tool whitelist: config takes precedence over engine-level default.
+	// Resolve tool whitelist: a read_only task's read-only tools win over
+	// the config, which takes precedence over the engine-level default.
 	toolWhitelist := config.ToolWhitelist
 	if len(toolWhitelist) == 0 {
 		toolWhitelist = e.toolWhitelist
+	}
+	if task.ExecutionMode == engine.ModeReadOnly {
+		toolWhitelist = readOnlyTools
 	}
 	if len(toolWhitelist) > 0 {
 		if err := ValidateToolWhitelist(toolWhitelist); err != nil {
@@ -746,22 +751,41 @@ func writeMRURLPlaceholder(b *strings.Builder, task engine.Task, stepNum string)
 	b.WriteString(">")
 }
 
+// readOnlyTools are the only built-in tools a read_only task's agent gets
+// (--tools): it can read and search files, load skills and hand work to
+// subagents, which get no tool their parent lacks, but cannot run commands,
+// change files or reach the network.
+var readOnlyTools = []string{"Agent", "Glob", "Grep", "Read", "Skill"}
+
 // readOnlyDisallowedTools are the Claude Code permission rules denied to a
-// read_only task, so the CLI refuses its git write steps as well as the
-// prompt forbidding them. They match by command prefix: they stop the usual
-// spellings, not every one (for example `git -C dir push`), so a read-only
-// SCM token remains the real guarantee.
-var readOnlyDisallowedTools = []string{
-	"Bash(gh pr create:*)",
-	"Bash(git checkout -B:*)",
-	"Bash(git checkout -b:*)",
-	"Bash(git commit:*)",
-	"Bash(git push:*)",
-	"Bash(git switch --create:*)",
-	"Bash(git switch --force-create:*)",
-	"Bash(git switch -C:*)",
-	"Bash(git switch -c:*)",
-	"Bash(glab mr create:*)",
+// read_only task. The bare tool names remove those tools everywhere,
+// subagents included, whatever --tools says, and "mcp__*" removes MCP
+// tools, which --tools does not cover. The Read rules, which also apply to
+// Grep and Glob, deny files that hold secrets by convention anywhere on the
+// filesystem, and the process and kernel filesystems, through which the
+// agent's own environment, and so its model credentials, could be read.
+var readOnlyDisallowedTools = slices.Concat([]string{
+	"Bash",
+	"Edit",
+	"NotebookEdit",
+	"WebFetch",
+	"WebSearch",
+	"Write",
+	"mcp__*",
+	"Read(//proc/**)",
+	"Read(//run/secrets/**)",
+	"Read(//sys/**)",
+	"Read(//var/run/secrets/**)",
+}, secretFileReadRules())
+
+// secretFileReadRules returns a Read deny rule for each of
+// engine.SecretFileNames, matching at any depth from the filesystem root.
+func secretFileReadRules() []string {
+	rules := make([]string, 0, len(engine.SecretFileNames))
+	for _, name := range engine.SecretFileNames {
+		rules = append(rules, "Read(//**/"+name+")")
+	}
+	return rules
 }
 
 // modeDisallowedTools returns the tools an execution mode denies on top of

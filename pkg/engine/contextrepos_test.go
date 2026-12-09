@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -119,7 +120,8 @@ func TestReadOnlyInstructionsListContextRepos(t *testing.T) {
 	assert.Contains(t, got, "read-only, for reference")
 	assert.Contains(t, got, "- `/context/git.example.com/acme/lib`: https://git.example.com/acme/lib.git at `main`, only `docs`, `api/schema.proto`\n")
 	assert.Contains(t, got, "- `/context/git.example.com/acme/consumer`: https://git.example.com/acme/consumer at the default branch, only `internal/client`\n")
-	assert.Contains(t, got, "4. When you have finished, write /workspace/result.json", "the steps keep their numbers")
+	assert.Less(t, strings.Index(got, "/context/git.example.com/acme/consumer"), strings.Index(got, "give your result"),
+		"the context repositories come before the closing instruction")
 }
 
 func TestReadOnlyInstructionsWithoutContextReposMentionNone(t *testing.T) {

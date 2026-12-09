@@ -35,8 +35,9 @@ func NewDockerBuilder(namespace string) *DockerBuilder {
 
 // SupportsContextRepos reports that Docker jobs cannot mount context
 // repositories: a local runner starts only the agent container, so the init
-// containers that fetch them would never run. The controller uses it to
-// refuse a review task that asks for them before creating its run.
+// containers that fetch them would never run. Nor would those that check
+// out and scan a read_only task's workspace, so the controller uses it to
+// refuse every review task before creating its run.
 func (b *DockerBuilder) SupportsContextRepos() bool {
 	return false
 }
@@ -58,6 +59,11 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 		// A local runner starts only the agent container, so the init
 		// containers that fetch context repositories would never run.
 		return nil, fmt.Errorf("context repositories are not supported by the local Docker backend")
+	}
+	if spec.Workspace != nil {
+		// For the same reason, the checkout and scan of a read_only
+		// task's workspace would never run.
+		return nil, fmt.Errorf("read-only workspaces are not supported by the local Docker backend")
 	}
 
 	envVars := buildEnvVars(spec.Env)

@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/workspacescan"
 	"github.com/unitaryai/osmia/pkg/engine"
 )
 
@@ -178,6 +179,63 @@ func TestNewPayloadUsageIsTheLatestAttempts(t *testing.T) {
 			payload := newPayload(tr, StatusFailed, tt.result, "", 1024)
 
 			assert.Equal(t, tt.want, payload.Usage)
+		})
+	}
+}
+
+func TestNewPayloadWorkspaceScan(t *testing.T) {
+	tests := []struct {
+		name string
+		tr   *taskrun.TaskRun
+		want string
+	}{
+		{
+			name: "a run that is not read_only has none",
+			tr:   &taskrun.TaskRun{ID: "tr-1", ExecutionMode: engine.ModeClonePushMR},
+			want: "",
+		},
+		{
+			name: "a clean scan",
+			tr: &taskrun.TaskRun{ID: "tr-1", ExecutionMode: engine.ModeReadOnly, WorkspaceScan: &workspacescan.Report{
+				WithheldFiles: []workspacescan.WithheldFile{}, FlaggedLines: []workspacescan.FlaggedLine{},
+			}},
+			want: `{"complete": true, "approval_blocked": false, "withheld_files": [], "flagged_lines": [],
+				"withheld_count": 0, "flagged_count": 0}`,
+		},
+		{
+			name: "a withheld file and a flagged line",
+			tr: &taskrun.TaskRun{ID: "tr-1", ExecutionMode: engine.ModeReadOnly, WorkspaceScan: &workspacescan.Report{
+				WithheldFiles: []workspacescan.WithheldFile{{Path: "/context/a/.env", Rule: "osmia-secret-file"}},
+				FlaggedLines:  []workspacescan.FlaggedLine{{Path: "/context/a/README.md", Line: 3, Rule: "osmia-injection-override"}},
+				WithheldCount: 1,
+				FlaggedCount:  1,
+			}},
+			want: `{"complete": false, "approval_blocked": true,
+				"withheld_files": [{"path": "/context/a/.env", "rule": "osmia-secret-file"}],
+				"flagged_lines": [{"path": "/context/a/README.md", "line": 3, "rule": "osmia-injection-override"}],
+				"withheld_count": 1, "flagged_count": 1}`,
+		},
+		{
+			name: "a read_only run whose scan never reported is incomplete",
+			tr:   &taskrun.TaskRun{ID: "tr-1", ExecutionMode: engine.ModeReadOnly},
+			want: `{"complete": false, "approval_blocked": true, "withheld_files": [], "flagged_lines": [],
+				"withheld_count": 0, "flagged_count": 0, "error": "the run ended before the scan reported"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal(newPayload(tt.tr, StatusSucceeded, nil, "", 1024))
+			require.NoError(t, err)
+			var got struct {
+				WorkspaceScan json.RawMessage `json:"workspace_scan"`
+			}
+			require.NoError(t, json.Unmarshal(body, &got))
+
+			if tt.want == "" {
+				assert.Empty(t, got.WorkspaceScan)
+				return
+			}
+			assert.JSONEq(t, tt.want, string(got.WorkspaceScan))
 		})
 	}
 }

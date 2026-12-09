@@ -1,0 +1,1 @@
+A `read_only` agent now finds its repository already checked out at `/workspace/repo`, with no git history and no remote, rather than cloning it itself, and gives its result as its final response. Review tasks are now refused with `400` on the local Docker backend, which cannot run the init containers that check the repository out and scan it.

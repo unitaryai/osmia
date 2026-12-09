@@ -77,6 +77,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | `summary` | string | The agent's own summary of the run, when it gave one. Omitted otherwise. |
 | `findings` | any JSON value or `null` | The agent's structured output, passed through unchanged. `null` when there is none, it is not valid JSON, or it is larger than `callbacks.max_findings_bytes`. |
 | `findings_error` | string | Why `findings` is `null`. Omitted when `findings` is set. |
+| `workspace_scan` | object | What the scan of a `read_only` run's workspace found before the agent started. See [Workspace scan](#workspace-scan). Omitted for other runs. |
 | `usage` | object | `cost_usd`, `input_tokens` and `output_tokens` from the final result of the run's latest attempt. Zero when that attempt reported no result. |
 | `ended_at` | string | When the run reached its final status, in RFC 3339 format, UTC. |
 
@@ -85,6 +86,36 @@ the result the run's JSON schema (`engines.<engine>.json_schema`) asked for.
 Osmia checks only that they are valid JSON and within the size limit; their
 shape is between the task's author and the receiver. Findings are also sent
 for a run that failed, when the agent produced them before it failed.
+
+### Workspace scan
+
+A `read_only` run, such as a [review task](review-tasks.md#what-the-run-does),
+has its checkout and context repositories scanned before its agent starts.
+Its callback says what the scan found:
+
+```json
+"workspace_scan": {
+  "complete": false,
+  "approval_blocked": true,
+  "withheld_files": [
+    {"path": "/context/git.example.com/acme/lib/.env", "rule": "osmia-secret-file"}
+  ],
+  "flagged_lines": [
+    {"path": "/workspace/repo/README.md", "line": 12, "rule": "osmia-injection-override"}
+  ],
+  "withheld_count": 1,
+  "flagged_count": 1
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `complete` | boolean | `false` when a file was withheld from the agent, or the scan's result could not be read: the review did not see everything. |
+| `approval_blocked` | boolean | `true` when the review is incomplete or a line aimed at the reviewer was flagged. An AI must not approve the change. |
+| `withheld_files` | array | Files deleted before the agent started, each with its `path` and the `rule` that matched: `osmia-secret-file` for a file withheld for its name, otherwise the ID of the gitleaks rule that found a secret in it. Never the secret itself. |
+| `flagged_lines` | array | Lines that look like instructions to the reviewer, each with its `path`, `line` and `rule`. They were left in place. |
+| `withheld_count`, `flagged_count` | integer | How many there were. The lists hold as many as fit in the scan's report, about 3.5 KB; the counts are always complete. |
+| `error` | string | Why the scan's result could not be read, for example because the attempt ended before the scan finished. Omitted when it was read. |
 
 ### Statuses
 

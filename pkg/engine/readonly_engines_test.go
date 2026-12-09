@@ -65,7 +65,8 @@ func TestReadOnlyPromptHasNoGitWriteSteps(t *testing.T) {
 
 			assertNoGitWriteSteps(t, prompt)
 			assert.Contains(t, prompt, "This task is read-only")
-			assert.Contains(t, prompt, "git checkout --detach FETCH_HEAD")
+			assert.Contains(t, prompt, "already checked out at /workspace/repo, at `"+reviewTask().CheckoutRef+"`")
+			assertNoCloneOrFetch(t, prompt)
 		})
 	}
 }
@@ -80,7 +81,8 @@ func TestShadowReadOnlyPromptKeepsBothRestrictions(t *testing.T) {
 
 			assertNoGitWriteSteps(t, prompt)
 			assert.Contains(t, prompt, "/dev/termination-log")
-			assert.Contains(t, prompt, "git fetch --depth=50 origin "+task.CheckoutRef+" && git checkout --detach FETCH_HEAD")
+			assert.Contains(t, prompt, "This task is read-only")
+			assertNoCloneOrFetch(t, prompt)
 		})
 	}
 }
@@ -181,5 +183,15 @@ func assertNoGitWriteSteps(t *testing.T, text string) {
 	t.Helper()
 	for _, step := range gitWriteSteps {
 		assert.False(t, strings.Contains(text, step), "read_only output contains git write step %q", step)
+	}
+}
+
+// assertNoCloneOrFetch checks that a read_only prompt never asks the agent
+// to reach the remote: the repository is checked out for it, and its tools
+// cannot fetch.
+func assertNoCloneOrFetch(t *testing.T, prompt string) {
+	t.Helper()
+	for _, step := range []string{"git clone", "git fetch", "git-credentials", "GITLAB_TOKEN", "GITHUB_TOKEN"} {
+		assert.NotContains(t, prompt, step)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -681,7 +682,7 @@ func TestBuildExecutionSpec(t *testing.T) {
 			},
 		},
 		{
-			name: "read_only mode denies git write commands after the configured blacklist",
+			name: "read_only mode removes every tool that is not read-only and denies secret files",
 			task: engine.Task{
 				ID:            "task-review",
 				Title:         "Review merge request",
@@ -693,10 +694,15 @@ func TestBuildExecutionSpec(t *testing.T) {
 				ToolBlacklist:  []string{"WebFetch"},
 			},
 			check: func(t *testing.T, spec *engine.ExecutionSpec) {
-				assert.Contains(t, spec.Command, "WebFetch,Bash(gh pr create:*),Bash(git checkout -B:*),Bash(git checkout -b:*),"+
-					"Bash(git commit:*),Bash(git push:*),Bash(git switch --create:*),"+
-					"Bash(git switch --force-create:*),Bash(git switch -C:*),Bash(git switch -c:*),"+
-					"Bash(glab mr create:*)")
+				assert.Equal(t, "Agent,Glob,Grep,Read,Skill", flagValue(t, spec.Command, "--tools"))
+				denied := strings.Split(flagValue(t, spec.Command, "--disallowedTools"), ",")
+				assert.Equal(t, "WebFetch", denied[0], "the configured blacklist comes first")
+				for _, rule := range []string{
+					"Bash", "Edit", "NotebookEdit", "WebSearch", "Write", "mcp__*",
+					"Read(//proc/**)", "Read(//**/.env)", "Read(//**/*.pem)", "Read(//**/*.key)", "Read(//**/id_rsa)",
+				} {
+					assert.Contains(t, denied, rule)
+				}
 				assert.Equal(t, "read_only", spec.Env[engine.ExecutionModeEnvVar])
 			},
 		},
@@ -1532,4 +1538,28 @@ func TestValidateToolWhitelist(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+// flagValue returns the argument that follows flag in command.
+func flagValue(t *testing.T, command []string, flag string) string {
+	t.Helper()
+	i := slices.Index(command, flag)
+	require.GreaterOrEqual(t, i, 0, "%s is not set", flag)
+	require.Less(t, i+1, len(command), "%s has no value", flag)
+	return command[i+1]
+}
+
+func TestBuildExecutionSpecReadOnlyToolsWinOverTheConfiguredWhitelist(t *testing.T) {
+	task := engine.Task{
+		ID:            "task-review",
+		Title:         "Review merge request",
+		RepoURL:       "https://gitlab.com/org/repo",
+		ExecutionMode: engine.ModeReadOnly,
+	}
+	eng := New(WithToolWhitelist([]string{"Bash", "Read"}))
+
+	spec, err := eng.BuildExecutionSpec(task, engine.EngineConfig{ToolWhitelist: []string{"Bash", "Write"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Agent,Glob,Grep,Read,Skill", flagValue(t, spec.Command, "--tools"))
 }

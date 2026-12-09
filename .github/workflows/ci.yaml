@@ -47,6 +47,17 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+      # The workspace scan tests run gitleaks for real, and fail in CI
+      # without it. It is copied out of the image the scan runs in by
+      # default (config.DefaultWorkspaceScanImage), pinned by digest.
+      - name: Install gitleaks
+        run: |
+          image=ghcr.io/gitleaks/gitleaks:v8.30.0@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9
+          container=$(docker create "$image")
+          mkdir -p "$RUNNER_TEMP/bin"
+          docker cp "$container:/usr/bin/gitleaks" "$RUNNER_TEMP/bin/gitleaks"
+          docker rm "$container"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Run tests with race detector
         run: go test -race -coverprofile=coverage.txt -covermode=atomic ./...
       - name: Upload coverage

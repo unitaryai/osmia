@@ -72,7 +72,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | `version` | integer | Payload format version, currently `1`. It changes only when a field is removed or changes meaning. New fields may be added without a change, so ignore fields you do not know. |
 | `task_id` | string | The task the run was started for. For a [review task](review-tasks.md), its `request_id`. |
 | `task_run_id` | string | The run. A run calls back once, but a delivery can be repeated (see below), so use this to discard repeats. |
-| `status` | string | `succeeded`, `failed` or `timed_out`. See [Statuses](#statuses). |
+| `status` | string | `succeeded`, `failed`, `timed_out` or `cancelled`. See [Statuses](#statuses). |
 | `reason` | string | Why the run failed, when Osmia recorded a reason. Omitted otherwise. |
 | `summary` | string | The agent's own summary of the run, when it gave one. Omitted otherwise. |
 | `findings` | any JSON value or `null` | The agent's structured output, passed through unchanged. `null` when there is none, it is not valid JSON, or it is larger than `callbacks.max_findings_bytes`. |
@@ -93,6 +93,7 @@ for a run that failed, when the agent produced them before it failed.
 | `succeeded` | The run completed and the agent reported success. |
 | `failed` | The agent reported that it failed, its Job failed, the watchdog stopped it, a retry could not be started, or it was rejected at an approval gate. |
 | `timed_out` | The run's last attempt was stopped at its Job's active deadline. |
+| `cancelled` | The run's submitter [cancelled](review-tasks.md#cancelling-a-task) it. No callback is sent for a cancelled run; the status exists so that a receiver can recognise and ignore one should it ever be reported. |
 
 A failed attempt that is retried does not call back; only the run's final
 outcome does.

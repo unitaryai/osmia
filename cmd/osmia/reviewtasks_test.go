@@ -14,11 +14,16 @@ import (
 	"github.com/unitaryai/osmia/internal/webhook"
 )
 
-// nopReviewTaskHandler accepts every review task without doing anything.
+// nopReviewTaskHandler accepts every review task, and every cancel, without
+// doing anything.
 type nopReviewTaskHandler struct{}
 
 func (nopReviewTaskHandler) SubmitReviewTask(context.Context, webhook.ReviewTaskRequest) (webhook.ReviewTaskResult, error) {
 	return webhook.ReviewTaskResult{}, nil
+}
+
+func (nopReviewTaskHandler) CancelReviewTask(context.Context, webhook.ReviewTaskCancelRequest) (webhook.ReviewTaskCancelResult, error) {
+	return webhook.ReviewTaskCancelResult{}, nil
 }
 
 func reviewTasksSecret() *corev1.Secret {

@@ -44,6 +44,7 @@ var allCollectors = []prometheus.Collector{
 	MemoryExtractionsTotal,
 	MemoryConfidenceDistribution,
 	CallbackDeliveriesTotal,
+	ReviewTaskCancellationsTotal,
 }
 
 // TestMetrics_RegisterOnFreshRegistry verifies that every package-level

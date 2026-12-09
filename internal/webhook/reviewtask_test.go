@@ -22,11 +22,16 @@ import (
 const reviewTestSecret = "review-test-secret"
 
 // fakeReviewTaskHandler records the review tasks it is given and answers
-// with result and err.
+// with result and err, and the cancels it is given and answers with
+// cancelResult and cancelErr.
 type fakeReviewTaskHandler struct {
 	result ReviewTaskResult
 	err    error
 	got    []ReviewTaskRequest
+
+	cancelResult ReviewTaskCancelResult
+	cancelErr    error
+	cancelled    []ReviewTaskCancelRequest
 }
 
 func (h *fakeReviewTaskHandler) SubmitReviewTask(_ context.Context, req ReviewTaskRequest) (ReviewTaskResult, error) {
@@ -34,15 +39,21 @@ func (h *fakeReviewTaskHandler) SubmitReviewTask(_ context.Context, req ReviewTa
 	return h.result, h.err
 }
 
+func (h *fakeReviewTaskHandler) CancelReviewTask(_ context.Context, req ReviewTaskCancelRequest) (ReviewTaskCancelResult, error) {
+	h.cancelled = append(h.cancelled, req)
+	return h.cancelResult, h.cancelErr
+}
+
 // reviewTestClock is the time the test server believes it is.
 var reviewTestClock = time.Unix(1_700_000_000, 0)
 
-func newReviewTaskServer(t *testing.T, handler ReviewTaskHandler) *Server {
+func newReviewTaskServer(t *testing.T, handler *fakeReviewTaskHandler) *Server {
 	t.Helper()
 	cfg := ReviewTaskConfig{
 		Secret:       []byte(reviewTestSecret),
 		ReplayWindow: 5 * time.Minute,
 		Handler:      handler,
+		Canceller:    handler,
 		now:          func() time.Time { return reviewTestClock },
 	}
 	srv, err := NewServer(testLogger(), &mockEventHandler{}, WithReviewTasks(cfg))
@@ -244,9 +255,10 @@ func TestWithReviewTasksRejectsIncompleteConfig(t *testing.T) {
 		cfg     ReviewTaskConfig
 		wantErr string
 	}{
-		{name: "no secret", cfg: ReviewTaskConfig{ReplayWindow: time.Minute, Handler: handler}, wantErr: "signing secret is empty"},
-		{name: "no replay window", cfg: ReviewTaskConfig{Secret: []byte("s"), Handler: handler}, wantErr: "replay window must be positive"},
-		{name: "no handler", cfg: ReviewTaskConfig{Secret: []byte("s"), ReplayWindow: time.Minute}, wantErr: "handler is nil"},
+		{name: "no secret", cfg: ReviewTaskConfig{ReplayWindow: time.Minute, Handler: handler, Canceller: handler}, wantErr: "signing secret is empty"},
+		{name: "no replay window", cfg: ReviewTaskConfig{Secret: []byte("s"), Handler: handler, Canceller: handler}, wantErr: "replay window must be positive"},
+		{name: "no handler", cfg: ReviewTaskConfig{Secret: []byte("s"), ReplayWindow: time.Minute, Canceller: handler}, wantErr: "handler is nil"},
+		{name: "no canceller", cfg: ReviewTaskConfig{Secret: []byte("s"), ReplayWindow: time.Minute, Handler: handler}, wantErr: "canceller is nil"},
 	}
 
 	for _, tt := range tests {

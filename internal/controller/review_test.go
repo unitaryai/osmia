@@ -104,6 +104,7 @@ func newReviewHarness(t *testing.T, cfg *config.Config, opts ...ReconcilerOption
 		Secret:       []byte(reviewSigningSecret),
 		ReplayWindow: 5 * time.Minute,
 		Handler:      h.r,
+		Canceller:    h.r,
 	}))
 	require.NoError(t, err)
 	h.server = srv

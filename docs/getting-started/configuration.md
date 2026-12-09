@@ -64,7 +64,7 @@ Keep the SQLite database on a persistent volume so shadow runs are deduplicated 
 
 The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run.
 
-To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Any `secret_key_refs` must point to read-only credentials in a Secret the controller does not use and must use environment names outside the SCM and Slack credential prefixes. The sandbox backend accepts only model secret references in shadow mode.
+To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Operators can set `shadow_secret_key_refs` on the command engine and on each sidecar using the same format as `secret_key_refs`, including `per_repository` references. Point SCM references (names beginning with `GITHUB_`, `GITLAB_`, `GH_`, `GLAB_` or `GIT_TOKEN`) at read-only tokens in Secrets the controller does not use, and ensure the shadow command and its sidecars perform no external writes. Live Jobs ignore `shadow_secret_key_refs`, and shadow Jobs refuse SCM references in `secret_key_refs` or any name configured in both maps for the same container. The sandbox backend accepts only model secret references in shadow mode.
 
 ### GitHub Issues
 
@@ -282,8 +282,15 @@ path segments. Osmia lowercases the host, removes an optional trailing slash and
 normalised URL for Secret lookup and `OSMIA_REPO_URL`. An invalid or unmapped
 repository fails the TaskRun before a Job is created.
 
-Any `per_repository` reference, including a sidecar reference, requires
+Any `per_repository` reference in `secret_key_refs`, including a sidecar reference, requires
 `competitive_execution.enabled: false`.
+
+Per-repository references in `shadow_secret_key_refs` read the same Secrets
+from `repository_secrets` as live per-repository references. A shadow reference
+can use a Secret key only if no live reference on the command or any sidecar
+resolves to the same Secret name and key. This applies to both static and
+per-repository references. The check includes live keys for every repository
+in `repository_secrets`.
 
 Kubernetes expands `$(NAME)` in the command and its arguments using the container environment. Use `$$(NAME)` to pass the literal string `$(NAME)`. [Kubernetes Pod API](https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container).
 

@@ -3116,7 +3116,7 @@
 <p>The controller withholds its SCM and Slack credentials from shadow agents. Shadow mode trusts the operator’s configured model credentials. Give those credentials only the permissions the model needs. Prompt-driven engines in shadow mode support public repositories only. Use a public HTTP(S) clone URL. Shadow mode refuses non-model secret references for prompt-driven engines. SSH clone URLs containing a username and scp-style clone URLs fail repository URL validation. Shadow sandbox jobs receive only filtered model secret references.</p>
 <p>Keep the SQLite database on a persistent volume so shadow runs are deduplicated across restarts. For Helm, set <code>config.shadow: true</code>, configure SQLite under <code>config.taskrun_store</code> and enable <code>persistence.enabled</code>. Shortcut polling and native webhooks deduplicate stories within the configured token’s workspace. Native webhooks accept a story ID and re-check the current story against the polling filters for excluded labels, owner and trigger state. Tickets rejected before reservation can run once corrected.</p>
 <p>The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's validated structured response takes precedence over the termination payload. Prompt-driven engines other than Claude report through the termination payload. A result can succeed without a branch or PR/MR URL. Missing or malformed results fail the run.</p>
-<p>To use the <a href="#command-engine">command engine</a> in shadow mode, configure <code>engines.command.shadow_command</code>. Any <code>secret_key_refs</code> must point to read-only credentials in a Secret the controller does not use and must use environment names outside the SCM and Slack credential prefixes. The sandbox backend accepts only model secret references in shadow mode.</p>
+<p>To use the <a href="#command-engine">command engine</a> in shadow mode, configure <code>engines.command.shadow_command</code>. Operators can set <code>shadow_secret_key_refs</code> on the command engine and on each sidecar using the same format as <code>secret_key_refs</code>, including <code>per_repository</code> references. Point SCM references (names beginning with <code>GITHUB_</code>, <code>GITLAB_</code>, <code>GH_</code>, <code>GLAB_</code> or <code>GIT_TOKEN</code>) at read-only tokens in Secrets the controller does not use, and ensure the shadow command and its sidecars perform no external writes. Live Jobs ignore <code>shadow_secret_key_refs</code>, and shadow Jobs refuse SCM references in <code>secret_key_refs</code> or any name configured in both maps for the same container. The sandbox backend accepts only model secret references in shadow mode.</p>
 <h3 id="github-issues">GitHub Issues<a class="headerlink" href="#github-issues" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nt">ticketing</span><span class="p">:</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">github</span>
@@ -3420,8 +3420,14 @@ path segments. Osmia lowercases the host, removes an optional trailing slash and
 <code>.git</code> suffix, and preserves explicit ports and path case. It uses the same
 normalised URL for Secret lookup and <code>OSMIA_REPO_URL</code>. An invalid or unmapped
 repository fails the TaskRun before a Job is created.</p>
-<p>Any <code>per_repository</code> reference, including a sidecar reference, requires
+<p>Any <code>per_repository</code> reference in <code>secret_key_refs</code>, including a sidecar reference, requires
 <code>competitive_execution.enabled: false</code>.</p>
+<p>Per-repository references in <code>shadow_secret_key_refs</code> read the same Secrets
+from <code>repository_secrets</code> as live per-repository references. A shadow reference
+can use a Secret key only if no live reference on the command or any sidecar
+resolves to the same Secret name and key. This applies to both static and
+per-repository references. The check includes live keys for every repository
+in <code>repository_secrets</code>.</p>
 <p>Kubernetes expands <code>$(NAME)</code> in the command and its arguments using the container environment. Use <code>$$(NAME)</code> to pass the literal string <code>$(NAME)</code>. <a href="https://kubernetes.io/docs/reference/kubernetes-api/core/pod-v1/#Container">Kubernetes Pod API</a>.</p>
 <p>See the <a href="../../plugins/engines/#command">command result format</a>.</p>
 <h4 id="command-engine-sidecars">Command engine sidecars<a class="headerlink" href="#command-engine-sidecars" title="Permanent link">&para;</a></h4>

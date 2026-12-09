@@ -274,6 +274,9 @@ type ExecutionSpec struct {
 	// ContextRepos, when set, are repositories fetched before the agent
 	// starts and mounted read-only in its container.
 	ContextRepos *ContextRepoMounts `json:"context_repos,omitempty"`
+	// ServiceAccountToken mounts a short-lived Kubernetes API token for the
+	// pod's service account, read-only, in the agent container only.
+	ServiceAccountToken bool `json:"service_account_token,omitempty"`
 }
 
 // SessionStore manages persistent storage for agent session state between pod

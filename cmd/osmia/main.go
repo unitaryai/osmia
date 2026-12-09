@@ -407,6 +407,13 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	if command := cfg.Engines.Command; command != nil && command.ServiceAccountToken {
+		if err := checkServiceAccountTokenAccount(cfg.Execution.ServiceAccountName, *namespace,
+			os.Getenv("OSMIA_CONTROLLER_SERVICE_ACCOUNT"), os.Getenv("OSMIA_CONTROLLER_NAMESPACE")); err != nil {
+			logger.Error("invalid agent service account", "error", err)
+			os.Exit(1)
+		}
+	}
 	opts = append(opts, controller.WithJobBuilder(jb))
 
 	// --- Notification channels (non-critical) ---

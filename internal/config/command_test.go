@@ -107,6 +107,28 @@ func TestLoadRejectsUnsupportedSidecarConfiguration(t *testing.T) {
 	}
 }
 
+func TestLoadServiceAccountTokenRequirements(t *testing.T) {
+	const commandConfig = "engines:\n  command:\n    image: tool:v1\n    command: [tool]\n    service_account_token: true\n"
+	const account = "  service_account_name: osmia-agent\n"
+	for _, tt := range []struct{ name, execution, wantError string }{
+		{"job with a named account", "  backend: job\n" + account, ""},
+		{"job without a named account", "  backend: job\n", "service_account_token requires execution.service_account_name"},
+		{"sandbox", "  backend: sandbox\n" + account, "service_account_token requires execution.backend: job"},
+		{"local", "  backend: local\n" + account, "service_account_token requires execution.backend: job"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "osmia.yaml")
+			require.NoError(t, os.WriteFile(path, []byte("execution:\n"+tt.execution+commandConfig), 0o600))
+			_, err := Load(path)
+			if tt.wantError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
 func TestLoadRejectsInvalidRepositorySecrets(t *testing.T) {
 	const commandConfig = "  command:\n    image: tool:v1\n    command: [tool]\n"
 	const repositorySecrets = "    repository_secrets: {'https://gitlab.example.com/group/repo': repo-auth}\n"

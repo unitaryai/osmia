@@ -82,8 +82,9 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 	f.cfg.Engines.Default = command.Name
 	f.cfg.Engines.Command = &command.Config{
 		Image: "tool:v1", Command: []string{"tool", "check"},
-		Env:           map[string]string{"TOOL_MODE": "configured"},
-		SecretKeyRefs: map[string]engine.SecretKeyRef{"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"}},
+		Env:                 map[string]string{"TOOL_MODE": "configured"},
+		SecretKeyRefs:       map[string]engine.SecretKeyRef{"TOOL_TOKEN": {SecretName: "tool-auth", Key: "token"}},
+		ServiceAccountToken: true,
 	}
 	f.cfg.MergeRelease = config.MergeReleaseConfig{
 		Enabled: true, Command: []string{"tool", "release"}, AllowedAuthors: []string{"publisher-bot"}, TargetBranch: "main",
@@ -237,6 +238,7 @@ func (f *releaseFixture) assertReleasePod(job batchv1.Job) {
 	require.Len(f.t, spec.Containers, 1)
 	assert.Zero(f.t, len(spec.InitContainers))
 	agent := spec.Containers[0]
+	assert.Empty(f.t, agent.VolumeMounts)
 	assert.Equal(f.t, f.cfg.Engines.Command.Image, agent.Image)
 	assert.Equal(f.t, f.cfg.MergeRelease.Command, agent.Command)
 	assert.EqualValues(f.t, 0, *job.Spec.BackoffLimit)

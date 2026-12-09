@@ -227,6 +227,8 @@ func (r *Reconciler) buildMergeReleaseJob(ctx context.Context, tr *taskrun.TaskR
 	}
 	spec.Env[command.MergeRequestURLEnv] = tr.MergeRelease.Request.URL
 	spec.Env[command.MergeSHAEnv] = tr.MergeRelease.SHA
+	// The release command gets no Kubernetes API token, whatever the agent Job has.
+	spec.ServiceAccountToken = false
 	job, err := r.jobBuilder.Build(tr.ID, command.Name, spec)
 	if err != nil {
 		return nil, err

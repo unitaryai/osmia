@@ -34,6 +34,9 @@ type Config struct {
 	Volumes               []engine.VolumeMount           `yaml:"volumes,omitempty"`
 	Sidecars              []engine.Sidecar               `yaml:"sidecars,omitempty"`
 	ActiveDeadlineSeconds int                            `yaml:"active_deadline_seconds,omitempty"`
+	// ServiceAccountToken gives the command container, but not its sidecars,
+	// a Kubernetes API token for the pod's service account, mounted read-only.
+	ServiceAccountToken bool `yaml:"service_account_token,omitempty"`
 }
 
 // UnmarshalYAML rejects unknown keys in the command engine configuration.
@@ -241,6 +244,7 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Volumes:               slices.Clone(e.config.Volumes),
 		Sidecars:              sidecars,
 		ActiveDeadlineSeconds: deadline,
+		ServiceAccountToken:   e.config.ServiceAccountToken,
 	}, nil
 }
 

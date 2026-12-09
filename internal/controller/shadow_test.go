@@ -538,6 +538,31 @@ func TestCommandDispatchUsesShadowOnlySCMRefs(t *testing.T) {
 	}
 }
 
+func TestShadowCommandKeepsServiceAccountToken(t *testing.T) {
+	k8s := fake.NewSimpleClientset()
+	cfg := command.Config{
+		Image: "tool:v1", Command: []string{"tool", "apply"}, ShadowCommand: []string{"tool", "check"},
+		ServiceAccountToken: true,
+	}
+	r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s,
+		WithEngine(command.New(cfg)), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")))
+	defer r.stopEarly()
+	r.config.Engines.Default = command.Name
+	r.config.Engines.Command = &cfg
+	r.config.GuardRails.ApprovalGates = nil
+
+	require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: "https://gitlab.example.com/team/repo"}))
+	jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, jobs.Items, 1)
+	pod := jobs.Items[0].Spec.Template.Spec
+	require.NotNil(t, pod.AutomountServiceAccountToken)
+	assert.False(t, *pod.AutomountServiceAccountToken)
+	assert.True(t, slices.ContainsFunc(pod.Containers[0].VolumeMounts, func(mount corev1.VolumeMount) bool {
+		return mount.MountPath == "/var/run/secrets/kubernetes.io/serviceaccount" && mount.ReadOnly
+	}))
+}
+
 type shadowCredentialEngine struct {
 	mockEngine
 	config     engine.EngineConfig

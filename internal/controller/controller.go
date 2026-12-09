@@ -1236,6 +1236,12 @@ func (r *Reconciler) checkJobStatus(ctx context.Context, tr *taskrun.TaskRun) {
 		return
 	}
 	if termination != "" {
+		// Claimed like a completion, so a cancel holding the attempt cannot
+		// have its stored run overwritten by the watchdog's earlier copy.
+		if !r.claimJobAttempt(tr, jobName, state) {
+			return
+		}
+		defer r.releaseJobAttempt(tr.ID)
 		r.deleteWatchdogJob(ctx, tr)
 		return
 	}

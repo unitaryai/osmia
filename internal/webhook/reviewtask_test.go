@@ -31,7 +31,7 @@ type fakeReviewTaskHandler struct {
 
 	cancelResult ReviewTaskCancelResult
 	cancelErr    error
-	cancelled    []string
+	cancelled    []ReviewTaskCancelRequest
 }
 
 func (h *fakeReviewTaskHandler) SubmitReviewTask(_ context.Context, req ReviewTaskRequest) (ReviewTaskResult, error) {
@@ -39,8 +39,8 @@ func (h *fakeReviewTaskHandler) SubmitReviewTask(_ context.Context, req ReviewTa
 	return h.result, h.err
 }
 
-func (h *fakeReviewTaskHandler) CancelReviewTask(_ context.Context, requestID string) (ReviewTaskCancelResult, error) {
-	h.cancelled = append(h.cancelled, requestID)
+func (h *fakeReviewTaskHandler) CancelReviewTask(_ context.Context, req ReviewTaskCancelRequest) (ReviewTaskCancelResult, error) {
+	h.cancelled = append(h.cancelled, req)
 	return h.cancelResult, h.cancelErr
 }
 

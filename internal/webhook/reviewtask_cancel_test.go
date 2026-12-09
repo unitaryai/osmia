@@ -63,7 +63,7 @@ func TestReviewTaskCancelAnswersWithOutcome(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			assert.Equal(t, tt.want, decodeJSONBody(t, rec))
-			assert.Equal(t, []string{"req-1"}, handler.cancelled)
+			assert.Equal(t, []ReviewTaskCancelRequest{{RequestID: "req-1"}}, handler.cancelled)
 		})
 	}
 }
@@ -121,6 +121,7 @@ func TestReviewTaskCancelRejectsBadBody(t *testing.T) {
 		{name: "trailing data", pathID: "req-1", body: []byte(`{"request_id":"req-1"}{}`), wantErr: "single JSON object"},
 		{name: "invalid request ID", pathID: "-req", body: cancelBody("-req"), wantErr: "request_id must be"},
 		{name: "a submission body", pathID: "req-1", body: reviewTaskJSON(t, validReviewTaskFields()), wantErr: "unknown field"},
+		{name: "invalid task run ID", pathID: "req-1", body: []byte(`{"request_id":"req-1","task_run_id":"TR 1"}`), wantErr: "task_run_id must be"},
 	}
 
 	for _, tt := range tests {
@@ -135,6 +136,17 @@ func TestReviewTaskCancelRejectsBadBody(t *testing.T) {
 			assert.Empty(t, handler.cancelled)
 		})
 	}
+}
+
+func TestReviewTaskCancelPassesTaskRunID(t *testing.T) {
+	handler := &fakeReviewTaskHandler{cancelResult: ReviewTaskCancelResult{Outcome: ReviewTaskNotRunning}}
+	srv := newReviewTaskServer(t, handler)
+	body := []byte(`{"request_id":"req-1","task_run_id":"tr-review-0123456789ab-1"}`)
+
+	rec := serveReview(srv, signedCancelRequest("req-1", body, reviewTestSecret))
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, []ReviewTaskCancelRequest{{RequestID: "req-1", TaskRunID: "tr-review-0123456789ab-1"}}, handler.cancelled)
 }
 
 func TestReviewTaskCancelRejectsNonJSONContentType(t *testing.T) {

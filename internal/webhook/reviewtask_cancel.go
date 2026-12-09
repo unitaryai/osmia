@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 )
 
@@ -28,6 +29,13 @@ const reviewTaskPathRequestID = "request_id"
 // maxReviewCancelBodyBytes bounds a cancel request body, which only names
 // the task.
 const maxReviewCancelBodyBytes = 4 << 10
+
+// maxReviewTaskRunIDLength bounds the task run ID a cancel may name.
+const maxReviewTaskRunIDLength = 128
+
+// reviewTaskRunIDPattern is the character set of a task run ID, which is a
+// Kubernetes object name.
+var reviewTaskRunIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // busyRetryAfterSeconds is the Retry-After sent with a 409 answer.
 const busyRetryAfterSeconds = 5
@@ -61,12 +69,24 @@ type ReviewTaskCancelResult struct {
 	TaskRunID string
 }
 
+// ReviewTaskCancelRequest names the review task, and optionally the run of
+// it, to cancel.
+type ReviewTaskCancelRequest struct {
+	// RequestID is the request ID the task was submitted with.
+	RequestID string
+	// TaskRunID, when set, is the run to cancel. A cancel naming a run
+	// that is not the task's current one does nothing, so a late or
+	// retried cancel cannot stop a newer run submitted with the same
+	// request ID.
+	TaskRunID string
+}
+
 // ReviewTaskCanceller cancels the run of a review task. Cancelling is
 // idempotent: a task with no run in progress is reported as not running,
 // not as an error. Errors wrapping ErrReviewTaskNotReady or
 // ErrReviewTaskBusy are answered with 503 or 409; any other error with 500.
 type ReviewTaskCanceller interface {
-	CancelReviewTask(ctx context.Context, requestID string) (ReviewTaskCancelResult, error)
+	CancelReviewTask(ctx context.Context, req ReviewTaskCancelRequest) (ReviewTaskCancelResult, error)
 }
 
 // reviewTaskCancelBody is the JSON body of a cancel request. It repeats the
@@ -74,6 +94,7 @@ type ReviewTaskCanceller interface {
 // signature over an empty body would be valid for any task.
 type reviewTaskCancelBody struct {
 	RequestID string `json:"request_id"`
+	TaskRunID string `json:"task_run_id"`
 }
 
 // reviewTaskCancelResponse is the body of a 200 answer to a cancel.
@@ -111,24 +132,24 @@ func (s *Server) handleReviewTaskCancel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	requestID, err := parseReviewTaskCancel(body, r.PathValue(reviewTaskPathRequestID))
+	req, err := parseReviewTaskCancel(body, r.PathValue(reviewTaskPathRequestID))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	result, err := cfg.Canceller.CancelReviewTask(r.Context(), requestID)
+	result, err := cfg.Canceller.CancelReviewTask(r.Context(), req)
 	if err != nil {
-		s.writeReviewTaskCancelError(w, requestID, err)
+		s.writeReviewTaskCancelError(w, req.RequestID, err)
 		return
 	}
 
 	s.logger.Info("review task cancel handled",
-		slog.String("request_id", requestID),
+		slog.String("request_id", req.RequestID),
 		slog.String("task_run_id", result.TaskRunID),
 		slog.String("outcome", string(result.Outcome)))
 	writeJSON(w, http.StatusOK, reviewTaskCancelResponse{
-		RequestID: requestID,
+		RequestID: req.RequestID,
 		TaskRunID: result.TaskRunID,
 		Status:    string(result.Outcome),
 	})
@@ -158,23 +179,39 @@ func (s *Server) writeReviewTaskCancelError(w http.ResponseWriter, requestID str
 }
 
 // parseReviewTaskCancel decodes a cancel body, refusing unknown fields and
-// trailing data, and returns its request ID once it is valid and the same
-// as pathRequestID. Its errors are safe to send to the caller.
-func parseReviewTaskCancel(body []byte, pathRequestID string) (string, error) {
+// trailing data, and returns the cancel it asks for once its fields are
+// valid and its request ID is pathRequestID. Its errors are safe to send to
+// the caller.
+func parseReviewTaskCancel(body []byte, pathRequestID string) (ReviewTaskCancelRequest, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	var b reviewTaskCancelBody
 	if err := dec.Decode(&b); err != nil {
-		return "", fmt.Errorf("request body is not a valid cancel request: %w", err)
+		return ReviewTaskCancelRequest{}, fmt.Errorf("request body is not a valid cancel request: %w", err)
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("request body must hold a single JSON object")
+		return ReviewTaskCancelRequest{}, fmt.Errorf("request body must hold a single JSON object")
 	}
 	if err := validateReviewRequestID(b.RequestID); err != nil {
-		return "", err
+		return ReviewTaskCancelRequest{}, err
 	}
 	if b.RequestID != pathRequestID {
-		return "", fmt.Errorf("request_id in the body does not match the request ID in the path")
+		return ReviewTaskCancelRequest{}, fmt.Errorf("request_id in the body does not match the request ID in the path")
 	}
-	return b.RequestID, nil
+	if err := validateReviewTaskRunID(b.TaskRunID); err != nil {
+		return ReviewTaskCancelRequest{}, err
+	}
+	return ReviewTaskCancelRequest(b), nil
+}
+
+// validateReviewTaskRunID accepts no task run ID, or one in the character
+// set of the IDs the endpoint hands out.
+func validateReviewTaskRunID(taskRunID string) error {
+	if taskRunID == "" {
+		return nil
+	}
+	if len(taskRunID) > maxReviewTaskRunIDLength || !reviewTaskRunIDPattern.MatchString(taskRunID) {
+		return fmt.Errorf("task_run_id must be at most %d characters of lowercase letters, digits and '-', starting with a letter or digit", maxReviewTaskRunIDLength)
+	}
+	return nil
 }

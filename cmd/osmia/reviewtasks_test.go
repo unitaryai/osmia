@@ -22,7 +22,7 @@ func (nopReviewTaskHandler) SubmitReviewTask(context.Context, webhook.ReviewTask
 	return webhook.ReviewTaskResult{}, nil
 }
 
-func (nopReviewTaskHandler) CancelReviewTask(context.Context, string) (webhook.ReviewTaskCancelResult, error) {
+func (nopReviewTaskHandler) CancelReviewTask(context.Context, webhook.ReviewTaskCancelRequest) (webhook.ReviewTaskCancelResult, error) {
 	return webhook.ReviewTaskCancelResult{}, nil
 }
 

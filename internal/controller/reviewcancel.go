@@ -215,6 +215,9 @@ func (r *Reconciler) endCancelledRun(ctx context.Context, tr *taskrun.TaskRun) e
 	r.cancelStreamReader(tr.ID)
 	r.cleanupPRMEvaluator(tr.ID)
 	r.cleanupPodName(tr.ID)
+	// A cancelled run is deliberately left out of metrics.TaskRunsTotal: it
+	// did not fail, its submitter stopped it, and
+	// metrics.ReviewTaskCancellationsTotal counts it instead.
 	if tracked, _ := r.GetTaskRun(tr.IdempotencyKey); tracked == tr {
 		metrics.ActiveJobs.Dec()
 	}

@@ -32,6 +32,8 @@ config:
     backend: k8s
   engines:
     default: claude-code
+    # Set shadow_secret_key_refs under command or a command sidecar to
+    # provide read-only credentials to that container in shadow Jobs only.
   guardrails:
     max_cost_per_job: 50.0
     max_concurrent_jobs: 5

@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
 
@@ -33,6 +34,8 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
 		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
 		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_SHADOW"},
+		{"shadow secret flag override", validCommand + "    shadow_secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "shadow_secret_key_refs.OSMIA_SHADOW"},
+		{"missing shadow repository mapping", validCommand + "    shadow_secret_key_refs: {GITLAB_TOKEN: {per_repository: true, key: token}}\n", "shadow_secret_key_refs.GITLAB_TOKEN requires non-empty repository_secrets"},
 		{"literal follow-up flag override", validCommand + "    env: {OSMIA_FOLLOW_UP: override}\n", "env.OSMIA_FOLLOW_UP"},
 		{"secret follow-up head override", validCommand + "    secret_key_refs: {OSMIA_HEAD_SHA: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_HEAD_SHA"},
 	} {
@@ -204,9 +207,12 @@ engines:
     image: tool:v1
     command: [tool, apply]
     shadow_command: [tool, check]
+    shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-reader, key: token}}
+    repository_secrets: {"https://gitlab.example.com/group/repo": repo-reader}
     sidecars:
       - name: session
         run_as_user: 10001
+        shadow_secret_key_refs: {GITHUB_TOKEN: {per_repository: true, key: token}}
 `
 	path := filepath.Join(t.TempDir(), "osmia.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
@@ -215,8 +221,10 @@ engines:
 	require.True(t, cfg.Shadow)
 	require.True(t, cfg.ReviewResponse.Enabled)
 	require.Equal(t, []string{"tool", "check"}, cfg.Engines.Command.ShadowCommand)
+	require.Equal(t, engine.SecretKeyRef{SecretName: "tool-reader", Key: "token"}, cfg.Engines.Command.ShadowSecretKeyRefs["GITLAB_TOKEN"])
 	require.Len(t, cfg.Engines.Command.Sidecars, 1)
 	require.Equal(t, "session", cfg.Engines.Command.Sidecars[0].Name)
+	require.Equal(t, engine.SecretKeyRef{PerRepository: true, Key: "token"}, cfg.Engines.Command.Sidecars[0].ShadowSecretKeyRefs["GITHUB_TOKEN"])
 }
 
 func TestLoadRejectsCompetitiveExecutionWithRepositorySecretRefs(t *testing.T) {

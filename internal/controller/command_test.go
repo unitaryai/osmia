@@ -55,12 +55,27 @@ func TestCommandJobDispatch(t *testing.T) {
 	}{
 		{name: "shadow uses the configured shadow argv", shadow: true, configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "check"}},
 		{name: "shadow refuses a missing shadow argv", shadow: true, wantError: "requires shadow_command"},
-		{name: "shadow records a repository secret refusal", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+		{
+			name: "shadow records a repository secret refusal", shadow: true, configuredShadow: "shadow_command: [tool, check]",
 			repositorySecrets: "repository_secrets: {https://gitlab.com/team/other: other-auth}\nsecret_key_refs: {TOOL_TOKEN: {per_repository: true, key: token}}\n",
-			wantError:         command.ErrNoRepositorySecret.Error()},
-		{name: "shadow refuses a sidecar with Slack credentials", shadow: true, configuredShadow: "shadow_command: [tool, check]",
-			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {SLACK_BOT_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
-			wantError:         "sidecar \"session\": engine requests an SCM or Slack secret reference"},
+			wantError:         command.ErrNoRepositorySecret.Error(),
+		},
+		{
+			name: "shadow refuses an unmapped repository for a shadow reference", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "repository_secrets: {https://gitlab.com/team/other: other-auth}\nshadow_secret_key_refs: {GITLAB_TOKEN: {per_repository: true, key: token}}\n",
+			wantError:         command.ErrNoRepositorySecret.Error(),
+		},
+		{
+			name: "shadow refuses the live command SCM reference", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}\n" +
+				"shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}\n",
+			wantError: "engine requests an SCM or Slack secret reference",
+		},
+		{
+			name: "shadow refuses the live sidecar SCM reference", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
+			wantError:         "sidecar \"session\": engine requests an SCM or Slack secret reference",
+		},
 		{name: "live uses the normal argv", configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "apply"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -1,1 +1,1 @@
-Shadow runs can use SCM secret references explicitly configured for the command engine and its sidecars, so they can read private repositories.
+Shadow command Jobs can read private repositories using read-only SCM credentials configured through shadow_secret_key_refs on the command engine or its sidecars. Shadow Jobs refuse SCM references from live command configuration.

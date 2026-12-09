@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,14 +32,26 @@ func (c Config) UsesRepositorySecrets() bool {
 	return false
 }
 
+// UsesShadowRepositorySecrets reports whether any shadow-only reference needs a repository mapping.
+func (c Config) UsesShadowRepositorySecrets() bool {
+	return hasRepositoryRef(c.ShadowSecretKeyRefs) || slices.ContainsFunc(c.Sidecars, func(sidecar engine.Sidecar) bool {
+		return hasRepositoryRef(sidecar.ShadowSecretKeyRefs)
+	})
+}
+
 // RepositorySecretFor returns the configured Secret name for the repository URL.
 func (c Config) RepositorySecretFor(repoURL string) (string, error) {
+	_, secret, err := c.ResolveRepositorySecret(repoURL)
+	return secret, err
+}
+
+// ResolveRepositorySecret returns the canonical repository URL and its configured Secret.
+func (c Config) ResolveRepositorySecret(repoURL string) (string, string, error) {
 	secrets, err := c.repositorySecretsByURL()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	_, secret, err := repositorySecretFor(repoURL, secrets)
-	return secret, err
+	return repositorySecretFor(repoURL, secrets)
 }
 
 func hasRepositoryRef(refs map[string]engine.SecretKeyRef) bool {
@@ -72,28 +85,35 @@ func (c Config) validateRepositorySecrets() error {
 	if _, err := c.repositorySecretsByURL(); err != nil {
 		return err
 	}
-	if err := c.validateSecretRefs(c.SecretKeyRefs); err != nil {
+	if err := c.validateContainerSecretRefs(c.SecretKeyRefs, c.ShadowSecretKeyRefs); err != nil {
 		return err
 	}
 	for _, sidecar := range c.Sidecars {
-		if err := c.validateSecretRefs(sidecar.SecretKeyRefs); err != nil {
+		if err := c.validateContainerSecretRefs(sidecar.SecretKeyRefs, sidecar.ShadowSecretKeyRefs); err != nil {
 			return fmt.Errorf("sidecar %q: %w", sidecar.Name, err)
 		}
 	}
 	return nil
 }
 
-func (c Config) validateSecretRefs(refs map[string]engine.SecretKeyRef) error {
+func (c Config) validateContainerSecretRefs(live, shadow map[string]engine.SecretKeyRef) error {
+	if err := c.validateSecretRefs("secret_key_refs", live); err != nil {
+		return err
+	}
+	return c.validateSecretRefs("shadow_secret_key_refs", shadow)
+}
+
+func (c Config) validateSecretRefs(field string, refs map[string]engine.SecretKeyRef) error {
 	for name, ref := range refs {
 		switch {
 		case ref.PerRepository && ref.SecretName != "":
-			return fmt.Errorf("secret_key_refs.%s must omit secret_name when per_repository is true", name)
+			return fmt.Errorf("%s.%s must omit secret_name when per_repository is true", field, name)
 		case ref.PerRepository && len(c.RepositorySecrets) == 0:
-			return fmt.Errorf("secret_key_refs.%s requires non-empty repository_secrets", name)
+			return fmt.Errorf("%s.%s requires non-empty repository_secrets", field, name)
 		case !ref.PerRepository && strings.TrimSpace(ref.SecretName) == "":
-			return fmt.Errorf("secret_key_refs.%s.secret_name is required", name)
+			return fmt.Errorf("%s.%s.secret_name is required", field, name)
 		case strings.TrimSpace(ref.Key) == "":
-			return fmt.Errorf("secret_key_refs.%s.key is required", name)
+			return fmt.Errorf("%s.%s.key is required", field, name)
 		}
 	}
 	return nil
@@ -111,7 +131,8 @@ func repositorySecretFor(rawURL string, secrets map[string]string) (string, stri
 	return canonical, secret, nil
 }
 
-func resolveSecretRefs(refs map[string]engine.SecretKeyRef, repositorySecret string) map[string]engine.SecretKeyRef {
+// ResolveSecretRefs copies references, binding per-repository entries to the selected Secret.
+func ResolveSecretRefs(refs map[string]engine.SecretKeyRef, repositorySecret string) map[string]engine.SecretKeyRef {
 	resolved := maps.Clone(refs)
 	for name, ref := range refs {
 		if ref.PerRepository {

@@ -461,7 +461,7 @@ func TestShadowDispatchChecksCredentialEnvironmentNames(t *testing.T) {
 	}
 }
 
-func TestShadowDispatchPassesConfiguredSCMRefs(t *testing.T) {
+func TestCommandDispatchUsesShadowOnlySCMRefs(t *testing.T) {
 	const (
 		envName = "GITLAB_TOKEN"
 		repoURL = "https://gitlab.example.com/team/repo"
@@ -470,9 +470,12 @@ func TestShadowDispatchPassesConfiguredSCMRefs(t *testing.T) {
 		name    string
 		ref     engine.SecretKeyRef
 		sidecar bool
+		shadow  bool
 	}{
-		{name: "command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}},
-		{name: "per-repository sidecar", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true},
+		{name: "shadow command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}, shadow: true},
+		{name: "shadow per-repository sidecar", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true, shadow: true},
+		{name: "live command", ref: engine.SecretKeyRef{SecretName: "repo-reader", Key: "token"}},
+		{name: "live per-repository sidecar", ref: engine.SecretKeyRef{PerRepository: true, Key: "token"}, sidecar: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			k8s := fake.NewSimpleClientset()
@@ -482,16 +485,23 @@ func TestShadowDispatchPassesConfiguredSCMRefs(t *testing.T) {
 			refs := map[string]engine.SecretKeyRef{envName: tt.ref}
 			if tt.sidecar {
 				cfg.RepositorySecrets = map[string]string{repoURL: "repo-reader"}
-				cfg.Sidecars = []engine.Sidecar{{Name: "reader", RunAsUser: 10001, SecretKeyRefs: refs}}
+				cfg.Sidecars = []engine.Sidecar{{Name: "reader", RunAsUser: 10001, ShadowSecretKeyRefs: refs}}
 			} else {
-				cfg.SecretKeyRefs = refs
+				cfg.ShadowSecretKeyRefs = refs
 			}
 			r := newShadowTestReconciler(newMockTicketing(nil), newShadowTestStore(t), k8s,
 				WithEngine(command.New(cfg)), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")))
+			defer r.stopEarly()
 			r.config.Engines.Default = command.Name
 			r.config.Engines.Command = &cfg
+			r.config.Shadow = tt.shadow
+			r.config.GuardRails.ApprovalGates = nil
+			taskRepo := repoURL + ".git"
+			if !tt.shadow {
+				taskRepo = "https://gitlab.example.com/team/unmapped"
+			}
 
-			require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: repoURL + ".git"}))
+			require.NoError(t, r.ProcessTicket(t.Context(), ticketing.Ticket{ID: "42", RepoURL: taskRepo}))
 			jobs, err := k8s.BatchV1().Jobs("test-ns").List(t.Context(), metav1.ListOptions{})
 			require.NoError(t, err)
 			require.Len(t, jobs.Items, 1)
@@ -500,8 +510,18 @@ func TestShadowDispatchPassesConfiguredSCMRefs(t *testing.T) {
 			if tt.sidecar {
 				require.Len(t, pod.InitContainers, 1)
 				container = pod.InitContainers[0]
+				assert.False(t, slices.ContainsFunc(pod.Containers[0].Env, func(env corev1.EnvVar) bool { return env.Name == envName }))
+				if tt.shadow {
+					assert.True(t, slices.ContainsFunc(pod.Containers[0].Env, func(env corev1.EnvVar) bool {
+						return env.Name == "OSMIA_REPO_URL" && env.Value == repoURL
+					}), "expected the canonical repository URL")
+				}
 			}
 			index := slices.IndexFunc(container.Env, func(env corev1.EnvVar) bool { return env.Name == envName })
+			if !tt.shadow {
+				assert.Equal(t, -1, index)
+				return
+			}
 			require.NotEqual(t, -1, index)
 			require.NotNil(t, container.Env[index].ValueFrom)
 			assert.Equal(t, &corev1.SecretKeySelector{
@@ -554,6 +574,8 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 		name, secret, configuredKey string
 		envName                     string
 		promptEngine                bool
+		shadowRef                   bool
+		emitLiveRef                 bool
 	}{
 		{name: "controller Secret", secret: "review-auth", configuredKey: "token"},
 		{name: "callback signing Secret", secret: "callback-auth", configuredKey: "token"},
@@ -563,11 +585,14 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 		{name: "unconfigured command model reference", secret: "tool-auth"},
 		{name: "prompt engine requests a non-model reference", secret: "tool-auth", envName: "REPO_CREDENTIAL", promptEngine: true},
 		{name: "unconfigured SCM reference", secret: "repo-reader", envName: "GITLAB_TOKEN"},
-		{name: "SCM reference with a different key", secret: "repo-reader", configuredKey: "other-key", envName: "GITLAB_TOKEN"},
+		{name: "live SCM reference with a different shadow key", secret: "repo-reader", configuredKey: "other-key", envName: "GITLAB_TOKEN", shadowRef: true, emitLiveRef: true},
 		{name: "configured plugin token reference", secret: "tool-auth", configuredKey: "token", envName: "OSMIA_PLUGIN_TOKEN_TEST"},
 		{name: "configured askpass reference", secret: "repo-reader", configuredKey: "token", envName: "GIT_ASKPASS"},
 		{name: "prompt engine requests an SCM reference", secret: "repo-reader", configuredKey: "token", envName: "GITLAB_TOKEN", promptEngine: true},
-		{name: "configured SCM reference to controller Secret", secret: "review-auth", configuredKey: "token", envName: "GITLAB_TOKEN"},
+		{name: "shadow Slack reference", secret: "tool-auth", configuredKey: "token", envName: "SLACK_BOT_TOKEN", shadowRef: true},
+		{name: "shadow plugin reference", secret: "tool-auth", configuredKey: "token", envName: "OSMIA_PLUGIN_TOKEN_TEST", shadowRef: true},
+		{name: "shadow askpass reference", secret: "repo-reader", configuredKey: "token", envName: "GIT_ASKPASS", shadowRef: true},
+		{name: "shadow SCM reference to controller Secret", secret: "review-auth", configuredKey: "token", envName: "GITLAB_TOKEN", shadowRef: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			k8s := fake.NewSimpleClientset()
@@ -581,8 +606,14 @@ func TestShadowDispatchRefusesUnauthorisedSecrets(t *testing.T) {
 			if tt.configuredKey != "" {
 				cfg.SecretKeyRefs = map[string]engine.SecretKeyRef{name: {SecretName: tt.secret, Key: tt.configuredKey}}
 			}
+			if tt.shadowRef {
+				cfg.ShadowSecretKeyRefs = cfg.SecretKeyRefs
+				cfg.SecretKeyRefs = nil
+			}
 			engineCfg := cfg
-			engineCfg.SecretKeyRefs = map[string]engine.SecretKeyRef{name: {SecretName: tt.secret, Key: "token"}}
+			if !tt.shadowRef || tt.emitLiveRef {
+				engineCfg.SecretKeyRefs = map[string]engine.SecretKeyRef{name: {SecretName: tt.secret, Key: "token"}}
+			}
 			var eng engine.ExecutionEngine = command.New(engineCfg)
 			if tt.promptEngine {
 				eng = &shadowCredentialEngine{

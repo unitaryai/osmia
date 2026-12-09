@@ -27,6 +27,7 @@ type Config struct {
 	ShadowCommand         []string                       `yaml:"shadow_command,omitempty"`
 	Env                   map[string]string              `yaml:"env,omitempty"`
 	SecretKeyRefs         map[string]engine.SecretKeyRef `yaml:"secret_key_refs,omitempty"`
+	ShadowSecretKeyRefs   map[string]engine.SecretKeyRef `yaml:"shadow_secret_key_refs,omitempty"`
 	RepositorySecrets     map[string]string              `yaml:"repository_secrets,omitempty"`
 	ResourceRequests      engine.Resources               `yaml:"resource_requests,omitempty"`
 	ResourceLimits        engine.Resources               `yaml:"resource_limits,omitempty"`
@@ -78,6 +79,9 @@ func (c Config) Validate() error {
 		}
 		if _, exists := c.SecretKeyRefs[name]; exists {
 			return fmt.Errorf("secret_key_refs.%s is reserved for the task", name)
+		}
+		if _, exists := c.ShadowSecretKeyRefs[name]; exists {
+			return fmt.Errorf("shadow_secret_key_refs.%s is reserved for the task", name)
 		}
 	}
 	if err := c.validateRepositorySecrets(); err != nil {
@@ -212,7 +216,8 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 	}
 	sidecars := slices.Clone(e.config.Sidecars)
 	for i := range sidecars {
-		sidecars[i].SecretKeyRefs = resolveSecretRefs(sidecars[i].SecretKeyRefs, repositorySecret)
+		sidecars[i].SecretKeyRefs = ResolveSecretRefs(sidecars[i].SecretKeyRefs, repositorySecret)
+		sidecars[i].ShadowSecretKeyRefs = nil
 	}
 
 	env := task.Environment()
@@ -230,7 +235,7 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Image:                 e.config.Image,
 		Command:               slices.Clone(e.config.Command),
 		Env:                   env,
-		SecretKeyRefs:         resolveSecretRefs(e.config.SecretKeyRefs, repositorySecret),
+		SecretKeyRefs:         ResolveSecretRefs(e.config.SecretKeyRefs, repositorySecret),
 		ResourceRequests:      e.config.ResourceRequests,
 		ResourceLimits:        e.config.ResourceLimits,
 		Volumes:               slices.Clone(e.config.Volumes),

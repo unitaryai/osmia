@@ -1567,6 +1567,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Request">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#context-repositories" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Context repositories
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1943,6 +1960,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Request">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#context-repositories" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Context repositories
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2111,6 +2145,36 @@ callbacks must be configured too. A minimal configuration:</p>
 <td>None</td>
 <td>Claude Code plugin profiles a review task may choose with an <code>osmia-plugins:&lt;profile&gt;</code> label. When empty, a task may not choose one and runs with the default plugins only.</td>
 </tr>
+<tr>
+<td><code>review_tasks.allowed_context_repos</code></td>
+<td>None</td>
+<td>Repositories a review task may ask to have mounted read-only as <a href="#context-repositories">context</a>, as patterns in the syntax of <code>guardrails.allowed_repos</code>. When empty, a task may not ask for any.</td>
+</tr>
+<tr>
+<td><code>review_tasks.context_repo_clone.image</code></td>
+<td>The agent's image</td>
+<td>Image of the init containers that fetch context repositories. It needs <code>/bin/sh</code> and git 2.30 or later. When unset, each attempt uses the image of the engine it runs on, so after a fallback to an engine whose image lacks them the attempt fails to start; set it to an image you know has them if review tasks may fall back.</td>
+</tr>
+<tr>
+<td><code>review_tasks.context_repo_clone.token_secret</code></td>
+<td>None</td>
+<td>Name of the Kubernetes Secret, in the agents' namespace, holding a token with read access to the context repositories. Only the init containers get it. When unset, context repositories are fetched without credentials.</td>
+</tr>
+<tr>
+<td><code>review_tasks.context_repo_clone.token_secret_key</code></td>
+<td><code>token</code></td>
+<td>Key within that Secret.</td>
+</tr>
+<tr>
+<td><code>review_tasks.context_repo_clone.token_host</code></td>
+<td>None</td>
+<td>The host, with its port if it has one, the token is for, such as <code>git.example.com</code>. Required with <code>token_secret</code>. Only context repositories on this host get the token, and git is configured to answer credential requests for this host only, so a repository elsewhere or a redirect to another host never receives it.</td>
+</tr>
+<tr>
+<td><code>review_tasks.context_repo_clone.username</code></td>
+<td><code>x-access-token</code></td>
+<td>User name sent with the token. GitHub and GitLab accept any user name with an access token; use <code>oauth2</code> for a GitLab OAuth token.</td>
+</tr>
 </tbody>
 </table>
 <p><code>guardrails.allowed_repos</code> must be set when review tasks are enabled: an
@@ -2142,9 +2206,16 @@ tasks.</p>
 <a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="w">  </span><span class="nt">"prompt"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Review the changes in this commit for security problems. Report each finding with its file and line."</span><span class="p">,</span>
 <a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="w">  </span><span class="nt">"engine"</span><span class="p">:</span><span class="w"> </span><span class="s2">"claude-code"</span><span class="p">,</span>
 <a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="w">  </span><span class="nt">"model"</span><span class="p">:</span><span class="w"> </span><span class="s2">"claude-sonnet-4-5"</span><span class="p">,</span>
-<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">  </span><span class="nt">"callback_url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://hooks.example.com/reviews"</span><span class="p">,</span>
-<a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="w">  </span><span class="nt">"labels"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"team:platform"</span><span class="p">]</span>
-<a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="p">}</span>
+<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">  </span><span class="nt">"context_repos"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="w">    </span><span class="p">{</span>
+<a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="w">      </span><span class="nt">"repo_url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://git.example.com/acme/shared-lib.git"</span><span class="p">,</span>
+<a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="w">      </span><span class="nt">"ref"</span><span class="p">:</span><span class="w"> </span><span class="s2">"main"</span><span class="p">,</span>
+<a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a><span class="w">      </span><span class="nt">"paths"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"api/schema.proto"</span><span class="p">,</span><span class="w"> </span><span class="s2">"docs"</span><span class="p">]</span>
+<a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="w">    </span><span class="p">}</span>
+<a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a><span class="w">  </span><span class="p">],</span>
+<a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a><span class="w">  </span><span class="nt">"callback_url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://hooks.example.com/reviews"</span><span class="p">,</span>
+<a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="w">  </span><span class="nt">"labels"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"team:platform"</span><span class="p">]</span>
+<a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="p">}</span>
 </code></pre></div>
 <table>
 <thead>
@@ -2200,9 +2271,9 @@ tasks.</p>
 </tr>
 <tr>
 <td><code>context_repos</code></td>
-<td>array</td>
+<td>array of objects</td>
 <td>No</td>
-<td>Reserved for additional repositories to give the agent as context. Not supported yet: it must be empty or omitted.</td>
+<td>At most 10 other repositories to mount read-only for the agent to read; see <a href="#context-repositories">Context repositories</a>.</td>
 </tr>
 <tr>
 <td><code>callback_url</code></td>
@@ -2227,6 +2298,82 @@ or a label of the form <code>osmia:secret:&lt;ENV_NAME&gt;=&lt;URI&gt;</code>, i
 configured. A review agent only reads code, and its output goes back to the
 submitter, so resolving secrets for it would let anyone holding the signing
 key read them.</p>
+<h3 id="context-repositories">Context repositories<a class="headerlink" href="#context-repositories" title="Permanent link">&para;</a></h3>
+<p>Each entry of <code>context_repos</code> names a repository, or parts of one, for the
+agent to read next to the one under review: a library it uses, or a service
+that uses it.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Required</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>repo_url</code></td>
+<td>string</td>
+<td>Yes</td>
+<td>The repository, as an <code>https</code> URL without credentials, query or fragment. It must match <code>review_tasks.allowed_context_repos</code>; <code>guardrails.allowed_repos</code> does not apply. Two entries may not resolve to the same mount directory (see below): <code>acme/lib</code>, <code>acme//lib</code>, <code>acme/./lib</code> and <code>acme/lib.git</code> all do. A <code>.git</code> segment other than a trailing one is refused.</td>
+</tr>
+<tr>
+<td><code>ref</code></td>
+<td>string</td>
+<td>No</td>
+<td>The branch, tag or full commit ID to read, at most 255 characters of letters, digits, <code>.</code>, <code>_</code>, <code>/</code> and <code>-</code>, starting with a letter or digit, that git accepts as a ref name: no empty component, no component starting with <code>.</code> or ending in <code>.lock</code>, no <code>..</code> and no trailing <code>.</code>. Defaults to the repository's default branch.</td>
+</tr>
+<tr>
+<td><code>paths</code></td>
+<td>array of strings</td>
+<td>Yes</td>
+<td>1 to 50 files or directories to check out, relative to the repository's root, each at most 256 characters of letters, digits, <code>.</code>, <code>_</code>, <code>-</code> and <code>/</code>, without <code>.</code> or <code>..</code> segments. Nothing outside them is checked out.</td>
+</tr>
+</tbody>
+</table>
+<p>Before the agent starts, one init container per repository does a shallow
+fetch of <code>ref</code>, checks out only <code>paths</code>, then deletes its <code>.git</code> directory.
+The fetch asks the server to leave out file contents until the checkout
+needs them, so a server that supports partial fetches sends only those of
+<code>paths</code>; one that does not sends them all, but nothing outside <code>paths</code> is
+checked out. The agent finds each repository, read-only, at
+<code>/context/&lt;host&gt;/&lt;path&gt;</code>, where <code>&lt;host&gt;/&lt;path&gt;</code> comes from <code>repo_url</code> without
+a trailing <code>.git</code>: <code>https://git.example.com/acme/shared-lib.git</code> is at
+<code>/context/git.example.com/acme/shared-lib</code>. The agent's environment variable
+<code>OSMIA_CONTEXT_REPOS_DIR</code> holds <code>/context</code>. The read-only instructions every
+engine gives the agent list each mounted repository, with its directory, ref
+and paths, so the prompt need only say why they are there.</p>
+<p>A repository may be mounted inside another's directory, for example
+<code>https://git.example.com/acme/lib/sub</code> inside <code>https://git.example.com/acme/lib</code>,
+only if the paths they check out do not overlap: <code>lib</code> with <code>paths: ["sub"]</code>
+and <code>lib/sub</code> with any paths is refused with <code>400</code>, since both would write
+below <code>/context/git.example.com/acme/lib/sub</code>.</p>
+<p>The token in <code>review_tasks.context_repo_clone.token_secret</code> is given only to
+the clone init containers of repositories on
+<code>review_tasks.context_repo_clone.token_host</code>, and git in them sends it to
+that host only; repositories on other hosts are fetched without credentials.
+The fetches do not follow HTTP redirects, so <code>repo_url</code> must be the
+repository's final, canonical URL: a renamed or moved repository whose old
+URL redirects fails to fetch rather than being followed.
+The agent's container gets no environment variable or volume carrying it. A Job in which any other container,
+including an init container or native sidecar, would get that Secret
+through <code>env</code> or <code>envFrom</code>, or which has a <code>secret</code> or <code>projected</code> volume
+holding it, is refused, so use a Secret of its own: not, for example, one an
+engine reads its own credentials from. The init containers run as a
+non-root user, with no privileges and a read-only root filesystem, each
+requesting 100m CPU and 128 MiB of memory, limited to 1 CPU and 512 MiB,
+and write to a scratch volume with a 1 GiB size limit. The kubelet evicts
+the pod once it sees the volume above that, so it is not a hard limit on
+what a clone writes. A repository or ref that cannot be fetched fails the
+init container, so the agent never starts and the attempt fails like any
+other; a path that does not exist at <code>ref</code> is simply absent.</p>
+<p>Context repositories need the Kubernetes job builder or the sandbox
+builder; on the local Docker backend a task that asks for them is refused
+with <code>400</code>. Every attempt checks them against the current
+<code>review_tasks.allowed_context_repos</code>, so a retry or fallback after the list
+changed, for example across a controller restart, fails the run rather than
+fetch a repository the list no longer names.</p>
 <hr />
 <h2 id="signing-a-request">Signing a request<a class="headerlink" href="#signing-a-request" title="Permanent link">&para;</a></h2>
 <p>Requests are signed exactly as Osmia signs its <a href="../callbacks/">callbacks</a>,
@@ -2308,7 +2455,7 @@ endpoint is reached, so their bodies are plain text.</p>
 <tr>
 <td><code>400 Bad Request</code></td>
 <td><code>{"error": "..."}</code></td>
-<td>The task can never be accepted as sent: a field is missing, malformed or unknown, <code>context_repos</code> is not empty, the prompt or labels request a secret, or the repository, engine, model, plugin profile, checkout ref or callback URL is not allowed. Do not retry it unchanged.</td>
+<td>The task can never be accepted as sent: a field is missing, malformed or unknown, the prompt or labels request a secret, or the repository, a context repository, the engine, model, plugin profile, checkout ref or callback URL is not allowed. Do not retry it unchanged.</td>
 </tr>
 <tr>
 <td><code>401 Unauthorized</code></td>
@@ -2411,6 +2558,12 @@ the key as you would the credentials that agent gets:</p>
   serves review tasks, and keep <code>guardrails.allowed_repos</code> as narrow as
   you can.</li>
 <li><strong>The model provider's API key</strong> for the engine the task runs on.</li>
+<li><strong>Read access to context repositories</strong> in
+  <code>review_tasks.allowed_context_repos</code>, through the context clone token for
+  those on <code>review_tasks.context_repo_clone.token_host</code>. The agent never
+  holds the token, and it is never sent to another host, but it can read what was fetched and put
+  it in its findings, so allow only repositories you would let any key
+  holder read.</li>
 <li><strong>Plugin profiles</strong> in <code>review_tasks.allowed_plugin_profiles</code> only. A
   profile can change the engine image, run an init script and mount plugin
   read tokens, so allow only profiles you would let any key holder use. The

@@ -397,13 +397,12 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 		ticketID := tr.TicketID
 		// A newer claim owns any subsequent status changes for this story.
 		if latest[ticketID] == tr {
-			reported, err := r.reportMissingJob(ctx, tr)
-			if err != nil {
+			if err := r.reportMissingJob(ctx, tr); err != nil {
 				r.logger.WarnContext(ctx, "will retry reporting missing job", "ticket_id", ticketID, "error", err)
 				r.recoverClaims.Store(true)
 				continue
 			}
-			if reported && tr.NotificationThreadRef != "" {
+			if tr.NotificationThreadRef != "" {
 				notifyCtx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 				updated := r.updateNotificationStatus(notifyCtx, tr.NotificationThreadRef, fmt.Sprintf("❌ *Osmia failed:* %s", ticketID))
 				cancel()
@@ -424,7 +423,7 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 	}
 }
 
-func (r *Reconciler) reportMissingJob(ctx context.Context, tr *taskrun.TaskRun) (bool, error) {
+func (r *Reconciler) reportMissingJob(ctx context.Context, tr *taskrun.TaskRun) error {
 	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 	defer cancel()
 	ticketID := tr.TicketID
@@ -439,15 +438,15 @@ func (r *Reconciler) reportMissingJob(ctx context.Context, tr *taskrun.TaskRun) 
 			// A handback can also get a 404 from an endpoint other than the story.
 			_, fetchErr := fetcher.FetchTicket(ctx, ticketID)
 			if !isPermanentTicketError(fetchErr) {
-				return false, err
+				return err
 			}
 		}
 	}
 	if isPermanentTicketError(err) {
 		r.logger.WarnContext(ctx, "could not hand back failed ticket", "ticket_id", ticketID, "error", err)
-		return false, nil
+		return nil
 	}
-	return err == nil, err
+	return err
 }
 
 func isPermanentTicketError(err error) bool {

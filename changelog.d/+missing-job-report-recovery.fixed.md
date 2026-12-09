@@ -1,1 +1,1 @@
-When recovering a missing Job, Osmia reuses its Shortcut failure comment when it can find it. Recovery finishes once the notification message is updated or Slack confirms the message is gone, so a deleted message does not block the failure callback.
+When recovering a missing Job, Osmia reuses its Shortcut failure comment when it can find it. Osmia updates the Slack notification even when Shortcut permanently rejects the handback. Recovery finishes once the notification message is updated or Slack confirms the message is gone.

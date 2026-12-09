@@ -1094,6 +1094,32 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 	}
 }
 
+func TestShortcutBackend_MarkRunFailed_HandsBackAfterLookupTimeout(t *testing.T) {
+	var writes []string
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		switch request := r.Method + " " + r.URL.Path; request {
+		case "GET /stories/7/comments":
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		case "PUT /stories/bulk", "POST /stories/7/comments":
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			writes = append(writes, request)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		default:
+			t.Fatalf("unexpected request %s", request)
+			return nil, nil
+		}
+	})}
+	backend := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL("http://shortcut.invalid"), WithHTTPClient(client))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	require.NoError(t, backend.MarkRunFailed(ctx, "7", "run", "job gone"))
+	assert.Equal(t, []string{"PUT /stories/bulk", "POST /stories/7/comments"}, writes)
+}
+
 func TestShortcutBackend_AddComment(t *testing.T) {
 	var receivedBody map[string]string
 

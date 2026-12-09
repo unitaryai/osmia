@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	defaultBaseURL = "https://api.app.shortcut.com/api/v3"
-	backendName    = "shortcut"
-	startComment   = "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
-	requestTimeout = 10 * time.Second
+	defaultBaseURL              = "https://api.app.shortcut.com/api/v3"
+	backendName                 = "shortcut"
+	startComment                = "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
+	requestTimeout              = 10 * time.Second
+	failureCommentLookupTimeout = 2 * time.Second
 )
 
 // Compile-time check that ShortcutBackend implements ticketing.Backend.
@@ -1102,7 +1103,14 @@ func (b *ShortcutBackend) markFailed(ctx context.Context, ticketID, reason, mark
 	}
 	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
 	if marker != "" {
-		exists, err := b.hasStoryComment(ctx, ticketID, marker)
+		// Leave at least half of the remaining deadline for the handback.
+		lookupTimeout := failureCommentLookupTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			lookupTimeout = min(lookupTimeout, time.Until(deadline)/2)
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
+		exists, err := b.hasStoryComment(lookupCtx, ticketID, marker)
+		cancel()
 		if exists {
 			return nil
 		}

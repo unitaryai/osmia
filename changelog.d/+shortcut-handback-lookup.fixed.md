@@ -1,1 +1,1 @@
-Osmia still hands a failed story back in Shortcut when comment deduplication lookups fail.
+Osmia reserves time to hand a failed story back in Shortcut when the comment deduplication lookup fails or times out.

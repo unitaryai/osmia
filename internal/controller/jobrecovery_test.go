@@ -1984,6 +1984,49 @@ func TestMissingJobReportHandsBackStoryWhenCommentLookupIsForbidden(t *testing.T
 	}
 }
 
+func TestMissingJobReportRetriesNotificationWhenStoryIsDeleted(t *testing.T) {
+	ctx := t.Context()
+	receiver := newCallbackReceiver(t, http.StatusNoContent)
+	store := taskrun.NewMemoryStore()
+	run := endedCallbackRun("missing-job", receiver.url(), taskrun.StateFailed)
+	run.TicketID, run.NotificationThreadRef = "42", "thread-ref"
+	run.PendingMissingJobReport = true
+	require.NoError(t, store.Save(ctx, run))
+	transport := jobCreateTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.Method + " " + req.URL.Path {
+		case "GET /stories/42/comments", "PUT /stories/bulk", "GET /stories/42":
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+		default:
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		}
+	})
+	backend := shortcut.NewShortcutBackend("test-token", 0, testLogger(), shortcut.WithBaseURL("http://shortcut.invalid"),
+		shortcut.WithHTTPClient(&http.Client{Transport: transport}))
+	notifier := &missingJobNotifier{err: errors.New("notification unavailable")}
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store), WithTicketing(backend), WithNotifier(notifier),
+		WithK8sClient(fake.NewSimpleClientset()), WithCallbackHandler(testCallbackHandler(callbackSecret)))
+
+	require.True(t, r.restoreRunningJobs(ctx))
+	r.runCallbacks(ctx)
+	r.waitForCallbacks()
+	saved, err := store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.True(t, saved.PendingMissingJobReport)
+	assert.Len(t, receiver.received(), 0)
+
+	notifier.err = nil
+	require.True(t, r.restoreRunningJobs(ctx))
+	r.runCallbacks(ctx)
+	r.waitForCallbacks()
+	saved, err = store.Get(ctx, run.ID)
+	require.NoError(t, err)
+	assert.False(t, saved.PendingMissingJobReport)
+	assert.Equal(t, []string{"❌ *Osmia failed:* 42"}, notifier.updates)
+	require.Len(t, receiver.received(), 1)
+	assert.Equal(t, callback.StatusFailed, receiver.onlyCallback().payload.Status)
+}
+
 func TestMissingJobReportDeliversCallbackWhenSlackMessageIsGone(t *testing.T) {
 	ctx := t.Context()
 	receiver := newCallbackReceiver(t, http.StatusNoContent)

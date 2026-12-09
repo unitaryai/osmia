@@ -171,6 +171,9 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 		// Kubernetes would otherwise mount the same service account token into every container.
 		job.Spec.Template.Spec.AutomountServiceAccountToken = ptrBool(false)
 	}
+	if err := AddContextRepos(&job.Spec.Template.Spec, spec); err != nil {
+		return nil, err
+	}
 
 	return job, nil
 }

@@ -159,6 +159,9 @@ type Task struct {
 	// CallbackURL, when non-empty, is where the controller posts the run's
 	// result once the run has ended. Engines do not use it.
 	CallbackURL string `json:"callback_url,omitempty"`
+	// ContextRepos are repositories mounted read-only for the agent to
+	// read. Engines do not use them; the controller adds them to the spec.
+	ContextRepos []ContextRepo `json:"context_repos,omitempty"`
 }
 
 // Environment returns the task identifiers and repository passed to the pod.
@@ -266,6 +269,9 @@ type ExecutionSpec struct {
 	Volumes               []VolumeMount           `json:"volumes"`
 	Sidecars              []Sidecar               `json:"sidecars,omitempty"`
 	ActiveDeadlineSeconds int                     `json:"active_deadline_seconds"`
+	// ContextRepos, when set, are repositories fetched before the agent
+	// starts and mounted read-only in its container.
+	ContextRepos *ContextRepoMounts `json:"context_repos,omitempty"`
 }
 
 // SessionStore manages persistent storage for agent session state between pod

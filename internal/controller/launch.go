@@ -116,7 +116,7 @@ func (r *Reconciler) saveTaskRunOrLog(ctx context.Context, tr *taskrun.TaskRun) 
 
 func (r *Reconciler) buildLaunchExecutionSpec(spec launchSpec) (*engine.ExecutionSpec, error) {
 	if !spec.TaskRun.Shadow || spec.EngineName != command.Name {
-		return spec.Engine.BuildExecutionSpec(spec.Task, spec.EngineConfig)
+		return r.buildExecutionSpec(spec.Engine, spec.Task, spec.EngineConfig)
 	}
 	cfg := r.config.Engines.Command
 	if cfg == nil || len(cfg.ShadowCommand) == 0 {
@@ -126,7 +126,7 @@ func (r *Reconciler) buildLaunchExecutionSpec(spec launchSpec) (*engine.Executio
 	// The engine only accepts live tasks so the controller must authorise shadow argv.
 	task := spec.Task
 	task.Shadow = false
-	execSpec, err := spec.Engine.BuildExecutionSpec(task, spec.EngineConfig)
+	execSpec, err := r.buildExecutionSpec(spec.Engine, task, spec.EngineConfig)
 	if err != nil {
 		return nil, err
 	}

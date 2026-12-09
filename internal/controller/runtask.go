@@ -19,13 +19,15 @@ func recordTaskOnRun(tr *taskrun.TaskRun, task engine.Task) {
 	tr.TicketLabels = slices.Clone(task.Labels)
 	tr.ExecutionMode = task.ExecutionMode
 	tr.CheckoutRef = task.CheckoutRef
+	tr.ContextRepos = slices.Clone(task.ContextRepos)
 	if !tr.Shadow {
 		tr.CallbackURL = task.CallbackURL
 	}
 }
 
 // taskForRun rebuilds a task using stored execution settings and current ticket
-// details. The stored repository pins command credentials across attempts.
+// details. The stored repository pins command credentials across attempts, and
+// the stored context repositories keep every attempt reading the same ones.
 // Callers must not hold r.mu.
 func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 	r.mu.RLock()
@@ -43,6 +45,7 @@ func (r *Reconciler) taskForRun(tr *taskrun.TaskRun) engine.Task {
 		BranchPrefix:  r.branchPrefix(),
 		ExecutionMode: tr.ExecutionMode,
 		CheckoutRef:   tr.CheckoutRef,
+		ContextRepos:  slices.Clone(tr.ContextRepos),
 		Shadow:        tr.Shadow,
 	}
 	if !task.Shadow {

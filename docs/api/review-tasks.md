@@ -54,6 +54,12 @@ review_tasks:
 | `review_tasks.default_engine` | First allowed engine | Engine used when a task names none. Must be in `allowed_engines`. |
 | `review_tasks.allowed_models` | None | Models a review task may ask for. When empty, a task may not choose a model. |
 | `review_tasks.allowed_plugin_profiles` | None | Claude Code plugin profiles a review task may choose with an `osmia-plugins:<profile>` label. When empty, a task may not choose one and runs with the default plugins only. |
+| `review_tasks.allowed_context_repos` | None | Repositories a review task may ask to have mounted read-only as [context](#context-repositories), as patterns in the syntax of `guardrails.allowed_repos`. When empty, a task may not ask for any. |
+| `review_tasks.context_repo_clone.image` | The agent's image | Image of the init containers that fetch context repositories. It needs `/bin/sh` and git 2.30 or later. When unset, each attempt uses the image of the engine it runs on, so after a fallback to an engine whose image lacks them the attempt fails to start; set it to an image you know has them if review tasks may fall back. |
+| `review_tasks.context_repo_clone.token_secret` | None | Name of the Kubernetes Secret, in the agents' namespace, holding a token with read access to the context repositories. Only the init containers get it. When unset, context repositories are fetched without credentials. |
+| `review_tasks.context_repo_clone.token_secret_key` | `token` | Key within that Secret. |
+| `review_tasks.context_repo_clone.token_host` | None | The host, with its port if it has one, the token is for, such as `git.example.com`. Required with `token_secret`. Only context repositories on this host get the token, and git is configured to answer credential requests for this host only, so a repository elsewhere or a redirect to another host never receives it. |
+| `review_tasks.context_repo_clone.username` | `x-access-token` | User name sent with the token. GitHub and GitLab accept any user name with an access token; use `oauth2` for a GitLab OAuth token. |
 
 `guardrails.allowed_repos` must be set when review tasks are enabled: an
 empty list allows every repository, and a review run can reach every
@@ -94,6 +100,13 @@ X-Osmia-Signature: sha256=<hex digest>
   "prompt": "Review the changes in this commit for security problems. Report each finding with its file and line.",
   "engine": "claude-code",
   "model": "claude-sonnet-4-5",
+  "context_repos": [
+    {
+      "repo_url": "https://git.example.com/acme/shared-lib.git",
+      "ref": "main",
+      "paths": ["api/schema.proto", "docs"]
+    }
+  ],
   "callback_url": "https://hooks.example.com/reviews",
   "labels": ["team:platform"]
 }
@@ -108,7 +121,7 @@ X-Osmia-Signature: sha256=<hex digest>
 | `prompt` | string | Yes | The review instructions, at most 64 KiB. They become the task's description. |
 | `engine` | string | No | The engine to run. Must be in `review_tasks.allowed_engines` and registered with the controller. Defaults to `review_tasks.default_engine`. |
 | `model` | string | No | The model to run, for this task only. Must be in `review_tasks.allowed_models`, and the engine must support choosing a model (currently `claude-code`). Defaults to the engine's own. |
-| `context_repos` | array | No | Reserved for additional repositories to give the agent as context. Not supported yet: it must be empty or omitted. |
+| `context_repos` | array of objects | No | At most 10 other repositories to mount read-only for the agent to read; see [Context repositories](#context-repositories). |
 | `callback_url` | string | Yes | Where the result is sent when the run ends. It must be allowed by the [callbacks policy](callbacks.md#restricting-where-callbacks-go), or the task is refused. |
 | `labels` | array of strings | No | At most 20 labels, each at most 100 characters of letters, digits, `.`, `_`, `:`, `/`, `=` and `-`. They are given to the engine as a ticket's labels would be. A label `osmia-plugins:<profile>` chooses a Claude Code plugin profile, and is refused unless the profile is in `review_tasks.allowed_plugin_profiles`. |
 
@@ -122,6 +135,64 @@ or a label of the form `osmia:secret:<ENV_NAME>=<URI>`, is refused with
 configured. A review agent only reads code, and its output goes back to the
 submitter, so resolving secrets for it would let anyone holding the signing
 key read them.
+
+### Context repositories
+
+Each entry of `context_repos` names a repository, or parts of one, for the
+agent to read next to the one under review: a library it uses, or a service
+that uses it.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `repo_url` | string | Yes | The repository, as an `https` URL without credentials, query or fragment. It must match `review_tasks.allowed_context_repos`; `guardrails.allowed_repos` does not apply. Two entries may not resolve to the same mount directory (see below): `acme/lib`, `acme//lib`, `acme/./lib` and `acme/lib.git` all do. A `.git` segment other than a trailing one is refused. |
+| `ref` | string | No | The branch, tag or full commit ID to read, at most 255 characters of letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit, that git accepts as a ref name: no empty component, no component starting with `.` or ending in `.lock`, no `..` and no trailing `.`. Defaults to the repository's default branch. |
+| `paths` | array of strings | Yes | 1 to 50 files or directories to check out, relative to the repository's root, each at most 256 characters of letters, digits, `.`, `_`, `-` and `/`, without `.` or `..` segments. Nothing outside them is checked out. |
+
+Before the agent starts, one init container per repository does a shallow
+fetch of `ref`, checks out only `paths`, then deletes its `.git` directory.
+The fetch asks the server to leave out file contents until the checkout
+needs them, so a server that supports partial fetches sends only those of
+`paths`; one that does not sends them all, but nothing outside `paths` is
+checked out. The agent finds each repository, read-only, at
+`/context/<host>/<path>`, where `<host>/<path>` comes from `repo_url` without
+a trailing `.git`: `https://git.example.com/acme/shared-lib.git` is at
+`/context/git.example.com/acme/shared-lib`. The agent's environment variable
+`OSMIA_CONTEXT_REPOS_DIR` holds `/context`. The read-only instructions every
+engine gives the agent list each mounted repository, with its directory, ref
+and paths, so the prompt need only say why they are there.
+
+A repository may be mounted inside another's directory, for example
+`https://git.example.com/acme/lib/sub` inside `https://git.example.com/acme/lib`,
+only if the paths they check out do not overlap: `lib` with `paths: ["sub"]`
+and `lib/sub` with any paths is refused with `400`, since both would write
+below `/context/git.example.com/acme/lib/sub`.
+
+The token in `review_tasks.context_repo_clone.token_secret` is given only to
+the clone init containers of repositories on
+`review_tasks.context_repo_clone.token_host`, and git in them sends it to
+that host only; repositories on other hosts are fetched without credentials.
+The fetches do not follow HTTP redirects, so `repo_url` must be the
+repository's final, canonical URL: a renamed or moved repository whose old
+URL redirects fails to fetch rather than being followed.
+The agent's container gets no environment variable or volume carrying it. A Job in which any other container,
+including an init container or native sidecar, would get that Secret
+through `env` or `envFrom`, or which has a `secret` or `projected` volume
+holding it, is refused, so use a Secret of its own: not, for example, one an
+engine reads its own credentials from. The init containers run as a
+non-root user, with no privileges and a read-only root filesystem, each
+requesting 100m CPU and 128 MiB of memory, limited to 1 CPU and 512 MiB,
+and write to a scratch volume with a 1 GiB size limit. The kubelet evicts
+the pod once it sees the volume above that, so it is not a hard limit on
+what a clone writes. A repository or ref that cannot be fetched fails the
+init container, so the agent never starts and the attempt fails like any
+other; a path that does not exist at `ref` is simply absent.
+
+Context repositories need the Kubernetes job builder or the sandbox
+builder; on the local Docker backend a task that asks for them is refused
+with `400`. Every attempt checks them against the current
+`review_tasks.allowed_context_repos`, so a retry or fallback after the list
+changed, for example across a controller restart, fails the run rather than
+fetch a repository the list no longer names.
 
 ---
 
@@ -205,7 +276,7 @@ endpoint is reached, so their bodies are plain text.
 |---|---|---|
 | `202 Accepted` | `{"task_run_id": "...", "status": "accepted"}` | A run was started. Its result will be sent to the callback URL. |
 | `200 OK` | `{"task_run_id": "...", "status": "duplicate"}` | A run for the same `request_id` is still in progress; no new run was started. `task_run_id` is that run. |
-| `400 Bad Request` | `{"error": "..."}` | The task can never be accepted as sent: a field is missing, malformed or unknown, `context_repos` is not empty, the prompt or labels request a secret, or the repository, engine, model, plugin profile, checkout ref or callback URL is not allowed. Do not retry it unchanged. |
+| `400 Bad Request` | `{"error": "..."}` | The task can never be accepted as sent: a field is missing, malformed or unknown, the prompt or labels request a secret, or the repository, a context repository, the engine, model, plugin profile, checkout ref or callback URL is not allowed. Do not retry it unchanged. |
 | `401 Unauthorized` | `{"error": "..."}` | A signature or timestamp header is missing or malformed, the timestamp is outside the replay window, or the signature does not match. |
 | `404 Not Found` | Plain text | Review tasks are not enabled. |
 | `405 Method Not Allowed` | Plain text | The request used a method other than `POST`. |
@@ -286,6 +357,12 @@ the key as you would the credentials that agent gets:
   serves review tasks, and keep `guardrails.allowed_repos` as narrow as
   you can.
 - **The model provider's API key** for the engine the task runs on.
+- **Read access to context repositories** in
+  `review_tasks.allowed_context_repos`, through the context clone token for
+  those on `review_tasks.context_repo_clone.token_host`. The agent never
+  holds the token, and it is never sent to another host, but it can read what was fetched and put
+  it in its findings, so allow only repositories you would let any key
+  holder read.
 - **Plugin profiles** in `review_tasks.allowed_plugin_profiles` only. A
   profile can change the engine image, run an init script and mount plugin
   read tokens, so allow only profiles you would let any key holder use. The

@@ -1920,7 +1920,7 @@ func (r *Reconciler) launchFallbackJob(ctx context.Context, tr *taskrun.TaskRun,
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		if r.failRepositorySecretLaunch(ctx, tr, err) {
 			return
@@ -2181,7 +2181,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	tr.NotificationThreadRef = threadRef
 	injectThreadRef(&engineCfg, threadRef)
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		r.failRepositorySecretLaunch(ctx, tr, err)
 		return fmt.Errorf("building execution spec: %w", err)
@@ -2582,7 +2582,7 @@ func (r *Reconciler) launchContinuationJob(ctx context.Context, tr *taskrun.Task
 	engineCfg := r.baseEngineConfig(ctx, tr.CurrentEngine)
 	r.applyRunSettings(&engineCfg, tr, tr.CurrentEngine)
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		if r.failRepositorySecretLaunch(ctx, tr, err) {
 			return
@@ -3415,7 +3415,7 @@ func (r *Reconciler) launchRetryJob(ctx context.Context, tr *taskrun.TaskRun, pr
 	// Reuse the existing notification thread.
 	injectThreadRef(&engineCfg, tr.NotificationThreadRef)
 
-	spec, err := eng.BuildExecutionSpec(task, engineCfg)
+	spec, err := r.buildExecutionSpec(eng, task, engineCfg)
 	if err != nil {
 		if r.failRepositorySecretLaunch(ctx, tr, err) {
 			return

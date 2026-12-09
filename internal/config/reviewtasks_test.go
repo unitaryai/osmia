@@ -96,6 +96,65 @@ func TestValidate_ReviewTasks(t *testing.T) {
 			change:  func(c *Config) { c.ReviewTasks.DefaultEngine = "aider" },
 			wantErr: `review_tasks.default_engine "aider" is not in review_tasks.allowed_engines`,
 		},
+		{name: "allowed context repositories", change: func(c *Config) {
+			c.ReviewTasks.AllowedContextRepos = []string{"https://git.example.com/acme/*"}
+			c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenSecretKey: "pat", TokenHost: "git.example.com"}
+		}},
+		{name: "context clone token host with a port", change: func(c *Config) {
+			c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "git.example.com:8443"}
+		}},
+		{
+			name: "context clone token without a host",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host is required when review_tasks.context_repo_clone.token_secret is set",
+		},
+		{
+			name: "context clone token host without a token",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenHost: "git.example.com"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host is set but review_tasks.context_repo_clone.token_secret is not",
+		},
+		{
+			name:    "blank allowed context repository",
+			change:  func(c *Config) { c.ReviewTasks.AllowedContextRepos = []string{""} },
+			wantErr: "review_tasks.allowed_context_repos[0] must be a non-empty name",
+		},
+		{
+			name: "context clone token key without a secret",
+			change: func(c *Config) {
+				c.ReviewTasks = ReviewTasksConfig{ContextRepoClone: ContextRepoCloneConfig{TokenSecretKey: "pat"}}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_secret_key is set but review_tasks.context_repo_clone.token_secret is not",
+		},
+		{
+			name: "context clone token host with a scheme",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "https://git.example.com"}
+			},
+			wantErr: `review_tasks.context_repo_clone.token_host must be a host name, optionally with a port, got "https://git.example.com"`,
+		},
+		{
+			name: "context clone token host with a path",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "git.example.com/acme"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host must be a host name",
+		},
+		{
+			name: "context clone token host with a wildcard",
+			change: func(c *Config) {
+				c.ReviewTasks.ContextRepoClone = ContextRepoCloneConfig{TokenSecret: "context-clone", TokenHost: "*.example.com"}
+			},
+			wantErr: "review_tasks.context_repo_clone.token_host must be a host name",
+		},
+		{
+			name:    "padded context clone username",
+			change:  func(c *Config) { c.ReviewTasks.ContextRepoClone.Username = " bot" },
+			wantErr: "review_tasks.context_repo_clone.username must not have surrounding whitespace",
+		},
 		{
 			name:    "padded allowed model",
 			change:  func(c *Config) { c.ReviewTasks.AllowedModels = []string{"example-model "} },
@@ -196,6 +255,19 @@ func TestReviewTasksConfigDefaults(t *testing.T) {
 	assert.Equal(t, 60, cfg.EffectiveReplayWindowSeconds())
 }
 
+func TestContextRepoCloneConfigDefaults(t *testing.T) {
+	cfg := ContextRepoCloneConfig{}
+
+	assert.Equal(t, DefaultContextRepoCloneTokenSecretKey, cfg.EffectiveTokenSecretKey())
+	assert.Equal(t, DefaultContextRepoCloneUsername, cfg.EffectiveUsername())
+
+	cfg.TokenSecretKey = "pat"
+	cfg.Username = "oauth2"
+
+	assert.Equal(t, "pat", cfg.EffectiveTokenSecretKey())
+	assert.Equal(t, "oauth2", cfg.EffectiveUsername())
+}
+
 func TestLoad_ReviewTasks(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "osmia-config.yaml")
 	require.NoError(t, os.WriteFile(tmp, []byte(`
@@ -215,6 +287,13 @@ review_tasks:
   default_engine: claude-code
   allowed_models: [example-model]
   allowed_plugin_profiles: [review]
+  allowed_context_repos: ["https://git.example.com/acme/lib"]
+  context_repo_clone:
+    image: git.example.com/tools/git:1
+    token_secret: context-clone
+    token_secret_key: pat
+    token_host: git.example.com
+    username: oauth2
 `), 0o600))
 
 	got, err := Load(tmp)
@@ -229,5 +308,13 @@ review_tasks:
 		DefaultEngine:         "claude-code",
 		AllowedModels:         []string{"example-model"},
 		AllowedPluginProfiles: []string{"review"},
+		AllowedContextRepos:   []string{"https://git.example.com/acme/lib"},
+		ContextRepoClone: ContextRepoCloneConfig{
+			Image:          "git.example.com/tools/git:1",
+			TokenSecret:    "context-clone",
+			TokenSecretKey: "pat",
+			TokenHost:      "git.example.com",
+			Username:       "oauth2",
+		},
 	}, got.ReviewTasks)
 }

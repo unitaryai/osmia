@@ -81,9 +81,6 @@ func TestParseReviewTaskRequestRejectsInvalidTask(t *testing.T) {
 		{name: "title with a newline", change: func(f map[string]any) { f["title"] = "a\nb" }, wantErr: "title must not contain control characters"},
 		{name: "engine with whitespace", change: func(f map[string]any) { f["engine"] = "claude code" }, wantErr: "engine must be"},
 		{name: "model too long", change: func(f map[string]any) { f["model"] = strings.Repeat("m", 129) }, wantErr: "model must be"},
-		{name: "context repositories", change: func(f map[string]any) {
-			f["context_repos"] = []any{map[string]any{"repo_url": "https://git.example.com/acme/lib.git"}}
-		}, wantErr: "context_repos is not supported yet"},
 		{name: "missing callback_url", change: func(f map[string]any) { delete(f, "callback_url") }, wantErr: "callback_url is required"},
 		{name: "too many labels", change: func(f map[string]any) { f["labels"] = make([]string, 21) }, wantErr: "labels must hold at most 20 entries"},
 		{name: "empty label", change: func(f map[string]any) { f["labels"] = []string{""} }, wantErr: "labels[0] must be"},

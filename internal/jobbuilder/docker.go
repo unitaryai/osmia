@@ -33,6 +33,14 @@ func NewDockerBuilder(namespace string) *DockerBuilder {
 	return &DockerBuilder{namespace: namespace}
 }
 
+// SupportsContextRepos reports that Docker jobs cannot mount context
+// repositories: a local runner starts only the agent container, so the init
+// containers that fetch them would never run. The controller uses it to
+// refuse a review task that asks for them before creating its run.
+func (b *DockerBuilder) SupportsContextRepos() bool {
+	return false
+}
+
 // Build translates an ExecutionSpec into a Kubernetes batch/v1.Job annotated
 // with the local Docker execution backend. Security contexts, volumes, and
 // resource requirements are preserved to maintain parity with production jobs.
@@ -45,6 +53,11 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 	}
 	if len(spec.Command) == 0 {
 		return nil, fmt.Errorf("execution spec missing required command")
+	}
+	if spec.ContextRepos != nil && len(spec.ContextRepos.Repos) > 0 {
+		// A local runner starts only the agent container, so the init
+		// containers that fetch context repositories would never run.
+		return nil, fmt.Errorf("context repositories are not supported by the local Docker backend")
 	}
 
 	envVars := buildEnvVars(spec.Env)

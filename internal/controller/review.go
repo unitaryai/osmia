@@ -51,9 +51,10 @@ var _ webhook.ReviewTaskHandler = (*Reconciler)(nil)
 // The task is refused, wrapping webhook.ErrReviewTaskInvalid, when its
 // engine is not registered or not allowed, its model is not allowed or the
 // engine cannot choose one, its repository is outside
-// guardrails.allowed_repos, its checkout ref is not a plain git ref, or its
-// callback URL is not allowed by the callbacks policy, which would leave
-// the result undeliverable. It is refused, wrapping
+// guardrails.allowed_repos, a context repository is outside
+// review_tasks.allowed_context_repos, its checkout ref is not a plain git
+// ref, or its callback URL is not allowed by the callbacks policy, which
+// would leave the result undeliverable. It is refused, wrapping
 // webhook.ErrReviewTaskAtCapacity, when the controller is already running
 // as many jobs as it may. Submissions are serialised, so two requests can
 // neither both pass the capacity check nor both start a run for the same
@@ -173,12 +174,16 @@ func (r *Reconciler) checkReviewModel(engineName string, eng engine.ExecutionEng
 }
 
 // checkReviewTask applies the checks that need the controller's
-// configuration to a review task's repository, ref and callback URL.
+// configuration to a review task's repository, ref, context repositories
+// and callback URL.
 func (r *Reconciler) checkReviewTask(task engine.Task) error {
 	if err := checkReviewTaskRequestsNoSecrets(task); err != nil {
 		return err
 	}
 	if err := r.checkReviewTaskPluginProfiles(task.Labels); err != nil {
+		return err
+	}
+	if err := r.checkReviewContextRepos(task.ContextRepos); err != nil {
 		return err
 	}
 	if err := r.validateGuardRails(ticketing.Ticket{RepoURL: task.RepoURL}); err != nil {
@@ -247,6 +252,7 @@ func reviewTask(req webhook.ReviewTaskRequest) engine.Task {
 		ExecutionMode: engine.ModeReadOnly,
 		CheckoutRef:   req.CheckoutRef,
 		CallbackURL:   req.CallbackURL,
+		ContextRepos:  reviewContextRepos(req.ContextRepos),
 	}
 }
 

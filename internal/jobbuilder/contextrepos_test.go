@@ -702,12 +702,19 @@ func isolateGitConfig(t *testing.T) {
 // shell fails that test with its output instead of hanging the package.
 const gitTestTimeout = 30 * time.Second
 
+// gitTestWaitDelay bounds how long a killed command's output pipes are
+// waited on, since a git process the shell started can outlive the shell
+// and keep them open.
+const gitTestWaitDelay = 5 * time.Second
+
 // gitTestCommand returns a command that is killed after gitTestTimeout.
 func gitTestCommand(t *testing.T, name string, args ...string) *exec.Cmd {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), gitTestTimeout)
 	t.Cleanup(cancel)
-	return exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = gitTestWaitDelay
+	return cmd
 }
 
 func writeFile(t *testing.T, path, content string) {

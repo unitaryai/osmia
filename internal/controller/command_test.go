@@ -67,14 +67,26 @@ func TestCommandJobDispatch(t *testing.T) {
 		},
 		{
 			name: "shadow refuses the live command SCM reference", shadow: true, configuredShadow: "shadow_command: [tool, check]",
-			repositorySecrets: "secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}\n" +
-				"shadow_secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}\n",
-			wantError: "engine requests an SCM or Slack secret reference",
+			repositorySecrets: "secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}\n",
+			wantError:         "engine requests an SCM or Slack secret reference",
 		},
 		{
 			name: "shadow refuses the live sidecar SCM reference", shadow: true, configuredShadow: "shadow_command: [tool, check]",
 			repositorySecrets: "sidecars: [{name: session, run_as_user: 10001, secret_key_refs: {GITLAB_TOKEN: {secret_name: tool-auth, key: token}}}]\n",
 			wantError:         "sidecar \"session\": engine requests an SCM or Slack secret reference",
+		},
+		{
+			name: "shadow refuses duplicate command ref names", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "secret_key_refs: {REPO_TOKEN: {secret_name: repo-writer, key: token}}\n" +
+				"shadow_secret_key_refs: {REPO_TOKEN: {secret_name: repo-reader, key: token}}\n",
+			wantError: "environment variable \"REPO_TOKEN\" is configured in both secret_key_refs and shadow_secret_key_refs",
+		},
+		{
+			name: "shadow refuses duplicate sidecar ref names", shadow: true, configuredShadow: "shadow_command: [tool, check]",
+			repositorySecrets: "sidecars:\n  - name: session\n    run_as_user: 10001\n" +
+				"    secret_key_refs: {REPO_TOKEN: {secret_name: repo-writer, key: token}}\n" +
+				"    shadow_secret_key_refs: {REPO_TOKEN: {secret_name: repo-reader, key: token}}\n",
+			wantError: "sidecar \"session\": environment variable \"REPO_TOKEN\" is configured in both secret_key_refs and shadow_secret_key_refs",
 		},
 		{name: "live uses the normal argv", configuredShadow: "shadow_command: [tool, check]", wantArgv: []string{"tool", "apply"}},
 	} {

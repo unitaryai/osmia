@@ -52,7 +52,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 			return fmt.Errorf("shadow commands require configured secret key references")
 		}
 	}
-	if err := validateShadowContainerCredentials(spec.Env, spec.SecretKeyRefs, controllerSecrets, command.ResolveSecretRefs(commandRefs, repositorySecret), isCommand); err != nil {
+	if err := validateShadowContainerCredentials(spec.Env, spec.SecretKeyRefs, controllerSecrets, command.ResolveSecretRefs(commandRefs, repositorySecret), shadowRefs, isCommand); err != nil {
 		return err
 	}
 	if err := addShadowCommandRefs(&spec.SecretKeyRefs, shadowRefs, controllerSecrets, repositorySecret); err != nil {
@@ -70,7 +70,7 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 			refs = configured[index].SecretKeyRefs
 			shadowRefs = configured[index].ShadowSecretKeyRefs
 		}
-		if err := validateShadowContainerCredentials(sidecar.Env, sidecar.SecretKeyRefs, controllerSecrets, command.ResolveSecretRefs(refs, repositorySecret), isCommand); err != nil {
+		if err := validateShadowContainerCredentials(sidecar.Env, sidecar.SecretKeyRefs, controllerSecrets, command.ResolveSecretRefs(refs, repositorySecret), shadowRefs, isCommand); err != nil {
 			return fmt.Errorf("sidecar %q: %w", sidecar.Name, err)
 		}
 		if err := addShadowCommandRefs(&sidecar.SecretKeyRefs, shadowRefs, controllerSecrets, repositorySecret); err != nil {
@@ -92,7 +92,12 @@ func (r *Reconciler) restrictShadowCredentials(task engine.Task, engineName stri
 	return nil
 }
 
-func validateShadowContainerCredentials(env map[string]string, refs map[string]engine.SecretKeyRef, controllerSecrets map[string]struct{}, commandRefs map[string]engine.SecretKeyRef, isCommand bool) error {
+func validateShadowContainerCredentials(env map[string]string, refs map[string]engine.SecretKeyRef, controllerSecrets map[string]struct{}, commandRefs, shadowRefs map[string]engine.SecretKeyRef, isCommand bool) error {
+	for name := range shadowRefs {
+		if _, exists := commandRefs[name]; exists {
+			return fmt.Errorf("environment variable %q is configured in both secret_key_refs and shadow_secret_key_refs", name)
+		}
+	}
 	for name, value := range env {
 		if shadowCredentialEnv(name) && !shadowPublicSCMOrigin(name, value) {
 			return fmt.Errorf("engine requires SCM or Slack configuration, which is unavailable in shadow mode")

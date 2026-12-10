@@ -48,6 +48,9 @@ func (b *DockerBuilder) Build(taskRunID string, engineName string, spec *engine.
 	if len(spec.Sidecars) > 0 {
 		return nil, fmt.Errorf("docker job builder does not support sidecars")
 	}
+	if spec.ServiceAccountToken {
+		return nil, fmt.Errorf("docker job builder does not support a service account token")
+	}
 	if spec.Image == "" {
 		return nil, fmt.Errorf("execution spec missing required image")
 	}

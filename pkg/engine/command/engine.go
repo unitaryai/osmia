@@ -34,6 +34,9 @@ type Config struct {
 	Volumes               []engine.VolumeMount           `yaml:"volumes,omitempty"`
 	Sidecars              []engine.Sidecar               `yaml:"sidecars,omitempty"`
 	ActiveDeadlineSeconds int                            `yaml:"active_deadline_seconds,omitempty"`
+	// ServiceAccountToken gives the command container, but not its sidecars,
+	// a Kubernetes API token for the pod's service account, mounted read-only.
+	ServiceAccountToken bool `yaml:"service_account_token,omitempty"`
 }
 
 // UnmarshalYAML rejects unknown keys in the command engine configuration.
@@ -96,6 +99,9 @@ func (c Config) validatePodVolumes() error {
 		if len(validation.IsDNS1123Label(volume.Name)) > 0 {
 			return fmt.Errorf("volume name must be a DNS label")
 		}
+		if c.ServiceAccountToken && volume.Name == engine.ServiceAccountTokenVolumeName {
+			return fmt.Errorf("volume name %q is reserved when service_account_token is enabled", volume.Name)
+		}
 		if _, exists := volumes[volume.Name]; exists {
 			return fmt.Errorf("duplicate volume name %q", volume.Name)
 		}
@@ -104,6 +110,9 @@ func (c Config) validatePodVolumes() error {
 		}
 		if volume.MountPath != "" && !path.IsAbs(volume.MountPath) {
 			return fmt.Errorf("volume %q mount_path must be absolute", volume.Name)
+		}
+		if c.ServiceAccountToken && path.Clean(volume.MountPath) == engine.ServiceAccountTokenMountPath {
+			return fmt.Errorf("volume %q mount_path %q is reserved when service_account_token is enabled", volume.Name, volume.MountPath)
 		}
 		volumes[volume.Name] = struct{}{}
 	}
@@ -241,6 +250,7 @@ func (e *Engine) BuildExecutionSpec(task engine.Task, config engine.EngineConfig
 		Volumes:               slices.Clone(e.config.Volumes),
 		Sidecars:              sidecars,
 		ActiveDeadlineSeconds: deadline,
+		ServiceAccountToken:   e.config.ServiceAccountToken,
 	}, nil
 }
 

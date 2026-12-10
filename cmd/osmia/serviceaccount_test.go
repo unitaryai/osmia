@@ -65,3 +65,25 @@ func TestCheckNotControllerServiceAccount(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckServiceAccountTokenAccount(t *testing.T) {
+	tests := []struct {
+		name                string
+		controllerAccount   string
+		controllerNamespace string
+		wantErr             bool
+	}{
+		{name: "another account", controllerAccount: "osmia-controller", controllerNamespace: "osmia"},
+		{name: "controller's account", controllerAccount: "osmia-agent", controllerNamespace: "osmia", wantErr: true},
+		{name: "controller's account not known", wantErr: true},
+		{name: "controller's namespace not known", controllerAccount: "osmia-controller", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkServiceAccountTokenAccount("osmia-agent", "osmia", tt.controllerAccount, tt.controllerNamespace)
+
+			assert.Equal(t, tt.wantErr, err != nil, "error: %v", err)
+		})
+	}
+}

@@ -61,6 +61,47 @@ func TestValidateImageReference(t *testing.T) {
 	}
 }
 
+func TestValidateServiceAccountTokenVolumeCollisions(t *testing.T) {
+	const tokenVolume = "osmia-service-account-token"
+	const tokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+	for _, tt := range []struct {
+		name      string
+		volume    engine.VolumeMount
+		wantError string
+	}{
+		{
+			name:      "volume name",
+			volume:    engine.VolumeMount{Name: tokenVolume},
+			wantError: "volume name",
+		},
+		{
+			name:      "agent mount path",
+			volume:    engine.VolumeMount{Name: "configured", MountPath: tokenMountPath},
+			wantError: "mount_path",
+		},
+		{
+			name:      "equivalent agent mount path",
+			volume:    engine.VolumeMount{Name: "configured", MountPath: tokenMountPath + "/"},
+			wantError: "mount_path",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := command.Config{
+				Image:   "tool:v1",
+				Command: []string{"tool"},
+				Volumes: []engine.VolumeMount{tt.volume},
+			}
+			require.NoError(t, cfg.Validate())
+
+			cfg.ServiceAccountToken = true
+			err := cfg.Validate()
+			require.ErrorContains(t, err, tt.wantError)
+			require.ErrorContains(t, err, "service_account_token")
+		})
+	}
+}
+
 func TestBuildExecutionSpecUsesOnlyCommandCredentials(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "osmia.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(`engines:

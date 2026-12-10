@@ -36,3 +36,13 @@ func checkNotControllerServiceAccount(name, namespace, controllerAccount, contro
 	}
 	return nil
 }
+
+// checkServiceAccountTokenAccount returns an error unless the controller's
+// account is known and differs from the agent account, because the command
+// engine's API token carries every right of the account it is issued for.
+func checkServiceAccountTokenAccount(name, namespace, controllerAccount, controllerNamespace string) error {
+	if controllerAccount == "" || controllerNamespace == "" {
+		return fmt.Errorf("engines.command.service_account_token requires OSMIA_CONTROLLER_SERVICE_ACCOUNT and OSMIA_CONTROLLER_NAMESPACE")
+	}
+	return checkNotControllerServiceAccount(name, namespace, controllerAccount, controllerNamespace)
+}

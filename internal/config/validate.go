@@ -241,6 +241,10 @@ func (c *Config) Validate() error {
 		if err := validateCommandBackend(cfg, c.Execution.Backend); err != nil {
 			return err
 		}
+		if cfg.ServiceAccountToken && c.Execution.ServiceAccountName == "" {
+			// The namespace's default account may carry the controller's rights.
+			return fmt.Errorf("engines.command.service_account_token requires execution.service_account_name")
+		}
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("engines.command: %w", err)
 		}
@@ -509,6 +513,9 @@ func (c *Config) Validate() error {
 func validateCommandBackend(cfg *command.Config, backend string) error {
 	if len(cfg.Sidecars) > 0 && backend != "" && backend != "job" {
 		return fmt.Errorf("engines.command.sidecars require execution.backend: job, got %q", backend)
+	}
+	if cfg.ServiceAccountToken && backend != "" && backend != "job" {
+		return fmt.Errorf("engines.command.service_account_token requires execution.backend: job, got %q", backend)
 	}
 	if backend == "sandbox" {
 		for _, volume := range cfg.Volumes {

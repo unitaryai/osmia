@@ -37,6 +37,8 @@ const (
 	defaultRunAsUser int64 = 10000
 	containerName          = "agent"
 	taintKey               = "osmia.io/agent"
+
+	serviceAccountTokenExpirySeconds int64 = 3600
 )
 
 // JobBuilder constructs Kubernetes Jobs from engine ExecutionSpecs.
@@ -171,11 +173,43 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 		// Kubernetes would otherwise mount the same service account token into every container.
 		job.Spec.Template.Spec.AutomountServiceAccountToken = ptrBool(false)
 	}
+	if spec.ServiceAccountToken {
+		addServiceAccountToken(&job.Spec.Template.Spec)
+	}
 	if err := AddContextRepos(&job.Spec.Template.Spec, spec); err != nil {
 		return nil, err
 	}
 
 	return job, nil
+}
+
+// addServiceAccountToken projects a short-lived API token into the agent
+// container alone. Pod-level automount stays off, because Kubernetes would
+// otherwise mount the token into every container, sidecars included.
+func addServiceAccountToken(pod *corev1.PodSpec) {
+	expiry := serviceAccountTokenExpirySeconds
+	pod.Volumes = append(pod.Volumes, corev1.Volume{
+		Name: engine.ServiceAccountTokenVolumeName,
+		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{
+				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", ExpirationSeconds: &expiry}},
+				{ConfigMap: &corev1.ConfigMapProjection{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+					Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+				}},
+				{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{
+					Path:     "namespace",
+					FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"},
+				}}}},
+			},
+		}},
+	})
+	agent := &pod.Containers[0]
+	agent.VolumeMounts = append(agent.VolumeMounts, corev1.VolumeMount{
+		Name:      engine.ServiceAccountTokenVolumeName,
+		MountPath: engine.ServiceAccountTokenMountPath,
+		ReadOnly:  true,
+	})
 }
 
 // KubernetesCommand escapes literal arguments before Kubernetes expands dollar references.

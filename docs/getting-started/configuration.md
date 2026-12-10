@@ -66,6 +66,11 @@ The TaskRun stores the agent's reported outcome and extra JSON fields. Claude's 
 
 To use the [command engine](#command-engine) in shadow mode, configure `engines.command.shadow_command`. Operators can set `shadow_secret_key_refs` on the command engine and on each sidecar using the same format as `secret_key_refs`, including `per_repository` references. Point SCM references (names beginning with `GITHUB_`, `GITLAB_`, `GH_`, `GLAB_` or `GIT_TOKEN`) at read-only tokens in Secrets the controller does not use, and ensure the shadow command and its sidecars perform no external writes. Live Jobs ignore `shadow_secret_key_refs`, and shadow Jobs refuse SCM references in `secret_key_refs` or any name configured in both maps for the same container. The sandbox backend accepts only model secret references in shadow mode.
 
+With [`service_account_token`](#command-engine-kubernetes-api-token), shadow
+command Jobs receive the same Kubernetes API token as live Jobs. Shadow mode
+does not filter the agent account's RBAC, so bind it only to read access the
+shadow command may use.
+
 ### GitHub Issues
 
 ```yaml
@@ -362,6 +367,48 @@ the declaring container. Sidecar refs with `per_repository: true` use the
 command engine's `repository_secrets` map. Pods with sidecars disable the
 default Kubernetes service account token mount. Containers share the pod network
 and any IAM role available through IRSA or EKS Pod Identity.
+
+#### Command engine Kubernetes API token
+
+```yaml
+engines:
+  command:
+    service_account_token: true
+```
+
+`service_account_token` defaults to `false`. When `true`, the command container
+receives a Kubernetes API token for the pod's service account, mounted
+read-only at `/var/run/secrets/kubernetes.io/serviceaccount` with `token`,
+`ca.crt` and `namespace`, as an in-cluster client expects. The token expires
+after one hour and uses the API server's default audience. Pod-level
+`automountServiceAccountToken` stays `false`.
+
+The token is mounted in the command container of every command-engine Job:
+live and shadow runs, retries, review follow-ups and competitive execution
+candidates. Merge release Jobs, sidecars and init containers receive no token.
+
+The setting requires `execution.backend: job` and a named
+[`execution.service_account_name`](#giving-agents-a-cloud-identity). The
+controller refuses to start if that account is its own, or if
+`OSMIA_CONTROLLER_SERVICE_ACCOUNT` and `OSMIA_CONTROLLER_NAMESPACE` are unset
+so it cannot tell. The Helm chart sets both.
+
+The token grants whatever the agent account is bound to. Bind it to a `Role`
+limited to the resources the command needs, for example `get` on one named
+Secret:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: osmia-agent-driver
+  namespace: osmia
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["driver-session"]
+    verbs: ["get"]
+```
 
 ### Engine image updates
 

@@ -96,5 +96,6 @@ func (r *Reconciler) newTicketRun(ticket ticketing.Ticket, idempotencyKey string
 	tr.RepoURL = ticket.RepoURL
 	tagTaskRun(tr, usecase.NameTicketing)
 	r.applyContinuationConfig(tr)
+	r.applyRetryConfig(tr)
 	return tr
 }

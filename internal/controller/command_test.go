@@ -892,3 +892,45 @@ func TestRepositoryUserinfoIsNeverSaved(t *testing.T) {
 		})
 	}
 }
+
+func TestCommandMaxRetriesLimitsRelaunch(t *testing.T) {
+	for _, tt := range []struct {
+		name, setting string
+		wantJobs      int
+		wantState     taskrun.State
+	}{
+		{name: "default relaunches once", wantJobs: 2, wantState: taskrun.StateRunning},
+		{name: "zero never relaunches", setting: "max_retries: 0\n", wantJobs: 1, wantState: taskrun.StateFailed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := testConfig()
+			cfg.Engines.Default = command.Name
+			var commandCfg command.Config
+			require.NoError(t, yaml.Unmarshal([]byte("image: tool:v1\ncommand: [tool]\n"+tt.setting), &commandCfg))
+			cfg.Engines.Command = &commandCfg
+			k8s := fake.NewSimpleClientset()
+			r := NewReconciler(cfg, testLogger(), WithTicketing(newMockTicketing(nil)), WithTaskRunStore(taskrun.NewMemoryStore()),
+				WithEngine(command.New(commandCfg)), WithJobBuilder(jobbuilder.NewJobBuilder("test-ns")),
+				WithK8sClient(k8s), WithNamespace("test-ns"))
+			defer r.stopEarly()
+			require.NoError(t, r.ProcessTicket(ctx, ticketing.Ticket{ID: "42", Title: "Run the tool", RepoURL: "https://gitlab.com/team/repo"}))
+			require.Len(t, r.taskRuns, 1)
+			var tr *taskrun.TaskRun
+			for _, run := range r.taskRuns {
+				tr = run
+			}
+			r.cancelStreamReader(tr.ID)
+			r.mu.Lock()
+			tr.Result = &engine.TaskResult{Success: false, Summary: "not_fixed"}
+			r.mu.Unlock()
+
+			r.handleJobComplete(ctx, tr)
+
+			jobs, err := k8s.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			assert.Len(t, jobs.Items, tt.wantJobs)
+			assert.Equal(t, tt.wantState, tr.State)
+		})
+	}
+}

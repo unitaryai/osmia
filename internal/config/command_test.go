@@ -31,6 +31,7 @@ func TestLoadRejectsInvalidCommandEngine(t *testing.T) {
 		{"literal merge URL override", validCommand + "    env: {OSMIA_MERGE_REQUEST_URL: override}\n", "env.OSMIA_MERGE_REQUEST_URL"},
 		{"secret merge SHA override", validCommand + "    secret_key_refs: {OSMIA_MERGE_SHA: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_MERGE_SHA"},
 		{"shadow command on another engine", "  codex:\n    shadow_command: [tool]\n", "shadow_command"},
+		{"negative max retries", validCommand + "    max_retries: -1\n", "engines.command: max_retries must not be negative"},
 		{"empty shadow argv", validCommand + "    shadow_command: []\n", "shadow_command"},
 		{"literal shadow flag override", validCommand + "    env: {OSMIA_SHADOW: override}\n", "env.OSMIA_SHADOW"},
 		{"secret shadow flag override", validCommand + "    secret_key_refs: {OSMIA_SHADOW: {secret_name: tool-auth, key: token}}\n", "secret_key_refs.OSMIA_SHADOW"},

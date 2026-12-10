@@ -2322,6 +2322,14 @@ func (r *Reconciler) applyContinuationConfig(tr *taskrun.TaskRun) {
 	}
 }
 
+// applyRetryConfig sets the configured retry limit on a live run that starts
+// on the command engine.
+func (r *Reconciler) applyRetryConfig(tr *taskrun.TaskRun) {
+	if cfg := r.config.Engines.Command; cfg != nil && cfg.MaxRetries != nil && tr.Engine == command.Name {
+		tr.MaxRetries = *cfg.MaxRetries
+	}
+}
+
 // agentReportedFailure reports whether a task run whose job exited cleanly
 // ended with the agent declaring that it failed, and the reason to record
 // on the ticket. Review follow-ups, tournament runs and runs that are due a

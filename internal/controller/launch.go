@@ -79,6 +79,7 @@ func (r *Reconciler) newLaunchTaskRun(id, idempotencyKey, ticketID, engineName, 
 	tr.EngineAttempts = []string{engineName}
 	tagTaskRun(tr, useCase)
 	r.applyContinuationConfig(tr)
+	r.applyRetryConfig(tr)
 	return tr
 }
 

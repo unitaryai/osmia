@@ -37,6 +37,9 @@ type Config struct {
 	// ServiceAccountToken gives the command container, but not its sidecars,
 	// a Kubernetes API token for the pod's service account, mounted read-only.
 	ServiceAccountToken bool `yaml:"service_account_token,omitempty"`
+	// MaxRetries is how many times a failed live run that starts on this
+	// engine is relaunched. Unset keeps the default of one.
+	MaxRetries *int `yaml:"max_retries,omitempty"`
 }
 
 // UnmarshalYAML rejects unknown keys in the command engine configuration.
@@ -73,6 +76,9 @@ func (c Config) Validate() error {
 	}
 	if c.ActiveDeadlineSeconds < 0 {
 		return fmt.Errorf("active_deadline_seconds must not be negative")
+	}
+	if c.MaxRetries != nil && *c.MaxRetries < 0 {
+		return fmt.Errorf("max_retries must not be negative")
 	}
 	reserved := append(engine.TaskEnvironmentKeys(), ShadowEnv, MergeRequestURLEnv, MergeSHAEnv)
 	reserved = append(reserved, slices.Sorted(maps.Keys(followUpEnvironment(engine.Task{})))...)

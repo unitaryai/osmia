@@ -278,6 +278,8 @@ engines:
 
 `image` and `command` are required. Use `env` for literals and `secret_key_refs` for individual Kubernetes Secret keys. Osmia reserves `OSMIA_TASK_ID`, `OSMIA_TASK_RUN_ID`, `OSMIA_TICKET_ID` and `OSMIA_REPO_URL` in both maps. Optional `resource_requests` and `resource_limits` take Kubernetes `cpu` and `memory` quantities. `active_deadline_seconds` can shorten the global `guardrails.max_job_duration_minutes` deadline.
 
+`max_retries` sets how many times Osmia relaunches a failed live run that starts on the command engine. It defaults to `1`; set `0` when a reported failure is a final outcome that a relaunch would only repeat. Engine fallback is unaffected, and shadow runs, review follow-ups and merge release Jobs are never retried.
+
 Set `secret_name` on a reference to use a fixed Secret. For a repository-scoped
 reference, set `per_repository: true`, omit `secret_name`, and configure
 `repository_secrets` with Kubernetes Secret names keyed by HTTPS repository URL.

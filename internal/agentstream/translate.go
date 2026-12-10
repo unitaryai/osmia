@@ -47,10 +47,11 @@ func NewCommandTranslator() Translator {
 
 func parseCommandResult(line []byte) (*ResultEvent, error) {
 	var result struct {
-		Success         *bool   `json:"success"`
-		Summary         *string `json:"summary"`
-		BranchName      string  `json:"branch_name"`
-		MergeRequestURL string  `json:"merge_request_url"`
+		Success         *bool    `json:"success"`
+		Summary         *string  `json:"summary"`
+		BranchName      string   `json:"branch_name"`
+		MergeRequestURL string   `json:"merge_request_url"`
+		TotalCostUSD    *float64 `json:"total_cost_usd"`
 	}
 	if err := json.Unmarshal(line, &result); err != nil {
 		return nil, fmt.Errorf("invalid command result: %w", err)
@@ -63,5 +64,6 @@ func parseCommandResult(line []byte) (*ResultEvent, error) {
 		Summary:         *result.Summary,
 		BranchName:      result.BranchName,
 		MergeRequestURL: result.MergeRequestURL,
+		TotalCostUSD:    result.TotalCostUSD,
 	}, nil
 }

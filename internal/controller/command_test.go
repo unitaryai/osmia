@@ -417,13 +417,19 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 		snapshotFails int32
 		wantFailure   bool
 		costLog       string
+		reportedCost  bool
+		wantCost      float64
+		wantTokens    *engine.TokenUsage
 	}{
 		{name: "fallback follows command pod logs", fallback: true, snapshotFails: 10},
 		{name: "transport failure recovers from completed logs", followError: true, snapshotFails: 1},
 		{name: "shadow stores the streamed result without writing to the ticket", shadow: true, snapshotFails: 10},
 		{name: "shadow stores the recovered result without writing to the ticket", shadow: true, followError: true},
-		{name: "transport failure recovers result and latest cost from completed logs", followError: true, snapshotFails: 1, costLog: costLog},
-		{name: "completed logs without cost record zero usage", followError: true},
+		{name: "transport failure recovers result and latest cost from completed logs", followError: true, snapshotFails: 1, costLog: costLog,
+			wantCost: 0.02, wantTokens: &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}},
+		{name: "completed logs without cost record no usage", followError: true},
+		{name: "streamed result carries the command's reported cost", snapshotFails: 10, reportedCost: true, wantCost: 2.19},
+		{name: "completed logs carry the command's reported cost", followError: true, reportedCost: true, wantCost: 2.19},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
 	}
 	for _, tt := range tests {
@@ -437,6 +443,9 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"command"}
 			}
 			resultLog := commandSuccessLog
+			if tt.reportedCost {
+				resultLog = strings.TrimSuffix(resultLog, "}") + `,"total_cost_usd":2.19}`
+			}
 			commandCfg := command.Config{
 				Image: "tool:v1", Command: []string{"tool"},
 				RepositorySecrets: map[string]string{"https://gitlab.com/team/repo": "repo-auth"},
@@ -531,13 +540,8 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 			assert.Equal(t, command.Name, saved.ResultEngine)
 			assert.Equal(t, "tool/check", saved.Result.BranchName)
 			assert.Empty(t, tr.Result.RawResult)
-			if tt.costLog != "" {
-				assert.Equal(t, 0.02, tr.Result.CostEstimateUSD)
-				assert.Equal(t, &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}, tr.Result.TokenUsage)
-			} else {
-				assert.Zero(t, tr.Result.CostEstimateUSD)
-				assert.Equal(t, &engine.TokenUsage{}, tr.Result.TokenUsage)
-			}
+			assert.Equal(t, tt.wantCost, tr.Result.CostEstimateUSD)
+			assert.Equal(t, tt.wantTokens, tr.Result.TokenUsage)
 		})
 	}
 }

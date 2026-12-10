@@ -151,7 +151,7 @@ func (r *Reconciler) readCompletedResult(ctx context.Context, tr *taskrun.TaskRu
 	if err != nil || event == nil {
 		return commandOutcome{}, err
 	}
-	outcome.result = taskResultFromEvent(event, cost)
+	outcome.result = taskResultFromEvent(event, commandRunCost(event, cost))
 	return outcome, nil
 }
 
@@ -253,8 +253,17 @@ func commandContainerStatus(pod *corev1.Pod) (started, terminated bool) {
 	return pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodSucceeded || pod.Status.StartTime != nil, false
 }
 
+// commandRunCost prefers the total a command reports on its result line when
+// no larger cost arrived as cost events.
+func commandRunCost(result *agentstream.ResultEvent, cost agentstream.CostEvent) agentstream.CostEvent {
+	if result.TotalCostUSD != nil && *result.TotalCostUSD > cost.CostUSD {
+		cost.CostUSD = *result.TotalCostUSD
+	}
+	return cost
+}
+
 func taskResultFromEvent(result *agentstream.ResultEvent, cost agentstream.CostEvent) *engine.TaskResult {
-	return &engine.TaskResult{
+	taskResult := &engine.TaskResult{
 		Success:         result.Success,
 		Summary:         result.Summary,
 		MergeRequestURL: result.MergeRequestURL,
@@ -262,9 +271,9 @@ func taskResultFromEvent(result *agentstream.ResultEvent, cost agentstream.CostE
 		RawStructured:   result.RawStructured,
 		RawResult:       result.RawLine,
 		CostEstimateUSD: cost.CostUSD,
-		TokenUsage: &engine.TokenUsage{
-			InputTokens:  cost.InputTokens,
-			OutputTokens: cost.OutputTokens,
-		},
 	}
+	if cost.InputTokens != 0 || cost.OutputTokens != 0 {
+		taskResult.TokenUsage = &engine.TokenUsage{InputTokens: cost.InputTokens, OutputTokens: cost.OutputTokens}
+	}
+	return taskResult
 }

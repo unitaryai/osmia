@@ -3438,6 +3438,7 @@ shadow command may use.</p>
 <a id="__codelineno-7-14" name="__codelineno-7-14" href="#__codelineno-7-14"></a><span class="w">    </span><span class="nt">active_deadline_seconds</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">600</span>
 </code></pre></div>
 <p><code>image</code> and <code>command</code> are required. Use <code>env</code> for literals and <code>secret_key_refs</code> for individual Kubernetes Secret keys. Osmia reserves <code>OSMIA_TASK_ID</code>, <code>OSMIA_TASK_RUN_ID</code>, <code>OSMIA_TICKET_ID</code> and <code>OSMIA_REPO_URL</code> in both maps. Optional <code>resource_requests</code> and <code>resource_limits</code> take Kubernetes <code>cpu</code> and <code>memory</code> quantities. <code>active_deadline_seconds</code> can shorten the global <code>guardrails.max_job_duration_minutes</code> deadline.</p>
+<p><code>max_retries</code> sets how many times Osmia relaunches a failed live run that starts on the command engine. It defaults to <code>1</code>; set <code>0</code> when a reported failure is a final outcome that a relaunch would only repeat. Engine fallback is unaffected, and shadow runs, review follow-ups and merge release Jobs are never retried.</p>
 <p>Set <code>secret_name</code> on a reference to use a fixed Secret. For a repository-scoped
 reference, set <code>per_repository: true</code>, omit <code>secret_name</code>, and configure
 <code>repository_secrets</code> with Kubernetes Secret names keyed by HTTPS repository URL.

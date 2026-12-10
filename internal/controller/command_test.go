@@ -417,7 +417,7 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 		snapshotFails int32
 		wantFailure   bool
 		costLog       string
-		reportedCost  bool
+		reportedCost  string
 		wantCost      float64
 		wantTokens    *engine.TokenUsage
 	}{
@@ -428,8 +428,10 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 		{name: "transport failure recovers result and latest cost from completed logs", followError: true, snapshotFails: 1, costLog: costLog,
 			wantCost: 0.02, wantTokens: &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}},
 		{name: "completed logs without cost record no usage", followError: true},
-		{name: "streamed result carries the command's reported cost", snapshotFails: 10, reportedCost: true, wantCost: 2.19},
-		{name: "completed logs carry the command's reported cost", followError: true, reportedCost: true, wantCost: 2.19},
+		{name: "streamed result carries the command's reported cost", snapshotFails: 10, reportedCost: "2.19", wantCost: 2.19},
+		{name: "completed logs carry the command's reported cost", followError: true, reportedCost: "2.19", wantCost: 2.19},
+		{name: "a larger streamed cost outweighs a smaller reported total", followError: true, snapshotFails: 1, costLog: costLog, reportedCost: "0.01",
+			wantCost: 0.02, wantTokens: &engine.TokenUsage{InputTokens: 20, OutputTokens: 7}},
 		{name: "unreadable logs never launch a fallback or retry", followError: true, snapshotFails: 10, wantFailure: true},
 	}
 	for _, tt := range tests {
@@ -443,8 +445,8 @@ func TestCommandJobLaunchCollectsResult(t *testing.T) {
 				cfg.Engines.Default, cfg.Engines.FallbackEngines = "codex", []string{"command"}
 			}
 			resultLog := commandSuccessLog
-			if tt.reportedCost {
-				resultLog = strings.TrimSuffix(resultLog, "}") + `,"total_cost_usd":2.19}`
+			if tt.reportedCost != "" {
+				resultLog = strings.TrimSuffix(resultLog, "}") + `,"total_cost_usd":` + tt.reportedCost + "}"
 			}
 			commandCfg := command.Config{
 				Image: "tool:v1", Command: []string{"tool"},

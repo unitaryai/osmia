@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/reviewpoller"
 	"github.com/unitaryai/osmia/internal/taskrun"
@@ -67,9 +69,8 @@ func TestMergeReleaseOrigin(t *testing.T) {
 		{name: "wrong reported repository", requestURL: "https://gitlab.com/other/repo/-/merge_requests/42"},
 		{name: "wrong SCM repository", status: func(pr *scm.PullRequest) { pr.URL = "https://gitlab.com/other/repo/-/merge_requests/42" }},
 		{name: "wrong reported branch", branch: "someone/else"},
-		{name: "re-run branch", branch: "osmia/T-1-2", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-1-2" }, wantWatch: true},
+		{name: "ticket T-1-2's branch", branch: "osmia/T-1-2", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-1-2" }},
 		{name: "another ticket's branch", branch: "osmia/T-11", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-11" }},
-		{name: "non-numeric re-run suffix", branch: "osmia/T-1-x", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-1-x" }},
 		{name: "wrong SCM branch", status: func(pr *scm.PullRequest) { pr.BranchName = "osmia/T-2" }},
 		{name: "source repository is a fork", status: func(pr *scm.PullRequest) { pr.SourceProjectID = 13 }},
 		{name: "closed unmerged", status: func(pr *scm.PullRequest) { pr.State = "closed" }},
@@ -309,4 +310,23 @@ func TestMergeReleaseDeduplicatesRequestURLSpellings(t *testing.T) {
 		assert.Equal(t, taskrun.MergeReleaseClosed, origin.MergeReleaseWatch)
 	}
 	f.assertRestoredWatch(false)
+}
+
+func TestIsTicketBranch(t *testing.T) {
+	r := NewReconciler(&config.Config{SCM: config.SCMConfig{BranchPrefix: "bob/fix-"}}, slog.Default())
+	for _, tt := range []struct {
+		branch, ticketID string
+		want             bool
+	}{
+		{branch: "bob/fix-50942", ticketID: "50942", want: true},
+		{branch: "bob/fix-50942-2", ticketID: "50942", want: true},
+		{branch: "bob/fix-509422", ticketID: "50942"},
+		{branch: "bob/fix-50942-x", ticketID: "50942"},
+		{branch: "bob/fix-50942-+2", ticketID: "50942"},
+		{branch: "bob/fix-50942-", ticketID: "50942"},
+		{branch: "bob/fix-T-1", ticketID: "T-1", want: true},
+		{branch: "bob/fix-T-1-2", ticketID: "T-1"},
+	} {
+		assert.Equal(t, tt.want, r.isTicketBranch(tt.branch, tt.ticketID), "%s for %s", tt.branch, tt.ticketID)
+	}
 }

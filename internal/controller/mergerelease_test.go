@@ -327,6 +327,8 @@ func TestIsTicketBranch(t *testing.T) {
 		{branch: "bob/fix-T-1", ticketID: "T-1", want: true},
 		{branch: "bob/fix-T-1-2", ticketID: "T-1"},
 	} {
-		assert.Equal(t, tt.want, r.isTicketBranch(tt.branch, tt.ticketID), "%s for %s", tt.branch, tt.ticketID)
+		t.Run(tt.branch+" for "+tt.ticketID, func(t *testing.T) {
+			assert.Equal(t, tt.want, r.isTicketBranch(tt.branch, tt.ticketID))
+		})
 	}
 }

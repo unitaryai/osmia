@@ -54,6 +54,8 @@ func (r *Reconciler) mergeReleaseCandidate(tr *taskrun.TaskRun) (mergeReleaseCan
 
 // isTicketBranch reports whether branch is the ticket's branch, or a re-run's numbered branch for it.
 // Only an all-digit ticket ID gets numbered branches: "T-1-2" would also be ticket T-1-2's own branch.
+// Shortcut, GitHub and GitLab IDs are bare integers; a generic webhook or local seed could still name
+// both "5" and "5-2", which the author and creation-time checks then have to separate.
 func (r *Reconciler) isTicketBranch(branch, ticketID string) bool {
 	base := r.branchPrefix() + ticketID
 	if branch == base {
@@ -67,8 +69,7 @@ func (r *Reconciler) isTicketBranch(branch, ticketID string) bool {
 }
 
 func isDigits(s string) bool {
-	_, err := strconv.ParseUint(s, 10, 32)
-	return err == nil && !strings.HasPrefix(s, "+")
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
 var errMergeVerificationPending = errors.New("merge release verification pending")

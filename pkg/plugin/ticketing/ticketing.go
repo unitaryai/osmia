@@ -24,6 +24,9 @@ func (e HTTPStatusError) Error() string {
 	return fmt.Sprintf("unexpected status %d", int(e))
 }
 
+// ErrInvalidTicketID indicates that the backend cannot address the ticket.
+var ErrInvalidTicketID = errors.New("invalid ticket ID")
+
 // Ticket represents a unit of work retrieved from a ticketing backend.
 type Ticket struct {
 	ID           string            `json:"id"`
@@ -48,12 +51,20 @@ type RunProgressMarker interface {
 	MarkRunInProgress(ctx context.Context, ticketID, taskRunID string) error
 }
 
-// ErrRunStartCommentPending indicates the ticket moved but its start comment is still due.
+// ErrRunStartCommentPending indicates the run's start comment is still due.
 var ErrRunStartCommentPending = errors.New("run start comment pending")
+
+// ErrRunStatusPending indicates the status update also failed when a start comment is pending.
+var ErrRunStatusPending = errors.New("run status update pending")
 
 // RunStartCommenter retries a run's start comment without moving the ticket.
 type RunStartCommenter interface {
 	RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error
+}
+
+// RunFailureMarker reports a failure for one task run with best-effort deduplication.
+type RunFailureMarker interface {
+	MarkRunFailed(ctx context.Context, ticketID, taskRunID, reason string) error
 }
 
 // Backend is the interface that ticketing backends must implement.

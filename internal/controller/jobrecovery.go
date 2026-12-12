@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -261,11 +263,11 @@ func (r *Reconciler) recoverTaskRun(ctx context.Context, tr *taskrun.TaskRun, co
 		if missingJob {
 			r.recordMissingJob(ctx, &saved, jobName, "job no longer exists")
 		}
-		if err := r.taskRunStore.Save(ctx, &saved); err != nil {
+		r.releaseUncoordinatedTournamentJob(tr.ID)
+		if err := r.saveFailedRun(ctx, &saved); err != nil {
 			return err
 		}
 		*tr = saved
-		r.releaseUncoordinatedTournamentJob(tr.ID)
 		return nil
 	}
 	if tr.TournamentID != "" {
@@ -362,9 +364,13 @@ func (r *Reconciler) checkUnconfirmedJob(ctx context.Context, tr *taskrun.TaskRu
 
 func (r *Reconciler) recordMissingJob(ctx context.Context, tr *taskrun.TaskRun, jobName, reason string) {
 	tr.FailureReason = reason
-	tr.PendingMissingJobReport = tr.Claimed && tr.TournamentID == "" && r.hasTicketLifecycle(tr)
+	tr.PendingMissingJobReport = tr.Claimed && tr.TournamentID == "" && r.hasRecoveryHandback(tr)
 	r.logger.WarnContext(ctx, "expired task run claim because its job was missing",
 		"task_run_id", tr.ID, "ticket_id", tr.TicketID, "job", jobName, "reason", tr.FailureReason)
+}
+
+func (r *Reconciler) hasRecoveryHandback(tr *taskrun.TaskRun) bool {
+	return useCaseFor(tr) != usecase.NameIncidentTriage && r.hasTicketLifecycle(tr)
 }
 
 func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun.TaskRun) {
@@ -373,11 +379,11 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 	}
 	latest := make(map[string]*taskrun.TaskRun)
 	for _, tr := range runs {
-		if tr.Shadow || tr.MergeRelease != nil || !r.hasTicketLifecycle(tr) ||
+		if tr.Shadow || tr.MergeRelease != nil || !r.hasRecoveryHandback(tr) ||
 			(!tr.Claimed && !tr.PendingMissingJobReport) {
 			continue
 		}
-		ticketID := recoveryTicketID(tr)
+		ticketID := tr.TicketID
 		prev := latest[ticketID]
 		if prev == nil || tr.CreatedAt.After(prev.CreatedAt) ||
 			(tr.CreatedAt.Equal(prev.CreatedAt) && tr.ID > prev.ID) {
@@ -388,13 +394,22 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 		if tr.Shadow || !tr.PendingMissingJobReport {
 			continue
 		}
-		ticketID := recoveryTicketID(tr)
+		ticketID := tr.TicketID
 		// A newer claim owns any subsequent status changes for this story.
 		if latest[ticketID] == tr {
-			if err := r.reportMissingJob(ctx, ticketID, tr.FailureReason); err != nil {
+			if err := r.reportMissingJob(ctx, tr); err != nil {
 				r.logger.WarnContext(ctx, "will retry reporting missing job", "ticket_id", ticketID, "error", err)
 				r.recoverClaims.Store(true)
 				continue
+			}
+			if tr.NotificationThreadRef != "" {
+				notifyCtx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+				updated := r.updateNotificationStatus(notifyCtx, tr.NotificationThreadRef, fmt.Sprintf("❌ *Osmia failed:* %s", ticketID))
+				cancel()
+				if !updated {
+					r.recoverClaims.Store(true)
+					continue
+				}
 			}
 		}
 		saved := *tr
@@ -408,34 +423,42 @@ func (r *Reconciler) retryMissingJobReports(ctx context.Context, runs []*taskrun
 	}
 }
 
-func (r *Reconciler) reportMissingJob(ctx context.Context, ticketID, reason string) error {
+func (r *Reconciler) reportMissingJob(ctx context.Context, tr *taskrun.TaskRun) error {
 	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 	defer cancel()
-	err := r.ticketing.MarkFailed(ctx, ticketID, reason)
+	ticketID := tr.TicketID
+	var err error
+	if backend, ok := r.ticketing.(ticketing.RunFailureMarker); ok {
+		err = backend.MarkRunFailed(ctx, ticketID, tr.ID, tr.FailureReason)
+	} else {
+		err = r.ticketing.MarkFailed(ctx, ticketID, tr.FailureReason)
+	}
 	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
 		if fetcher, ok := r.ticketing.(ticketing.TicketFetcher); ok {
+			// A handback can also get a 404 from an endpoint other than the story.
 			_, fetchErr := fetcher.FetchTicket(ctx, ticketID)
-			if errors.Is(fetchErr, ticketing.HTTPStatusError(http.StatusNotFound)) {
-				return nil
+			if !isPermanentTicketError(fetchErr) {
+				return err
 			}
-		} else {
-			return nil
 		}
+	}
+	if isPermanentTicketError(err) {
+		r.logger.WarnContext(ctx, "could not hand back failed ticket", "ticket_id", ticketID, "error", err)
+		return nil
 	}
 	return err
 }
 
-func recoveryTicketID(tr *taskrun.TaskRun) string {
-	if tr.ParentTicketID != "" {
-		return tr.ParentTicketID
-	}
-	return tr.TicketID
+func isPermanentTicketError(err error) bool {
+	return errors.Is(err, ticketing.ErrInvalidTicketID) ||
+		errors.Is(err, ticketing.HTTPStatusError(http.StatusForbidden)) ||
+		errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound))
 }
 
 func (r *Reconciler) settleMissingRelaunch(ctx context.Context, tr *taskrun.TaskRun) error {
 	r.mu.Lock()
 	tr.ClearPendingJob()
-	tr.PendingMissingJobReport = r.ticketing != nil && r.hasTicketLifecycle(tr)
+	tr.PendingMissingJobReport = r.ticketing != nil && r.hasRecoveryHandback(tr)
 	pendingReport := tr.PendingMissingJobReport
 	r.mu.Unlock()
 	err := r.failIfRelaunchDidNotStart(ctx, tr, "replacement job")
@@ -458,7 +481,7 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 
 	var progressPending, commentPending bool
 	if unconfirmedInitialStory(tr) {
-		progressPending, commentPending = r.updateRecoveredStoryProgress(ctx, tr, false)
+		progressPending, commentPending = r.updateStoryProgress(ctx, tr, false)
 	}
 
 	r.mu.Lock()
@@ -488,8 +511,8 @@ func (r *Reconciler) confirmRecoveredJob(ctx context.Context, tr *taskrun.TaskRu
 // backend cannot hold up startup recovery or the Job poll.
 var recoveredStatusUpdateTimeout = 10 * time.Second
 
-// updateRecoveredStoryProgress reports which parts of the update are still due.
-func (r *Reconciler) updateRecoveredStoryProgress(ctx context.Context, tr *taskrun.TaskRun, commentOnly bool) (pending, commentPending bool) {
+// updateStoryProgress reports which parts of the update are still due.
+func (r *Reconciler) updateStoryProgress(ctx context.Context, tr *taskrun.TaskRun, commentOnly bool) (pending, commentPending bool) {
 	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
 	defer cancel()
 	var err error
@@ -506,39 +529,46 @@ func (r *Reconciler) updateRecoveredStoryProgress(ctx context.Context, tr *taskr
 		return false, false
 	}
 	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
-		r.logger.WarnContext(ctx, "ticket not found while marking recovered run in progress", "ticket_id", tr.TicketID, "error", err)
+		r.logger.WarnContext(ctx, "ticket not found while marking run in progress", "ticket_id", tr.TicketID, "error", err)
 		return false, false
 	}
-	r.logger.WarnContext(ctx, "will retry marking recovered run in progress", "ticket_id", tr.TicketID, "error", err)
-	return true, commentOnly || errors.Is(err, ticketing.ErrRunStartCommentPending)
+	r.logger.WarnContext(ctx, "will retry marking run in progress", "ticket_id", tr.TicketID, "error", err)
+	commentPending = commentOnly || errors.Is(err, ticketing.ErrRunStartCommentPending)
+	return !commentOnly && (!commentPending || errors.Is(err, ticketing.ErrRunStatusPending)), commentPending
 }
 
 func (r *Reconciler) retryMarkInProgress(ctx context.Context, tr *taskrun.TaskRun) {
+	r.ticketProgressMu.Lock()
+	defer r.ticketProgressMu.Unlock()
 	r.mu.RLock()
-	commentOnly, terminal := tr.PendingStartComment, tr.IsTerminal()
-	retry := tr.PendingMarkInProgress && (commentOnly || !terminal)
+	currentPending, currentComment, terminal := tr.PendingMarkInProgress, tr.PendingStartComment, tr.IsTerminal()
 	r.mu.RUnlock()
-	if !retry {
+	retryStatus := currentPending && !terminal
+	if !retryStatus && !currentComment {
 		return
 	}
-	pending, commentPending := r.updateRecoveredStoryProgress(ctx, tr, commentOnly)
-	if pending && commentPending == commentOnly {
+	pending, commentPending := r.updateStoryProgress(ctx, tr, !retryStatus)
+	if pending == currentPending && commentPending == currentComment {
 		if terminal {
 			r.recoverClaims.Store(true)
 		}
 		return
 	}
+	r.saveStoryProgress(ctx, tr, pending, commentPending)
+}
 
+func (r *Reconciler) saveStoryProgress(ctx context.Context, tr *taskrun.TaskRun, pending, commentPending bool) {
+	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+	defer cancel()
 	// Serialise with terminal saves so an older progress snapshot cannot
 	// overwrite a terminal record.
 	r.terminalMu.Lock()
 	defer r.terminalMu.Unlock()
 	r.mu.RLock()
-	state := tr.State
-	terminal = tr.IsTerminal()
+	state, terminal := tr.State, tr.IsTerminal()
 	r.mu.RUnlock()
-	if terminal && !commentOnly {
-		return
+	if terminal {
+		pending = false
 	}
 	if _, unsaved := r.terminalSaves[tr.ID]; unsaved {
 		r.recoverClaims.Store(true)
@@ -596,43 +626,52 @@ func jobFinished(job *batchv1.Job) bool {
 }
 
 func (r *Reconciler) backfillConcurrencyKey(ctx context.Context, tr *taskrun.TaskRun) error {
-	if tr.ConcurrencyKey != "" || r.config.Concurrency.KeyFrom == nil ||
-		(tr.UseCase != "" && tr.UseCase != usecase.NameTicketing) {
-		return nil
-	}
-	fetcher, ok := r.ticketing.(ticketing.TicketFetcher)
-	if !ok {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
-	defer cancel()
-	ticket, err := fetcher.FetchTicket(ctx, recoveryTicketID(tr))
-	if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
+	key, err := r.lookupConcurrencyKey(ctx, tr)
+	if isPermanentTicketError(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	tr.ConcurrencyKey, _ = r.concurrencyKey(ctx, ticket)
+	tr.ConcurrencyKey = key
 	return nil
+}
+
+func (r *Reconciler) lookupConcurrencyKey(ctx context.Context, tr *taskrun.TaskRun) (string, error) {
+	if tr.ConcurrencyKey != "" || r.config.Concurrency.KeyFrom == nil ||
+		(tr.UseCase != "" && tr.UseCase != usecase.NameTicketing) {
+		return tr.ConcurrencyKey, nil
+	}
+	fetcher, ok := r.ticketing.(ticketing.TicketFetcher)
+	if !ok {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, recoveredStatusUpdateTimeout)
+	defer cancel()
+	ticket, err := fetcher.FetchTicket(ctx, cmp.Or(tr.ParentTicketID, tr.TicketID))
+	if err != nil {
+		return "", err
+	}
+	key, _ := r.concurrencyKey(ctx, ticket)
+	return key, nil
 }
 
 func (r *Reconciler) backfillStoredConcurrencyKey(ctx context.Context, tr *taskrun.TaskRun) (*taskrun.TaskRun, error) {
 	if tr.ConcurrencyKey != "" {
 		return tr, nil
 	}
-	keyed := *tr
-	if err := r.backfillConcurrencyKey(ctx, &keyed); err != nil {
-		return nil, err
+	key, err := r.lookupConcurrencyKey(ctx, tr)
+	if err != nil {
+		return tr, err
 	}
-	if keyed.ConcurrencyKey == "" {
+	if key == "" {
 		return tr, nil
 	}
 	return r.taskRunStore.UpdateIfState(ctx, tr.ID, tr.State, func(run *taskrun.TaskRun) (bool, error) {
 		if run.ConcurrencyKey != "" {
 			return false, nil
 		}
-		run.ConcurrencyKey = keyed.ConcurrencyKey
+		run.ConcurrencyKey = key
 		return true, nil
 	})
 }

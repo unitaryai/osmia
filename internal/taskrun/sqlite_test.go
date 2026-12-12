@@ -3,6 +3,7 @@ package taskrun
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -128,6 +129,18 @@ func TestNewSQLiteStore_Construction(t *testing.T) {
 			assert.Empty(t, list)
 		})
 	}
+}
+
+func TestSQLiteStoreRetainsBusyTimeoutAfterConnectionReplacement(t *testing.T) {
+	ctx := t.Context()
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskrun.db"))
+	conn, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	require.ErrorIs(t, conn.Raw(func(any) error { return driver.ErrBadConn }), driver.ErrBadConn)
+
+	var timeout int
+	require.NoError(t, store.db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout))
+	assert.Equal(t, 5000, timeout)
 }
 
 func TestSQLiteStore_RoundTripFidelity(t *testing.T) {
@@ -429,6 +442,66 @@ func TestSQLiteStore_LoadsRecordWithoutTicketLabels(t *testing.T) {
 	assert.Equal(t, "It fails one run in ten.", got.TicketDescription)
 	assert.Equal(t, "https://github.com/org/repo", got.RepoURL)
 	assert.Equal(t, engine.ModeReadOnly, got.ExecutionMode)
+}
+
+func TestClaimKeepsLegacyRunActiveDuringContinuationApproval(t *testing.T) {
+	stores := map[string]func(*testing.T) TaskRunStore{
+		"memory": func(*testing.T) TaskRunStore { return NewMemoryStore() },
+		"sqlite": func(t *testing.T) TaskRunStore { return newTestSQLiteStore(t, ":memory:") },
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store := open(t)
+			held := New("held", "held", "42", "claude-code")
+			held.State, held.ApprovalGateType = StateNeedsHuman, "continuation"
+			held.JobName, held.ConcurrencyKey = "earlier-job", "shared"
+			require.NoError(t, store.Save(ctx, held))
+
+			waiting := New("waiting", "waiting", "43", "claude-code")
+			waiting.ConcurrencyKey = "shared"
+			claimed, err := store.Claim(ctx, waiting, 2)
+			require.NoError(t, err)
+			assert.False(t, claimed, "continuation approval must keep the recovered key reserved")
+		})
+	}
+}
+
+func TestClaimRecoversLegacyPreMergeApprovalsOneAtATime(t *testing.T) {
+	stores := map[string]func(*testing.T) TaskRunStore{
+		"memory": func(*testing.T) TaskRunStore { return NewMemoryStore() },
+		"sqlite": func(t *testing.T) TaskRunStore { return newTestSQLiteStore(t, ":memory:") },
+	}
+	for name, open := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			store := open(t)
+			first := New("first", "first", "42", "claude-code")
+			second := New("second", "second", "43", "claude-code")
+			for _, run := range []*TaskRun{first, second} {
+				run.State, run.ApprovalGateType = StateNeedsHuman, "pre_merge"
+				run.JobName, run.ConcurrencyKey = run.ID+"-old-job", "shared"
+				require.NoError(t, store.Save(ctx, run))
+			}
+			newRun := New("new", "new", "44", "claude-code")
+			claimed, err := store.Claim(ctx, newRun, 1)
+			require.NoError(t, err)
+			require.False(t, claimed)
+
+			claimed, err = store.Claim(ctx, first, 1)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			claimed, err = store.Claim(ctx, second, 1)
+			require.NoError(t, err)
+			require.False(t, claimed)
+
+			require.NoError(t, first.Transition(StateSucceeded))
+			require.NoError(t, store.Save(ctx, first))
+			claimed, err = store.Claim(ctx, second, 1)
+			require.NoError(t, err)
+			assert.True(t, claimed)
+		})
+	}
 }
 
 func TestSQLiteClaimIgnoresSupersededRunningRows(t *testing.T) {

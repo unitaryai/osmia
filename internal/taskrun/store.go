@@ -114,10 +114,15 @@ func (m *MemoryStore) canClaimLocked(tr *TaskRun, maxActive int) bool {
 	}
 	active := 0
 	for _, existing := range m.store {
+		// A historical Job can reserve a story against new work without
+		// blocking another legacy approval from reclaiming capacity.
+		waitingApproval := tr.State == StateNeedsHuman && existing.State == StateNeedsHuman &&
+			(existing.ApprovalGateType == "continuation" || existing.ApprovalGateType == "pre_merge") && !existing.Claimed
 		if existing.ID == tr.ID || existing.Shadow || existing.IsTerminal() ||
+			waitingApproval ||
 			(existing.TournamentID == "" && latest[existing.IdempotencyKey].ID != existing.ID) ||
 			((existing.State == StateQueued || existing.State == StateNeedsHuman) &&
-				!existing.Claimed && (existing.ReviewPRURL == "" || existing.JobName == "")) {
+				!existing.Claimed && (existing.JobName == "" || (existing.State != StateNeedsHuman && existing.ReviewPRURL == ""))) {
 			continue
 		}
 		if sameClaimScope(&existing, tr) ||

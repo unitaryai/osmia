@@ -226,12 +226,20 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 	result := completedResult(&completed)
 	completed.Result = &result
 	completed.MergeVerificationURL = ""
+	// A progress retry checks the run's state under this lock before updating the story.
+	r.ticketProgressMu.Lock()
 	if mergeOrigin {
+		r.mu.RLock()
+		completed.PendingMarkInProgress = tr.PendingMarkInProgress
+		completed.PendingStartComment = tr.PendingStartComment
+		r.mu.RUnlock()
 		saved, err := r.taskRunStore.SaveIfState(ctx, &completed, originalState)
 		if err != nil {
+			r.ticketProgressMu.Unlock()
 			return false, fmt.Errorf("persisting verified merge release origin: %w", err)
 		}
 		if !saved {
+			r.ticketProgressMu.Unlock()
 			return false, r.adoptSuccessfulOrigin(ctx, tr)
 		}
 	}
@@ -240,6 +248,7 @@ func (r *Reconciler) persistSuccessfulTask(ctx context.Context, tr *taskrun.Task
 	tr.VerifiedMergeRequest, tr.MergeReleaseWatch = completed.VerifiedMergeRequest, completed.MergeReleaseWatch
 	tr.MergeVerificationURL = ""
 	r.mu.Unlock()
+	r.ticketProgressMu.Unlock()
 	if !mergeOrigin {
 		_ = r.saveTerminalRun(ctx, tr)
 	}

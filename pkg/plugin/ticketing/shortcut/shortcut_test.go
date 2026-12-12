@@ -838,6 +838,8 @@ func TestShortcutBackend_MarkRunInProgress_CommentListFailureIsRetryable(t *test
 				switch r.Method + " " + r.URL.Path {
 				case "GET /stories/42/comments":
 					w.WriteHeader(status)
+				case "GET /stories/42":
+					_, _ = w.Write([]byte(`{"id":42}`))
 				case "GET /member":
 					_, _ = w.Write([]byte(`{"id":"osmia"}`))
 				case "POST /stories/42/labels":
@@ -1092,6 +1094,47 @@ func TestShortcutBackend_MarkFailed(t *testing.T) {
 	}
 }
 
+func TestShortcutBackend_MarkRunFailed_HandsBackAfterLookupTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		budget time.Duration
+	}{
+		{name: "half the remaining budget", budget: 2 * time.Second},
+		{name: "two-second cap", budget: 10 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parentDeadline := time.Now().Add(tt.budget)
+			ctx, cancel := context.WithDeadline(t.Context(), parentDeadline)
+			defer cancel()
+
+			var writes []string
+			client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+				deadline, ok := r.Context().Deadline()
+				require.True(t, ok, "request must have a deadline")
+				switch request := r.Method + " " + r.URL.Path; request {
+				case "GET /stories/7/comments":
+					now := time.Now()
+					lookupBudget := min(2*time.Second, parentDeadline.Sub(now)/2)
+					assert.WithinDuration(t, now.Add(lookupBudget), deadline, 100*time.Millisecond)
+					return nil, context.DeadlineExceeded
+				case "PUT /stories/bulk", "POST /stories/7/comments":
+					assert.Equal(t, parentDeadline, deadline)
+					require.NoError(t, r.Context().Err())
+					writes = append(writes, request)
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				default:
+					t.Fatalf("unexpected request %s", request)
+					return nil, nil
+				}
+			})}
+			backend := NewShortcutBackend("tok", 500, testLogger(), WithBaseURL("http://shortcut.invalid"), WithHTTPClient(client))
+
+			require.NoError(t, backend.MarkRunFailed(ctx, "7", "run", "job gone"))
+			assert.Equal(t, []string{"PUT /stories/bulk", "POST /stories/7/comments"}, writes)
+		})
+	}
+}
+
 func TestShortcutBackend_AddComment(t *testing.T) {
 	var receivedBody map[string]string
 
@@ -1337,6 +1380,25 @@ func TestShortcutBackendExposesConfiguredCustomField(t *testing.T) {
 	assert.Equal(t, tickets[0], fetched)
 }
 
+func TestShortcutBackendBoundsCustomFieldLookupAtStartup(t *testing.T) {
+	var deadline time.Time
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		body := "[]"
+		if r.URL.Path == "/custom-fields" {
+			deadline, _ = r.Context().Deadline()
+			body = `[{"id":"key","name":"Use Case"}]`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	backend := NewShortcutBackend("", 1, testLogger(), WithBaseURL("https://shortcut.invalid"),
+		WithHTTPClient(client), WithCustomField("Use Case"))
+
+	started := time.Now()
+	require.NoError(t, backend.Init(t.Context()))
+	assert.False(t, deadline.Before(started), "the custom-field request needs a deadline")
+	assert.False(t, deadline.After(time.Now().Add(requestTimeout)))
+}
+
 func TestShortcutKeyedPollRequiresAllTriggerQueries(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1416,6 +1478,48 @@ func TestShortcutBackend_MarkRunInProgress_KeepsMappedDestinationOnRetry(t *test
 	require.EqualValues(t, 302, state.Load())
 	require.NoError(t, b.MarkRunInProgress(t.Context(), "55", "run"))
 	assert.EqualValues(t, 302, state.Load())
+}
+
+func TestShortcutBackendProgressRetryKeepsAdvancedStory(t *testing.T) {
+	state := int64(202)
+	var puts int
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, "{}"
+		switch r.Method + " " + r.URL.Path {
+		case "GET /workflows":
+			data, err := json.Marshal(twoWorkflowFixture)
+			require.NoError(t, err)
+			body = string(data)
+		case "GET /stories/55":
+			body = fmt.Sprintf(`{"id":55,"workflow_state_id":%d}`, state)
+		case "PUT /stories/55":
+			var payload map[string]int64
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+			state = payload["workflow_state_id"]
+			puts++
+			if puts == 1 {
+				status = http.StatusServiceUnavailable
+			}
+		case "GET /stories/55/comments":
+			body = "[]"
+		case "GET /member":
+			body = `{"id":"osmia"}`
+		case "POST /stories/55/comments":
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	b := NewShortcutBackend("", 0, testLogger(), WithBaseURL("https://shortcut.invalid"), WithHTTPClient(client),
+		WithWorkflowMappings([]WorkflowMapping{{TriggerState: "Ready for Dev B", InProgressState: "In Dev B"}}))
+	require.NoError(t, b.Init(t.Context()))
+	require.Error(t, b.MarkRunInProgress(t.Context(), "55", "run"))
+	require.EqualValues(t, 302, state)
+
+	state = 402
+	require.NoError(t, b.MarkRunInProgress(t.Context(), "55", "run"))
+	assert.EqualValues(t, 402, state)
+	assert.Equal(t, 1, puts)
 }
 
 func TestShortcutBackend_MemberLookupDoesNotBlockAnotherRequest(t *testing.T) {

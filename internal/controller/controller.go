@@ -92,8 +92,9 @@ type Reconciler struct {
 	reviewRestorePending          bool
 	reviewRestorePRs              map[string]struct{}
 
-	terminalMu    sync.Mutex
-	terminalSaves map[string]taskrun.TaskRun
+	terminalMu       sync.Mutex
+	terminalSaves    map[string]taskrun.TaskRun
+	ticketProgressMu sync.Mutex
 
 	mu                    sync.RWMutex
 	taskRuns              map[string]*taskrun.TaskRun // keyed by idempotency key
@@ -1078,7 +1079,7 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 					)
 				}
 			} else {
-				r.markStoryInProgress(ctx, tr)
+				r.retryMarkInProgress(ctx, tr)
 			}
 		},
 		LogMessage: "job created",
@@ -1095,10 +1096,9 @@ func (r *Reconciler) processTicket(ctx context.Context, provider string, ticket 
 	return err
 }
 
-func (r *Reconciler) markStoryInProgress(ctx context.Context, tr *taskrun.TaskRun) {
-	if err := r.markRunInProgress(ctx, tr); err != nil {
-		r.logger.ErrorContext(ctx, "failed to mark ticket in progress", "ticket_id", tr.TicketID, "error", err)
-	}
+func (r *Reconciler) queueStoryProgress(tr *taskrun.TaskRun) {
+	tr.PendingMarkInProgress = r.ticketing != nil
+	_, tr.PendingStartComment = r.ticketing.(ticketing.RunStartCommenter)
 }
 
 func (r *Reconciler) markRunInProgress(ctx context.Context, tr *taskrun.TaskRun) error {
@@ -1164,7 +1164,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 	running := make([]*taskrun.TaskRun, 0)
 	for _, tr := range r.taskRuns {
 		if (tr.State == taskrun.StateRunning && tr.JobName != "") || tr.PendingJobName != "" ||
-			(tr.PendingMarkInProgress && !tr.IsTerminal()) {
+			tr.PendingStartComment || (tr.PendingMarkInProgress && !tr.IsTerminal()) {
 			running = append(running, tr)
 		}
 	}
@@ -1174,6 +1174,7 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 		r.mu.RLock()
 		pending := tr.PendingJobName
 		checkJob := tr.State == taskrun.StateRunning
+		retryProgress := tr.PendingMarkInProgress || tr.PendingStartComment
 		r.mu.RUnlock()
 		if pending != "" {
 			r.checkUnconfirmedJob(ctx, tr, pending)
@@ -1182,7 +1183,9 @@ func (r *Reconciler) checkRunningJobs(ctx context.Context) {
 		if checkJob {
 			r.checkJobStatus(ctx, tr)
 		}
-		r.retryMarkInProgress(ctx, tr)
+		if retryProgress {
+			r.retryMarkInProgress(ctx, tr)
+		}
 	}
 }
 
@@ -1844,7 +1847,7 @@ func (r *Reconciler) finishFailedRun(ctx context.Context, tr *taskrun.TaskRun, r
 	defer r.cleanupHeartbeat(tr.ID)
 	r.terminalMu.Lock()
 	err := r.saveTerminalRunLocked(ctx, tr)
-	if err != nil && !tr.Shadow && r.ticketing != nil && r.hasTicketLifecycle(tr) {
+	if err != nil && !tr.Shadow && r.ticketing != nil && r.hasRecoveryHandback(tr) {
 		pending := r.terminalSaves[tr.ID]
 		pending.PendingMissingJobReport = true
 		r.terminalSaves[tr.ID] = pending
@@ -2212,6 +2215,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 
 	r.mu.Lock()
 	tr.JobName = job.Name
+	r.queueStoryProgress(tr)
 
 	// Persist state (includes NotificationThreadRef set above).
 	if err := r.taskRunStore.Save(ctx, tr); err != nil {
@@ -2226,7 +2230,7 @@ func (r *Reconciler) resolvePreStartApproval(ctx context.Context, tr *taskrun.Ta
 	metrics.ActiveJobs.Inc()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateRunning)).Inc()
 
-	r.markStoryInProgress(ctx, tr)
+	r.retryMarkInProgress(ctx, tr)
 
 	if r.engineEmitsStream(engineName) {
 		r.startStreamReader(ctx, tr)
@@ -3195,8 +3199,11 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, threadRef s
 	}
 	cleanupCtx := context.WithoutCancel(ctx)
 	timeout := r.approvalCleanupTimeoutOrDefault()
+	// Finish an in-flight progress write before handing back the story.
+	r.ticketProgressMu.Lock()
 	ticketCtx, cancel := context.WithTimeout(cleanupCtx, timeout)
 	markErr := r.ticketing.MarkFailed(ticketCtx, ticketID, reason.full())
+	r.ticketProgressMu.Unlock()
 	cancel()
 	if markErr != nil {
 		r.logger.ErrorContext(ctx, "failed to mark ticket failed", "ticket_id", ticketID, "error", markErr)
@@ -3220,21 +3227,23 @@ func (r *Reconciler) markTicketFailed(ctx context.Context, ticketID, threadRef s
 	return nil
 }
 
-// updateNotificationStatus updates the original notification message in-place
-// with a brief status line. This keeps the main channel clean — only the
-// original message changes, no new messages are posted.
-func (r *Reconciler) updateNotificationStatus(ctx context.Context, threadRef string, status string) {
+// updateNotificationStatus edits the original message and reports whether
+// every channel succeeded.
+func (r *Reconciler) updateNotificationStatus(ctx context.Context, threadRef string, status string) bool {
 	if threadRef == "" {
-		return
+		return true
 	}
+	updated := true
 	for _, n := range r.notifiers {
 		if err := n.UpdateMessage(ctx, threadRef, status); err != nil {
+			updated = false
 			r.logger.WarnContext(ctx, "failed to update notification status",
 				"channel", n.Name(),
 				"error", err,
 			)
 		}
 	}
+	return updated
 }
 
 // injectThreadRef adds SLACK_THREAD_TS to the engine config's Env map so that

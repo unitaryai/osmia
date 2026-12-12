@@ -87,6 +87,39 @@ func TestUnansweredPreMergeApprovalReleasesActiveJob(t *testing.T) {
 	assert.InDelta(t, before-1, testutil.ToFloat64(metrics.ActiveJobs), 0)
 }
 
+type approvalSaveDeadlineStore struct {
+	*taskrun.MemoryStore
+	firstDeadline time.Time
+	attempts      int
+}
+
+func (s *approvalSaveDeadlineStore) Save(ctx context.Context, tr *taskrun.TaskRun) error {
+	s.attempts++
+	if s.attempts == 1 {
+		s.firstDeadline, _ = ctx.Deadline()
+		return context.DeadlineExceeded
+	}
+	return s.MemoryStore.Save(ctx, tr)
+}
+
+func TestUnansweredApprovalBoundsAndRetriesTerminalSave(t *testing.T) {
+	ctx := t.Context()
+	tr := taskrun.New("tr-approval", "approval", "42", "claude-code")
+	require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+	store := &approvalSaveDeadlineStore{MemoryStore: taskrun.NewMemoryStore()}
+	r := NewReconciler(testConfig(), testLogger(), WithTaskRunStore(store))
+	r.approvalCleanupTimeout = time.Second
+
+	started := time.Now()
+	r.failUnansweredApproval(ctx, tr, "timed out")
+	assert.False(t, store.firstDeadline.Before(started), "the terminal save needs its own deadline")
+	assert.False(t, store.firstDeadline.After(time.Now().Add(time.Second)))
+	require.NoError(t, r.retryTerminalSaves(ctx))
+	saved, err := store.Get(ctx, tr.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.StateFailed, saved.State)
+}
+
 // hangingApprovalBackend never finishes cancelling, like a Slack request that
 // never gets a response, until its context ends.
 type hangingApprovalBackend struct {
@@ -167,4 +200,52 @@ func TestUnansweredApprovalDoesNotWaitForeverOnNotification(t *testing.T) {
 		t.Fatal("failing an unanswered approval waited on the notification channel without a limit")
 	}
 	assert.Equal(t, taskrun.StateFailed, tr.State)
+}
+
+type slowApprovalHandback struct {
+	*mockTicketing
+	firstStarted chan struct{}
+}
+
+func (s *slowApprovalHandback) MarkFailed(ctx context.Context, id, reason string) error {
+	delay := 100 * time.Millisecond
+	if id == "first" {
+		close(s.firstStarted)
+		delay = 150 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return s.mockTicketing.MarkFailed(ctx, id, reason)
+	}
+}
+
+func TestConcurrentRejectionsEachGetFullHandbackTimeout(t *testing.T) {
+	ctx := t.Context()
+	backend := &slowApprovalHandback{mockTicketing: newMockTicketing(nil), firstStarted: make(chan struct{})}
+	r := NewReconciler(testConfig(), testLogger(), WithTicketing(backend), WithTaskRunStore(taskrun.NewMemoryStore()))
+	r.approvalCleanupTimeout = 200 * time.Millisecond
+	for _, id := range []string{"first", "second"} {
+		tr := taskrun.New(id, id, id, "claude-code")
+		require.NoError(t, tr.Transition(taskrun.StateNeedsHuman))
+		tr.ApprovalGateType = "pre_start"
+		r.taskRuns[id] = tr
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- r.ResolveApproval(ctx, "first", false, "reviewer")
+	}()
+	select {
+	case err := <-firstDone:
+		t.Fatalf("first rejection returned before handback started: %v", err)
+	case <-backend.firstStarted:
+	}
+	secondErr := r.ResolveApproval(ctx, "second", false, "reviewer")
+	require.NoError(t, <-firstDone)
+	require.NoError(t, secondErr)
+	assert.Equal(t, []string{"first", "second"}, backend.markedFailed)
 }

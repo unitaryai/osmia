@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	defaultBaseURL = "https://api.app.shortcut.com/api/v3"
-	backendName    = "shortcut"
-	startComment   = "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
-	requestTimeout = 10 * time.Second
+	defaultBaseURL              = "https://api.app.shortcut.com/api/v3"
+	backendName                 = "shortcut"
+	startComment                = "🤖 Osmia has picked up this story and is working on it. A pull request will be opened when the task is complete."
+	requestTimeout              = 10 * time.Second
+	failureCommentLookupTimeout = 2 * time.Second
 )
 
 // Compile-time check that ShortcutBackend implements ticketing.Backend.
@@ -364,6 +365,8 @@ func (b *ShortcutBackend) registerTriggerStates(mappingIndex int, ids []int64) {
 }
 
 func (b *ShortcutBackend) resolveCustomField(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	body, err := b.doGet(ctx, b.baseURL+"/custom-fields")
 	if err != nil {
 		return fmt.Errorf("listing Shortcut custom fields: %w", err)
@@ -859,9 +862,9 @@ func findDoneStateInWorkflow(wf *scWorkflow) (int64, error) {
 	return 0, fmt.Errorf("no done-type state found in workflow %q", wf.Name)
 }
 
-// resolveInProgressStateName returns the destination for the current trigger
-// state and reports whether the story is already at a configured destination.
-func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string) (string, bool, error) {
+// resolveInProgressStateName returns the destination and reports whether the
+// story should keep its current state.
+func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticketID string, requireTrigger bool) (string, bool, error) {
 	if len(b.workflowMappings) == 0 {
 		return b.inProgressStateName, false, nil
 	}
@@ -873,6 +876,9 @@ func (b *ShortcutBackend) resolveInProgressStateName(ctx context.Context, ticket
 
 	if index, ok := b.triggerMappingByStateID[story.WorkflowStateID]; ok {
 		return b.workflowMappings[index].InProgressState, false, nil
+	}
+	if requireTrigger {
+		return "", true, nil
 	}
 	for _, wf := range b.workflows {
 		for _, state := range wf.States {
@@ -910,7 +916,7 @@ func (b *ShortcutBackend) MarkInProgress(ctx context.Context, ticketID string) e
 			slog.String("error", err.Error()),
 		)
 	}
-	return b.moveStoryInProgress(ctx, ticketID)
+	return b.moveStoryInProgress(ctx, ticketID, false)
 }
 
 // MarkRunInProgress checks for an existing task-run start comment before updating the story.
@@ -919,7 +925,10 @@ func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskR
 		return b.MarkInProgress(ctx, ticketID)
 	}
 	commentErr := b.RetryRunStartComment(ctx, ticketID, taskRunID)
-	if err := b.moveStoryInProgress(ctx, ticketID); err != nil {
+	if err := b.moveStoryInProgress(ctx, ticketID, true); err != nil {
+		if commentErr != nil {
+			return errors.Join(commentErr, fmt.Errorf("%w: %w", ticketing.ErrRunStatusPending, err))
+		}
 		return err
 	}
 	return commentErr
@@ -928,7 +937,12 @@ func (b *ShortcutBackend) MarkRunInProgress(ctx context.Context, ticketID, taskR
 // RetryRunStartComment ensures the run has a start comment without moving the story.
 func (b *ShortcutBackend) RetryRunStartComment(ctx context.Context, ticketID, taskRunID string) error {
 	if err := b.postStartComment(ctx, ticketID, taskRunID); err != nil {
-		// A comment endpoint's 404 does not mean the story is gone.
+		if errors.Is(err, ticketing.HTTPStatusError(http.StatusNotFound)) {
+			if _, storyErr := b.fetchStory(ctx, ticketID); errors.Is(storyErr, ticketing.HTTPStatusError(http.StatusNotFound)) {
+				return storyErr
+			}
+		}
+		// Only a 404 from the story endpoint makes the comment unnecessary.
 		return fmt.Errorf("%w on story %s: %v", ticketing.ErrRunStartCommentPending, ticketID, err)
 	}
 	return nil
@@ -936,28 +950,36 @@ func (b *ShortcutBackend) RetryRunStartComment(ctx context.Context, ticketID, ta
 
 func (b *ShortcutBackend) postStartComment(ctx context.Context, ticketID, taskRunID string) error {
 	marker := fmt.Sprintf("<!-- osmia-start:%x -->", sha256.Sum256([]byte(taskRunID)))
+	exists, err := b.hasStoryComment(ctx, ticketID, marker)
+	if err != nil || exists {
+		return err
+	}
+	return b.AddComment(ctx, ticketID, startComment+"\n\n"+marker)
+}
+
+func (b *ShortcutBackend) hasStoryComment(ctx context.Context, ticketID, marker string) (bool, error) {
 	endpoint := fmt.Sprintf("%s/stories/%s/comments", b.baseURL, url.PathEscape(ticketID))
 	body, err := b.doGet(ctx, endpoint)
 	if err != nil {
-		return fmt.Errorf("listing story comments: %w", err)
+		return false, fmt.Errorf("listing story comments: %w", err)
 	}
 	var comments []struct {
 		AuthorID string `json:"author_id"`
 		Text     string `json:"text"`
 	}
 	if err := json.Unmarshal(body, &comments); err != nil {
-		return fmt.Errorf("decoding story comments: %w", err)
+		return false, fmt.Errorf("decoding story comments: %w", err)
 	}
 	memberID, err := b.authenticatedMemberID(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, existing := range comments {
 		if existing.AuthorID == memberID && slices.Contains(strings.Split(existing.Text, "\n"), marker) {
-			return nil
+			return true, nil
 		}
 	}
-	return b.AddComment(ctx, ticketID, startComment+"\n\n"+marker)
+	return false, nil
 }
 
 func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, error) {
@@ -986,13 +1008,13 @@ func (b *ShortcutBackend) authenticatedMemberID(ctx context.Context) (string, er
 	return b.tokenMemberID, nil
 }
 
-func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string) error {
+func (b *ShortcutBackend) moveStoryInProgress(ctx context.Context, ticketID string, requireTrigger bool) error {
 	// Determine which in-progress state name to use for this story.
-	inProgressStateName, alreadyMoved, err := b.resolveInProgressStateName(ctx, ticketID)
+	inProgressStateName, skipMove, err := b.resolveInProgressStateName(ctx, ticketID, requireTrigger)
 	if err != nil {
 		return fmt.Errorf("resolving in-progress state for story %s: %w", ticketID, err)
 	}
-	if alreadyMoved {
+	if skipMove {
 		return nil
 	}
 
@@ -1065,14 +1087,42 @@ func (b *ShortcutBackend) MarkComplete(ctx context.Context, ticketID string, res
 
 // MarkFailed labels the story, applies any configured handback, and posts the failure reason.
 func (b *ShortcutBackend) MarkFailed(ctx context.Context, ticketID string, reason string) error {
+	return b.markFailed(ctx, ticketID, reason, "")
+}
+
+// MarkRunFailed records a failure for the given task run, checking for an existing failure comment.
+func (b *ShortcutBackend) MarkRunFailed(ctx context.Context, ticketID, taskRunID, reason string) error {
+	marker := fmt.Sprintf("<!-- osmia-failure:%x -->", sha256.Sum256([]byte(taskRunID)))
+	return b.markFailed(ctx, ticketID, reason, marker)
+}
+
+func (b *ShortcutBackend) markFailed(ctx context.Context, ticketID, reason, marker string) error {
 	storyID, err := strconv.ParseInt(ticketID, 10, 64)
 	if err != nil || storyID <= 0 {
-		return fmt.Errorf("invalid Shortcut story ID %q", ticketID)
+		return fmt.Errorf("%w: Shortcut story ID %q", ticketing.ErrInvalidTicketID, ticketID)
+	}
+	comment := fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason)
+	if marker != "" {
+		// Leave at least half of the remaining deadline for the handback.
+		lookupTimeout := failureCommentLookupTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			lookupTimeout = min(lookupTimeout, time.Until(deadline)/2)
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
+		exists, err := b.hasStoryComment(lookupCtx, ticketID, marker)
+		cancel()
+		if exists {
+			return nil
+		}
+		if err != nil {
+			b.logger.WarnContext(ctx, "could not check for an existing failure comment", "ticket_id", ticketID, "error", err)
+		}
+		comment += "\n\n" + marker
 	}
 	if err := b.updateFailedStory(ctx, storyID); err != nil {
 		return err
 	}
-	return b.AddComment(ctx, ticketID, fmt.Sprintf("Task failed.\n\n**Reason:** %s", reason))
+	return b.AddComment(ctx, ticketID, comment)
 }
 
 func (b *ShortcutBackend) handbackEnabled() bool {

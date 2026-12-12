@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"testing"
 	"time"
 
@@ -18,8 +19,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/pkg/plugin/ticketing"
 )
 
 func TestReleaseTrainRecoversClaimBeforeCreate(t *testing.T) {
@@ -84,6 +87,60 @@ func TestReleaseTrainRecoversClaimBeforeCreate(t *testing.T) {
 				job := f.waitForTrainJob(reopened, first, taskrun.StateRunning)
 				assert.Equal(t, id, job.Labels[jobbuilder.LabelTaskRunID])
 			}
+			assert.Equal(t, 1, f.releaseCreateCount())
+		})
+	}
+}
+
+func TestReleaseTrainRecoversExpiredClaimWhenNewerLegacyStoryHasNoKey(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		deleted bool
+		watch   taskrun.MergeReleaseWatch
+	}{
+		{name: "deleted story", deleted: true, watch: taskrun.MergeReleaseClosed},
+		{name: "empty concurrency field", watch: taskrun.MergeReleasePending},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.cfg.GuardRails.MaxConcurrentJobs = 1
+			f.cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+			store := f.openStore()
+			newest := saveObservedReleaseOrigin(t, store)
+			older := *newest
+			older.ID, older.IdempotencyKey, older.TicketID = "older", "older", "41"
+			older.ConcurrencyKey = "shared"
+			older.ObservedMerge = &taskrun.ObservedMerge{SHA: "older-sha", MergedAt: releaseAttemptFinish.Add(-time.Minute)}
+			require.NoError(t, store.Save(f.ctx, &older))
+
+			reopened := f.openStore()
+			var backend ticketing.Backend = fetchingShortcut{newMockTicketing(nil), ""}
+			if scenario.deleted {
+				backend = recoveryKeyLookup{newMockTicketing(nil), func(context.Context) error {
+					return ticketing.HTTPStatusError(http.StatusNotFound)
+				}}
+			}
+			r := NewReconciler(f.cfg, testLogger(), WithTaskRunStore(reopened), WithK8sClient(f.kube),
+				WithNamespace(releaseNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)),
+				WithSCMBackend(f.scm), WithTicketing(backend))
+			r.mergeReleaseClock = f.clock
+			claim, err := r.newMergeReleaseClaim(&older, observedReleaseKey(&older))
+			require.NoError(t, err)
+			claimed, err := store.Claim(f.ctx, claim, 1)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			f.clock.Step(10 * time.Minute)
+
+			require.True(t, r.recoverJobs(f.ctx))
+			r.pollMergeReleaseWork(f.ctx)
+
+			saved, err := reopened.Get(f.ctx, claim.ID)
+			require.NoError(t, err)
+			assert.Equal(t, taskrun.StateRunning, saved.State)
+			assert.True(t, saved.MergeRelease.ClaimedAt.After(claim.MergeRelease.ClaimedAt))
+			queued, err := reopened.Get(f.ctx, newest.ID)
+			require.NoError(t, err)
+			assert.Equal(t, scenario.watch, queued.MergeReleaseWatch)
 			assert.Equal(t, 1, f.releaseCreateCount())
 		})
 	}

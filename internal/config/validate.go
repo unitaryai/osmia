@@ -10,6 +10,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/unitaryai/osmia/internal/agentstream/adapters"
@@ -276,6 +277,11 @@ func (c *Config) Validate() error {
 		if msgs := apivalidation.ValidateServiceAccountName(name, false); len(msgs) > 0 {
 			return field.Invalid(field.NewPath("execution", "service_account_name"), name, strings.Join(msgs, "; "))
 		}
+	}
+
+	// Reject a malformed agent node selector at startup, for the same reason.
+	if errs := metav1validation.ValidateLabels(c.Execution.NodeSelector, field.NewPath("execution", "node_selector")); len(errs) > 0 {
+		return errs.ToAggregate()
 	}
 
 	if err := validateNonNegativeFloat("guardrails.max_job_duration_minutes", float64(c.GuardRails.MaxJobDurationMinutes)); err != nil {

@@ -774,6 +774,8 @@ execution:
   pod_annotations:            # added to every agent pod (job and sandbox backends)
     karpenter.sh/do-not-disrupt: "true"
   service_account_name: osmia-agent   # every agent pod runs as this account (job and sandbox backends)
+  node_selector:              # every agent pod runs only on nodes with these labels (job and sandbox backends)
+    topology.kubernetes.io/zone: eu-west-1b
 ```
 
 ### Keeping the autoscaler away from running work
@@ -792,6 +794,22 @@ podAnnotations:
 ```
 
 The controller tracks running agent jobs in memory, so moving it while a job is running orphans that job.
+
+### Choosing the nodes agents run on
+
+By default the scheduler places an agent pod on any node that will take it. When agents must run on particular nodes, for example in the one availability zone a private system answers from, name those nodes' labels:
+
+```yaml
+execution:
+  node_selector:
+    topology.kubernetes.io/zone: eu-west-1b
+```
+
+Every agent pod on the `job` and `sandbox` backends then gets that node selector, and a node must carry every label listed. An invalid label key or value is rejected when the config is loaded at startup. With the Helm chart, set it as `config.execution.node_selector`.
+
+Agent pods still tolerate the `osmia.io/agent` taint, so a dedicated agent node pool keeps working as long as it can provide nodes with these labels. If no node matches and none can be added, agent pods stay `Pending` until the job times out.
+
+The controller pod is placed separately, through the Helm chart's `nodeSelector` value.
 
 ### Giving agents a cloud identity
 

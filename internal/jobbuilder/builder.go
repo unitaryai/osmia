@@ -46,6 +46,7 @@ type JobBuilder struct {
 	namespace          string
 	podAnnotations     map[string]string
 	serviceAccountName string
+	nodeSelector       map[string]string
 }
 
 // Option configures a JobBuilder.
@@ -64,6 +65,14 @@ func WithPodAnnotations(annotations map[string]string) Option {
 func WithServiceAccountName(name string) Option {
 	return func(b *JobBuilder) {
 		b.serviceAccountName = name
+	}
+}
+
+// WithNodeSelector places every agent pod the builder creates on nodes
+// carrying these labels. Empty leaves the scheduler free to choose.
+func WithNodeSelector(selector map[string]string) Option {
+	return func(b *JobBuilder) {
+		b.nodeSelector = selector
 	}
 }
 
@@ -136,6 +145,7 @@ func (b *JobBuilder) Build(taskRunID string, engineName string, spec *engine.Exe
 					ServiceAccountName:           b.serviceAccountName,
 					AutomountServiceAccountToken: ptrBool(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
+					NodeSelector:                 b.nodeSelector,
 					SecurityContext: &corev1.PodSecurityContext{
 						FSGroup: &fsGroup,
 					},

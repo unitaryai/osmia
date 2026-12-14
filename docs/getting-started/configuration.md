@@ -807,7 +807,7 @@ execution:
 
 Every agent pod on the `job` and `sandbox` backends then gets that node selector, and a node must carry every label listed. An invalid label key or value is rejected when the config is loaded at startup. With the Helm chart, set it as `config.execution.node_selector`.
 
-Agent pods still tolerate the `osmia.io/agent` taint, so a dedicated agent node pool keeps working as long as it can provide nodes with these labels. If no node matches and none can be added, agent pods stay `Pending` until the job times out.
+Agent pods still tolerate the `osmia.io/agent` taint, so a dedicated agent node pool keeps working as long as it can provide nodes with these labels. If no node matches and none can be added, agent pods stay `Pending`: until the job's deadline when one is configured, and indefinitely when none is.
 
 The controller pod is placed separately, through the Helm chart's `nodeSelector` value.
 

@@ -2767,7 +2767,11 @@ func (r *Reconciler) startStreamReaderLocked(tr *taskrun.TaskRun, format *adapte
 			}
 			r.mu.Lock()
 			if r.streamDone[tr.ID] == done && tr.JobName == jobName {
-				result := taskResultFromEvent(re, lastCost)
+				cost := lastCost
+				if format.FinalResult {
+					cost = commandRunCost(re, cost)
+				}
+				result := taskResultFromEvent(re, cost)
 				if format.FinalResult {
 					r.commandStreams[tr.ID] = commandStreamState{podUID: podUID, result: result}
 				} else {

@@ -201,6 +201,11 @@ type ExecutionConfig struct {
 	// already exist in the namespace the jobs run in. Empty leaves the pod on
 	// the namespace's default account.
 	ServiceAccountName string `yaml:"service_account_name,omitempty"`
+	// NodeSelector is the node selector of every agent job's pod, so agents
+	// run only on nodes carrying these labels: one availability zone, say,
+	// when a system the agents reach answers only from there. Empty leaves
+	// the scheduler free to choose.
+	NodeSelector map[string]string `yaml:"node_selector,omitempty"`
 }
 
 // SandboxConfig holds settings for gVisor-based sandboxed execution.

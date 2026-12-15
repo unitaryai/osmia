@@ -92,10 +92,11 @@ type CallbacksConfig struct {
 
 // MergeReleaseConfig runs an installation-configured command after a merge.
 type MergeReleaseConfig struct {
-	Enabled        bool     `yaml:"enabled"`
-	Command        []string `yaml:"command"`
-	AllowedAuthors []string `yaml:"allowed_authors"`
-	TargetBranch   string   `yaml:"target_branch"`
+	Enabled               bool     `yaml:"enabled"`
+	Command               []string `yaml:"command"`
+	AllowedAuthors        []string `yaml:"allowed_authors"`
+	TargetBranch          string   `yaml:"target_branch"`
+	ActiveDeadlineSeconds int      `yaml:"active_deadline_seconds,omitempty"`
 }
 
 // ReviewResponseConfig configures the PR/MR review comment response subsystem.

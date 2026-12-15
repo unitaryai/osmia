@@ -58,6 +58,8 @@ func TestLoadMergeRelease(t *testing.T) {
 	const release = releaseCommand + authors + target
 	for _, tt := range []struct{ name, yaml, wantError string }{
 		{"independent of review response", commandEngine + enabled + release, ""},
+		{"negative deadline", commandEngine + enabled + release + "  active_deadline_seconds: -1\n", "merge_release.active_deadline_seconds"},
+		{"negative deadline when disabled", "merge_release:\n  active_deadline_seconds: -1\n", "merge_release.active_deadline_seconds"},
 		{"missing command engine", enabled + releaseCommand, "requires engines.command"},
 		{"empty argv", commandEngine + enabled + "  command: []\n", "must contain an executable"},
 		{"missing authors", commandEngine + enabled + releaseCommand + target, "merge_release.allowed_authors"},
@@ -190,12 +192,13 @@ func TestValidatePromptEngineRoles(t *testing.T) {
 
 func TestMergeReleaseRequiresJobDeadline(t *testing.T) {
 	for _, tt := range []struct {
-		name                             string
-		commandSeconds, guardRailMinutes int
+		name                                             string
+		commandSeconds, releaseSeconds, guardRailMinutes int
 	}{
 		{name: "no deadline"},
 		{name: "command deadline", commandSeconds: 60},
 		{name: "guard rail deadline", guardRailMinutes: 1},
+		{name: "release deadline", releaseSeconds: 60},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := Config{
@@ -206,10 +209,11 @@ func TestMergeReleaseRequiresJobDeadline(t *testing.T) {
 				GuardRails: GuardRailsConfig{MaxJobDurationMinutes: tt.guardRailMinutes},
 				MergeRelease: MergeReleaseConfig{
 					Enabled: true, Command: []string{"tool", "release"}, AllowedAuthors: []string{"publisher-bot"}, TargetBranch: "main",
+					ActiveDeadlineSeconds: tt.releaseSeconds,
 				},
 			}
 			err := cfg.Validate()
-			if tt.commandSeconds == 0 && tt.guardRailMinutes == 0 {
+			if tt.commandSeconds == 0 && tt.releaseSeconds == 0 && tt.guardRailMinutes == 0 {
 				require.ErrorContains(t, err, "merge_release requires a positive job deadline")
 			} else {
 				require.NoError(t, err)

@@ -957,9 +957,10 @@ merge_release:
   command: [tool, release]
   allowed_authors: [publisher-bot]
   target_branch: main
+  active_deadline_seconds: 18000
 ```
 
-Set a positive Job deadline with `engines.command.active_deadline_seconds` or `guardrails.max_job_duration_minutes`. The command engine's explicit deadline takes precedence.
+Set `merge_release.active_deadline_seconds` to a positive number of seconds to give release Jobs their own deadline. Omit it or set it to zero to inherit `engines.command.active_deadline_seconds`. A positive `guardrails.max_job_duration_minutes` caps the selected deadline and supplies the deadline when both settings are unset or zero. Enabled merge releases require a positive deadline from at least one of these settings.
 
 The successful command attempt must report an open or merged request in the ticket's repository, from the branch named by `scm.branch_prefix` followed by the ticket ID. Set `allowed_authors` to the tool's SCM publishing usernames and `target_branch` to the release branch. SCM must confirm the author, target and creation time, from container start through two minutes after termination. Osmia retries temporary SCM lookup failures and waits for the container termination time. If it cannot arm a release because verification rejects the request, the SCM backend is missing, or SCM denies access, it completes the task and comments on the ticket with `release not armed: <reason>`. Osmia processes an already merged request as soon as it verifies it.
 

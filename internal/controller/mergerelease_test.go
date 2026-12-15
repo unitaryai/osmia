@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -60,10 +61,12 @@ func TestShadowCommandDoesNotRelease(t *testing.T) {
 }
 
 func TestMergeReleaseOrigin(t *testing.T) {
+	const creationReason = "the scm request was not created during this attempt"
+	olderRequest := func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptStart.Add(-time.Second) }
 	for _, tt := range []struct {
-		name, branch, requestURL, reason string
-		status                           func(*scm.PullRequest)
-		prior, wantWatch                 bool
+		name, branch, requestURL, reason, reportedHead string
+		status                                         func(*scm.PullRequest)
+		prior, wantWatch                               bool
 	}{
 		{name: "verified", wantWatch: true},
 		{name: "wrong reported repository", requestURL: "https://gitlab.com/other/repo/-/merge_requests/42"},
@@ -75,15 +78,24 @@ func TestMergeReleaseOrigin(t *testing.T) {
 		{name: "source repository is a fork", status: func(pr *scm.PullRequest) { pr.SourceProjectID = 13 }},
 		{name: "closed unmerged", status: func(pr *scm.PullRequest) { pr.State = "closed" }},
 		{name: "wrong author", reason: "the scm request author is not allowed", status: func(pr *scm.PullRequest) { pr.Author = "osmia-scm" }},
-		{name: "old request", reason: "the scm request was not created during this attempt", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptStart.Add(-time.Second) }},
+		{name: "old request with matching head", reportedHead: strings.ToUpper(releaseSHA), status: olderRequest, wantWatch: true},
+		{name: "old request with no reported head", reason: creationReason, status: olderRequest},
+		{name: "old request with different head", reportedHead: strings.Repeat("b", 40), reason: creationReason, status: olderRequest},
+		{name: "old request with matching abbreviated head", reportedHead: releaseSHA[:7], reason: creationReason, status: func(pr *scm.PullRequest) {
+			olderRequest(pr)
+			pr.HeadSHA = releaseSHA[:7]
+		}},
 		{name: "creation at the upper bound", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptFinish.Add(2 * time.Minute) }, wantWatch: true},
-		{name: "creation later than the upper bound", status: func(pr *scm.PullRequest) { pr.CreatedAt = releaseAttemptFinish.Add(2*time.Minute + time.Nanosecond) }},
+		{name: "creation later than the upper bound", reportedHead: releaseSHA, reason: creationReason, status: func(pr *scm.PullRequest) {
+			pr.CreatedAt = releaseAttemptFinish.Add(2*time.Minute + time.Nanosecond)
+		}},
 		{name: "retargeted before verification", reason: "the scm request targets a different branch", status: func(pr *scm.PullRequest) { pr.BaseBranch = "other" }},
 		{name: "only an earlier attempt reported the request", prior: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
 			status := openReleaseRequest()
+			status.HeadSHA = releaseSHA
 			if tt.status != nil {
 				tt.status(&status)
 			}
@@ -99,6 +111,9 @@ func TestMergeReleaseOrigin(t *testing.T) {
 				branch, request = "", ""
 			}
 			f.originLog = releaseOriginLog(branch, request)
+			if tt.reportedHead != "" {
+				f.originLog = strings.TrimSuffix(f.originLog, "}") + fmt.Sprintf(`,"head_sha":%q}`, tt.reportedHead)
+			}
 			store := f.openStore()
 			r, poller, tb, stop := f.start(store)
 			runID := f.finishOriginJob(r, tt.prior)
@@ -111,6 +126,8 @@ func TestMergeReleaseOrigin(t *testing.T) {
 				assert.Equal(t, []string{"release not armed: " + tt.reason}, tb.comments["T-1"])
 			}
 			assert.Equal(t, tt.wantWatch, poller.IsTracked(releaseRequest))
+			require.NotNil(t, run.Result)
+			assert.Equal(t, tt.reportedHead, run.Result.HeadSHA)
 			if tt.wantWatch {
 				assert.Equal(t, &taskrun.VerifiedMergeRequest{
 					URL: releaseRequest, Backend: "gitlab", Instance: "https://scm.example/api/v4", ProjectID: 12, Number: 42, TargetBranch: "main",

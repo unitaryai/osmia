@@ -24,6 +24,8 @@ import (
 
 var mergeRequestPath = regexp.MustCompile(`^(/(?:[\w.-]+/[\w.-]+/pull|(?:[\w.-]+/)+[\w.-]+/-/merge_requests))/([1-9][0-9]*)/?$`)
 
+var fullCommitSHA = regexp.MustCompile(`(?i)^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
 type mergeReleaseCandidate struct {
 	requestURL string
 	number     int
@@ -121,8 +123,10 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 	if !slices.Contains(r.config.MergeRelease.AllowedAuthors, status.Author) {
 		return nil, fmt.Errorf("the scm request author is not allowed")
 	}
-	if status.CreatedAt.IsZero() || status.CreatedAt.Before(*tr.AttemptStartedAt) ||
-		status.CreatedAt.After(tr.AttemptFinishedAt.Add(mergeRequestClockSkew)) {
+	head := tr.Result.HeadSHA
+	if status.CreatedAt.IsZero() || status.CreatedAt.After(tr.AttemptFinishedAt.Add(mergeRequestClockSkew)) ||
+		(status.CreatedAt.Before(*tr.AttemptStartedAt) &&
+			(!fullCommitSHA.MatchString(head) || !strings.EqualFold(head, status.HeadSHA))) {
 		return nil, fmt.Errorf("the scm request was not created during this attempt")
 	}
 	if status.BaseBranch != r.config.MergeRelease.TargetBranch {

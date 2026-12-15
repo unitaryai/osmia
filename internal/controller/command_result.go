@@ -259,6 +259,7 @@ func taskResultFromEvent(result *agentstream.ResultEvent, cost agentstream.CostE
 		Summary:         result.Summary,
 		MergeRequestURL: result.MergeRequestURL,
 		BranchName:      result.BranchName,
+		HeadSHA:         result.HeadSHA,
 		RawStructured:   result.RawStructured,
 		RawResult:       result.RawLine,
 		CostEstimateUSD: cost.CostUSD,

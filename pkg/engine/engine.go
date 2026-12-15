@@ -24,6 +24,7 @@ type TaskResult struct {
 	Success         bool        `json:"success"`
 	MergeRequestURL string      `json:"merge_request_url,omitempty"`
 	BranchName      string      `json:"branch_name,omitempty"`
+	HeadSHA         string      `json:"head_sha,omitempty"`
 	Summary         string      `json:"summary"`
 	TokenUsage      *TokenUsage `json:"token_usage,omitempty"`
 	CostEstimateUSD float64     `json:"cost_estimate_usd,omitempty"`

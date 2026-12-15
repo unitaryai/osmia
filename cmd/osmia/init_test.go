@@ -288,6 +288,56 @@ func TestInitApprovalBackend_UnsupportedReturnsError(t *testing.T) {
 
 // ── SCM backends ──────────────────────────────────────────────────────────────
 
+func TestInitSCM(t *testing.T) {
+	configured := config.SCMConfig{
+		Backend: "gitlab",
+		Config:  map[string]any{"token_secret": "scm-token"},
+	}
+	routed := config.SCMConfig{Backends: []config.SCMBackendEntry{
+		{Match: "gitlab.example.com", Backend: configured.Backend, Config: configured.Config},
+		{Match: "github.com", Backend: "github", Config: map[string]any{"token_secret": "other-scm-token"}},
+	}}
+
+	for _, tt := range []struct {
+		name        string
+		scm         config.SCMConfig
+		enabled     bool
+		secret      bool
+		wantErr     bool
+		wantBackend bool
+		wantRouter  bool
+	}{
+		{name: "required backend with missing secret", scm: configured, enabled: true, wantErr: true},
+		{name: "required backend with available secret", scm: configured, enabled: true, secret: true, wantBackend: true},
+		{name: "required backend unconfigured", enabled: true, wantErr: true},
+		{name: "required router with one missing secret", scm: routed, enabled: true, secret: true, wantErr: true},
+		{name: "optional backend with missing secret", scm: configured},
+		{name: "optional backend unconfigured"},
+		{name: "optional router skips backend with missing secret", scm: routed, secret: true, wantRouter: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			secrets := map[string]map[string]string{}
+			if tt.secret {
+				secrets["scm-token"] = map[string]string{"token": "test-token"}
+			}
+			cfg := &config.Config{
+				SCM:          tt.scm,
+				MergeRelease: config.MergeReleaseConfig{Enabled: tt.enabled},
+			}
+
+			router, backend, err := initSCM(cfg, fakeClient(secrets), testNamespace, testLogger())
+
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantRouter, router != nil)
+			assert.Equal(t, tt.wantBackend, backend != nil)
+		})
+	}
+}
+
 func TestInitSCMBackend_GitHub(t *testing.T) {
 	k8s := fakeClient(map[string]map[string]string{
 		"osmia-scm-token": {"token": "ghp_scm_fake"},

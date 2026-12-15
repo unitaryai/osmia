@@ -1,0 +1,1 @@
+When merge releases are enabled, Osmia exits at startup if no SCM backend is configured or a configured backend fails to initialise. Kubernetes can then restart Osmia once the required SCM Secret is available.

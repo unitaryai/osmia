@@ -220,6 +220,9 @@ func (r *Reconciler) buildMergeReleaseJob(ctx context.Context, tr *taskrun.TaskR
 	}
 	cfg := *r.config.Engines.Command
 	cfg.Command = r.config.MergeRelease.Command
+	if deadline := r.config.MergeRelease.ActiveDeadlineSeconds; deadline > 0 {
+		cfg.ActiveDeadlineSeconds = deadline
+	}
 	task := engine.Task{ID: tr.TicketID, TicketID: tr.TicketID, TaskRunID: tr.ID, RepoURL: tr.RepoURL}
 	spec, err := command.New(cfg).BuildExecutionSpec(task, r.baseEngineConfig(ctx, command.Name))
 	if err != nil {

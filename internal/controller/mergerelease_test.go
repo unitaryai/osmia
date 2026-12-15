@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/unitaryai/osmia/internal/config"
@@ -168,6 +169,40 @@ func TestMergeReleaseOriginPersistenceIsRetried(t *testing.T) {
 	require.Eventually(t, func() bool { return poller.IsTracked(releaseRequest) }, 5*time.Second, 5*time.Millisecond)
 	stop()
 	assert.Equal(t, []string{"T-1"}, tb.markedComplete)
+}
+
+func TestMergeReleaseJobDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name                         string
+		releaseSeconds, guardMinutes int
+		wantSeconds                  int64
+	}{
+		{name: "inherits command deadline", wantSeconds: 7200},
+		{name: "uses release deadline", releaseSeconds: 18000, wantSeconds: 18000},
+		{name: "caps release deadline", releaseSeconds: 18000, guardMinutes: 240, wantSeconds: 14400},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.cfg.Engines.Command.ActiveDeadlineSeconds = 7200
+			f.cfg.GuardRails.MaxJobDurationMinutes = tt.guardMinutes
+			if tt.releaseSeconds > 0 {
+				require.NoError(t, yaml.Unmarshal([]byte(fmt.Sprintf("active_deadline_seconds: %d", tt.releaseSeconds)), &f.cfg.MergeRelease))
+			}
+			r := NewReconciler(f.cfg, f.logger, WithK8sClient(f.kube), WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)))
+			run := taskrun.New("release-1", releaseTestKey, "T-1", command.Name)
+			run.RepoURL = releaseRepo
+			run.MergeRelease = &taskrun.MergeRelease{
+				Request: taskrun.VerifiedMergeRequest{URL: releaseRequest},
+				SHA:     releaseSHA,
+			}
+
+			job, err := r.buildMergeReleaseJob(f.ctx, run)
+			require.NoError(t, err)
+			require.NotNil(t, job.Spec.ActiveDeadlineSeconds)
+			assert.Equal(t, tt.wantSeconds, *job.Spec.ActiveDeadlineSeconds)
+			assert.Equal(t, 7200, f.cfg.Engines.Command.ActiveDeadlineSeconds)
+		})
+	}
 }
 
 func TestMergeRelease(t *testing.T) {

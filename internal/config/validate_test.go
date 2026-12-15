@@ -36,6 +36,36 @@ func TestValidate_PodAnnotations(t *testing.T) {
 	}
 }
 
+// TestValidate_NodeSelector pins that a malformed agent node selector is
+// rejected at startup, rather than surfacing as every agent Job failing.
+func TestValidate_NodeSelector(t *testing.T) {
+	tests := []struct {
+		name     string
+		selector map[string]string
+		wantErr  bool
+	}{
+		{name: "none configured", selector: nil},
+		{name: "valid zone label", selector: map[string]string{"topology.kubernetes.io/zone": "eu-west-1b"}},
+		{name: "invalid key", selector: map[string]string{"not a valid key!": "eu-west-1b"}, wantErr: true},
+		{name: "invalid value", selector: map[string]string{"topology.kubernetes.io/zone": "not a valid value!"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Execution: ExecutionConfig{NodeSelector: tt.selector}}
+
+			err := cfg.Validate()
+
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "execution.node_selector")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
 // TestValidate_ShortcutLabels checks webhook compatibility and rejects blank labels.
 func TestValidate_ShortcutLabels(t *testing.T) {
 	labels := map[string]any{"labels": []any{"team-a"}}

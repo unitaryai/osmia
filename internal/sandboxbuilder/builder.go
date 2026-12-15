@@ -53,6 +53,7 @@ type SandboxBuilder struct {
 	cfg                config.SandboxConfig
 	podAnnotations     map[string]string
 	serviceAccountName string
+	nodeSelector       map[string]string
 }
 
 // Option configures a SandboxBuilder.
@@ -71,6 +72,14 @@ func WithPodAnnotations(annotations map[string]string) Option {
 func WithServiceAccountName(name string) Option {
 	return func(b *SandboxBuilder) {
 		b.serviceAccountName = name
+	}
+}
+
+// WithNodeSelector places every sandboxed agent pod on nodes carrying these
+// labels. Empty leaves the scheduler free to choose.
+func WithNodeSelector(selector map[string]string) Option {
+	return func(b *SandboxBuilder) {
+		b.nodeSelector = selector
 	}
 }
 
@@ -178,6 +187,7 @@ func (b *SandboxBuilder) Build(taskRunID string, engineName string, spec *engine
 					ServiceAccountName:           b.serviceAccountName,
 					AutomountServiceAccountToken: ptrBool(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
+					NodeSelector:                 b.nodeSelector,
 					Tolerations: []corev1.Toleration{
 						{
 							Key:      taintKey,

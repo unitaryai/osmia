@@ -113,9 +113,9 @@ type TaskRun struct {
 	Result      *engine.TaskResult `json:"result,omitempty"`
 	// PendingJobName identifies a submitted Job whose launch is not yet confirmed.
 	PendingJobName string `json:"pending_job_name,omitempty"`
-	// PendingMarkInProgress records a ticket update still due after adopting a Job.
+	// PendingMarkInProgress records a ticket status update still due.
 	PendingMarkInProgress bool `json:"pending_mark_in_progress,omitempty"`
-	// PendingStartComment limits the pending progress update to the comment.
+	// PendingStartComment records a run's start comment still due.
 	PendingStartComment bool `json:"pending_start_comment,omitempty"`
 	// PendingMissingJobReport records a failure update still due after releasing the claim.
 	PendingMissingJobReport bool `json:"pending_missing_job_report,omitempty"`

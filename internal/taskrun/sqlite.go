@@ -91,7 +91,9 @@ func decodeStoredTaskRun(data []byte) (*TaskRun, error) {
 // runs auto-migration to ensure the task_runs table exists. Use ":memory:"
 // for an in-memory database (useful for tests).
 func NewSQLiteStore(ctx context.Context, path string, logger *slog.Logger) (*SQLiteStore, error) {
-	dsn := url.URL{Scheme: "file", Path: path, OmitHost: true, RawQuery: "_txlock=immediate"}
+	// Apply the timeout on every connection, including replacements opened by database/sql.
+	options := url.Values{"_txlock": {"immediate"}, "_pragma": {"busy_timeout=5000"}}
+	dsn := url.URL{Scheme: "file", Path: path, OmitHost: true, RawQuery: options.Encode()}
 	if path == ":memory:" {
 		dsn.Path, dsn.Opaque = "", ":memory:"
 	}
@@ -110,13 +112,6 @@ func NewSQLiteStore(ctx context.Context, path string, logger *slog.Logger) (*SQL
 	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("setting wal mode: %w", err)
-	}
-
-	// Give concurrent callers a busy timeout so they queue and retry on
-	// SQLITE_BUSY rather than failing immediately.
-	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("setting busy timeout: %w", err)
 	}
 
 	store := &SQLiteStore{db: db, logger: logger}
@@ -165,14 +160,19 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 
 	// The promoted timestamp has second precision. Read the fractional part
 	// from the JSON to order legacy rows updated in the same second.
+	// Keep legacy approval holds reserved against new work while allowing
+	// them to reclaim capacity one at a time.
 	result, err := executor.ExecContext(ctx, `
 		WITH active AS (
 			SELECT ticket_id, idempotency_key, content_json FROM task_runs AS run
 			WHERE id != ? AND state NOT IN ('Succeeded', 'TimedOut')
 			  AND (state != 'Failed' OR json_extract(content_json, '$.retry_count') < json_extract(content_json, '$.max_retries'))
 			  AND json_extract(content_json, '$.shadow') IS NOT 1
+			  AND NOT (? = 'NeedsHuman' AND state = 'NeedsHuman'
+			           AND COALESCE(json_extract(content_json, '$.approval_gate_type'), '') IN ('continuation', 'pre_merge')
+			           AND json_extract(content_json, '$.claimed') IS NOT 1)
 			  AND (state NOT IN ('Queued', 'NeedsHuman') OR json_extract(content_json, '$.claimed') = 1
-			       OR (json_extract(content_json, '$.review_pr_url') != '' AND job_name != ''))
+			       OR (job_name != '' AND (state = 'NeedsHuman' OR json_extract(content_json, '$.review_pr_url') != '')))
 			  AND (NULLIF(json_extract(content_json, '$.tournament_id'), '') IS NOT NULL OR id = (
 				SELECT latest.id FROM task_runs AS latest
 				WHERE latest.idempotency_key = run.idempotency_key
@@ -205,7 +205,7 @@ func claimTaskRun(ctx context.Context, executor taskRunExecutor, tr *TaskRun, ma
 		WHERE task_runs.state = 'NeedsHuman' AND excluded.state = 'NeedsHuman'
 		  AND task_runs.ticket_id = excluded.ticket_id
 		  AND task_runs.idempotency_key = excluded.idempotency_key`,
-		tr.ID, tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
+		tr.ID, string(tr.State), tr.ID, tr.IdempotencyKey, tr.TicketID, string(tr.State), tr.JobName, string(content),
 		tr.CreatedAt.UTC().Format(time.RFC3339), tr.UpdatedAt.UTC().Format(time.RFC3339),
 		maxActive, tr.UseCase, tr.UseCase, tr.IdempotencyKey, storyID(tr), tr.ConcurrencyKey, tr.ConcurrencyKey)
 	if err != nil {

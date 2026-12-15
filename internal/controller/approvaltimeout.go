@@ -29,7 +29,9 @@ func (r *Reconciler) failUnansweredApproval(ctx context.Context, tr *taskrun.Tas
 	threadRef := tr.NotificationThreadRef
 	r.mu.Unlock()
 
-	_ = r.saveFailedRun(ctx, tr)
+	saveCtx, cancel := context.WithTimeout(ctx, r.approvalCleanupTimeoutOrDefault())
+	_ = r.saveFailedRun(saveCtx, tr)
+	cancel()
 	metrics.TaskRunsTotal.WithLabelValues(string(taskrun.StateFailed)).Inc()
 	// Only a pre_merge run still counts as an active job.
 	if gateType == "pre_merge" {

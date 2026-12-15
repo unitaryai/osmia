@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -399,5 +400,41 @@ func TestReleaseFromLegacyOriginWaitsForUseCase(t *testing.T) {
 			assert.Equal(t, "shared", run.ConcurrencyKey)
 		}
 	}
+	assert.Equal(t, 1, f.releaseCreateCount())
+}
+
+func TestMergeReleaseTrainAdvancesWhenLegacyStoryIsDeleted(t *testing.T) {
+	ctx := t.Context()
+	f := newReleaseFixture(t)
+	f.cfg.Concurrency.KeyFrom = &config.ConcurrencyKeySource{CustomField: "Use Case"}
+	store := f.openStore()
+	newest := saveObservedReleaseOrigin(t, store)
+	older := *newest
+	older.ID, older.IdempotencyKey, older.TicketID = "older", "older", "41"
+	older.ConcurrencyKey = "shared"
+	older.ObservedMerge = &taskrun.ObservedMerge{SHA: "older-sha", MergedAt: releaseAttemptFinish.Add(-time.Minute)}
+	require.NoError(t, store.Save(ctx, &older))
+	status := http.StatusServiceUnavailable
+	backend := recoveryKeyLookup{newMockTicketing(nil), func(context.Context) error {
+		return ticketing.HTTPStatusError(status)
+	}}
+	r := NewReconciler(f.cfg, testLogger(), WithTaskRunStore(store), WithK8sClient(f.kube),
+		WithNamespace(releaseNamespace), WithJobBuilder(jobbuilder.NewJobBuilder(releaseNamespace)), WithTicketing(backend))
+	destination := newest.VerifiedMergeRequest.Destination()
+
+	require.ErrorIs(t, r.reconcileMergeReleaseTrain(ctx, destination), ticketing.HTTPStatusError(status))
+	assert.Zero(t, f.releaseCreateCount())
+	saved, err := store.Get(ctx, newest.ID)
+	require.NoError(t, err)
+	require.Equal(t, taskrun.MergeReleasePending, saved.MergeReleaseWatch)
+
+	status = http.StatusNotFound
+	require.NoError(t, r.reconcileMergeReleaseTrain(ctx, destination))
+	saved, err = store.Get(ctx, newest.ID)
+	require.NoError(t, err)
+	assert.Equal(t, taskrun.MergeReleaseClosed, saved.MergeReleaseWatch)
+	runs, err := store.ListByTicketID(ctx, older.TicketID)
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
 	assert.Equal(t, 1, f.releaseCreateCount())
 }

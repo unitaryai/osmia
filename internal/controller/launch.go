@@ -14,6 +14,7 @@ import (
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 	"github.com/unitaryai/osmia/internal/metrics"
 	"github.com/unitaryai/osmia/internal/taskrun"
+	"github.com/unitaryai/osmia/internal/usecase"
 	"github.com/unitaryai/osmia/pkg/engine"
 	"github.com/unitaryai/osmia/pkg/engine/command"
 )
@@ -58,9 +59,7 @@ type launchSpec struct {
 	EngineConfig engine.EngineConfig
 
 	// OnLaunched runs after recording metrics and before starting the stream reader.
-	// Ticketing supplies a closure that calls MarkInProgress and logs
-	// (but does not return) any error; incident triage has no
-	// equivalent step and leaves this nil.
+	// Ticketing uses it to send the initial progress update.
 	OnLaunched func(ctx context.Context)
 
 	// LogMessage and LogFields describe the per-flow "job created" log
@@ -243,6 +242,9 @@ func (r *Reconciler) launchTaskRun(ctx context.Context, spec launchSpec) (*taskr
 	}
 	tr.JobName = job.Name
 	tr.EngineChain = spec.EngineChain
+	if !tr.Shadow && useCaseFor(tr) == usecase.NameTicketing {
+		r.queueStoryProgress(tr)
+	}
 	format, emitsStream := r.streamFormatFor(spec.EngineName)
 	needsFinalResult := emitsStream && format.FinalResult
 

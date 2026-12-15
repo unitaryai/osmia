@@ -509,45 +509,16 @@ func main() {
 	}
 
 	// --- SCM backend(s) ---
-	// Multi-backend router takes precedence over the legacy single-backend config.
-	var scmRouter *scmrouter.Router
-	var scmBackend scmPkg.Backend
-	if len(cfg.SCM.Backends) > 0 {
-		var entries []scmrouter.Entry
-		for _, be := range cfg.SCM.Backends {
-			beCfg := &config.Config{SCM: config.SCMConfig{Backend: be.Backend, Config: be.Config}}
-			backend, beErr := initSCMBackend(beCfg, k8sClient, *namespace, logger)
-			if beErr != nil {
-				logger.Warn("failed to initialise SCM backend in router, skipping",
-					"backend", be.Backend,
-					"match", be.Match,
-					"error", beErr,
-				)
-				continue
-			}
-			entries = append(entries, scmrouter.Entry{Match: be.Match, Backend: backend})
-			logger.Info("SCM backend registered in router",
-				"backend", be.Backend,
-				"match", be.Match,
-			)
-		}
-		if len(entries) > 0 {
-			scmRouter = scmrouter.NewRouter(entries...)
-			opts = append(opts, controller.WithSCMRouter(scmRouter))
-			logger.Info("SCM router initialised", "backend_count", len(entries))
-		}
-	} else if cfg.SCM.Backend != "" {
-		var scmErr error
-		scmBackend, scmErr = initSCMBackend(cfg, k8sClient, *namespace, logger)
-		if scmErr != nil {
-			logger.Warn("failed to initialise SCM backend, continuing without",
-				"backend", cfg.SCM.Backend,
-				"error", scmErr,
-			)
-		} else {
-			opts = append(opts, controller.WithSCMBackend(scmBackend))
-			logger.Info("SCM backend initialised", "backend", cfg.SCM.Backend)
-		}
+	scmRouter, scmBackend, scmErr := initSCM(cfg, k8sClient, *namespace, logger)
+	if scmErr != nil {
+		logger.Error("failed to initialise SCM for merge releases", "error", scmErr)
+		os.Exit(1)
+	}
+	if scmRouter != nil {
+		opts = append(opts, controller.WithSCMRouter(scmRouter))
+	}
+	if scmBackend != nil {
+		opts = append(opts, controller.WithSCMBackend(scmBackend))
 	}
 
 	// --- Review backend (non-critical) ---
@@ -1475,6 +1446,60 @@ func initApprovalBackend(cfg *config.Config, k8sClient kubernetes.Interface, nam
 	default:
 		return nil, fmt.Errorf("unsupported approval backend %q", cfg.Approval.Backend)
 	}
+}
+
+func initSCM(cfg *config.Config, k8sClient kubernetes.Interface, namespace string, logger *slog.Logger) (*scmrouter.Router, scmPkg.Backend, error) {
+	// Multi-backend router takes precedence over the legacy single-backend config.
+	if len(cfg.SCM.Backends) > 0 {
+		var entries []scmrouter.Entry
+		for _, be := range cfg.SCM.Backends {
+			beCfg := &config.Config{SCM: config.SCMConfig{Backend: be.Backend, Config: be.Config}}
+			backend, beErr := initSCMBackend(beCfg, k8sClient, namespace, logger)
+			if beErr != nil {
+				if cfg.MergeRelease.Enabled {
+					return nil, nil, fmt.Errorf("initialising SCM backend %q for match %q: %w", be.Backend, be.Match, beErr)
+				}
+				logger.Warn("failed to initialise SCM backend in router, skipping",
+					"backend", be.Backend,
+					"match", be.Match,
+					"error", beErr,
+				)
+				continue
+			}
+			entries = append(entries, scmrouter.Entry{Match: be.Match, Backend: backend})
+			logger.Info("SCM backend registered in router",
+				"backend", be.Backend,
+				"match", be.Match,
+			)
+		}
+		if len(entries) > 0 {
+			router := scmrouter.NewRouter(entries...)
+			logger.Info("SCM router initialised", "backend_count", len(entries))
+			return router, nil, nil
+		}
+		return nil, nil, nil
+	}
+
+	if cfg.SCM.Backend == "" {
+		if cfg.MergeRelease.Enabled {
+			return nil, nil, errors.New("merge_release.enabled requires scm.backend or scm.backends")
+		}
+		return nil, nil, nil
+	}
+
+	backend, err := initSCMBackend(cfg, k8sClient, namespace, logger)
+	if err != nil {
+		if cfg.MergeRelease.Enabled {
+			return nil, nil, fmt.Errorf("initialising SCM backend %q: %w", cfg.SCM.Backend, err)
+		}
+		logger.Warn("failed to initialise SCM backend, continuing without",
+			"backend", cfg.SCM.Backend,
+			"error", err,
+		)
+		return nil, nil, nil
+	}
+	logger.Info("SCM backend initialised", "backend", cfg.SCM.Backend)
+	return nil, backend, nil
 }
 
 // initSCMBackend creates and returns an SCM backend from the controller

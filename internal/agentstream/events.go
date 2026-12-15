@@ -71,6 +71,7 @@ type ResultEvent struct {
 	Summary         string `json:"summary"`
 	MergeRequestURL string `json:"merge_request_url,omitempty"`
 	BranchName      string `json:"branch_name,omitempty"`
+	HeadSHA         string `json:"head_sha,omitempty"`
 	TestsPassed     int    `json:"tests_passed,omitempty"`
 	TestsFailed     int    `json:"tests_failed,omitempty"`
 	TestsAdded      int    `json:"tests_added,omitempty"`

@@ -58,7 +58,7 @@ func eventSize(ev *agentstream.StreamEvent) int {
 	case *agentstream.ContentDeltaEvent:
 		size += len(p.Content) + len(p.Role)
 	case *agentstream.ResultEvent:
-		size += len(p.Summary) + len(p.MergeRequestURL) + len(p.BranchName) +
+		size += len(p.Summary) + len(p.MergeRequestURL) + len(p.BranchName) + len(p.HeadSHA) +
 			len(p.RawResult) + len(p.RawStructured) + len(p.RawLine)
 	case *agentstream.SystemEvent:
 		size += len(p.SessionID) + len(p.Subtype)

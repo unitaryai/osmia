@@ -24,6 +24,8 @@ import (
 
 var mergeRequestPath = regexp.MustCompile(`^(/(?:[\w.-]+/[\w.-]+/pull|(?:[\w.-]+/)+[\w.-]+/-/merge_requests))/([1-9][0-9]*)/?$`)
 
+var fullCommitSHA = regexp.MustCompile(`(?i)^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
 type mergeReleaseCandidate struct {
 	requestURL string
 	number     int
@@ -35,7 +37,7 @@ func (r *Reconciler) mergeReleaseCandidate(tr *taskrun.TaskRun) (mergeReleaseCan
 	if result == nil || !result.Success || result.MergeRequestURL == "" {
 		return mergeReleaseCandidate{}, fmt.Errorf("the current attempt returned no successful merge request result")
 	}
-	if tr.TicketID == "" || result.BranchName != r.branchPrefix()+tr.TicketID {
+	if tr.TicketID == "" || !r.isTicketBranch(result.BranchName, tr.TicketID) {
 		return mergeReleaseCandidate{}, fmt.Errorf("the current attempt did not report the branch for this ticket")
 	}
 	if tr.AttemptStartedAt == nil || tr.AttemptStartedAt.IsZero() {
@@ -50,6 +52,26 @@ func (r *Reconciler) mergeReleaseCandidate(tr *taskrun.TaskRun) (mergeReleaseCan
 		return mergeReleaseCandidate{}, fmt.Errorf("the reported request belongs to another repository")
 	}
 	return mergeReleaseCandidate{requestURL: requestURL, number: number, repo: ticketRepo}, nil
+}
+
+// isTicketBranch reports whether branch is the ticket's branch, or a re-run's numbered branch for it.
+// Only an all-digit ticket ID gets numbered branches: "T-1-2" would also be ticket T-1-2's own branch.
+// Shortcut, GitHub and GitLab IDs are bare integers; a generic webhook or local seed could still name
+// both "5" and "5-2", which the author and creation-time checks then have to separate.
+func (r *Reconciler) isTicketBranch(branch, ticketID string) bool {
+	base := r.branchPrefix() + ticketID
+	if branch == base {
+		return true
+	}
+	if !isDigits(ticketID) {
+		return false
+	}
+	attempt, ok := strings.CutPrefix(branch, base+"-")
+	return ok && isDigits(attempt)
+}
+
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
 var errMergeVerificationPending = errors.New("merge release verification pending")
@@ -101,8 +123,10 @@ func (r *Reconciler) verifyMergeReleaseOrigin(ctx context.Context, tr *taskrun.T
 	if !slices.Contains(r.config.MergeRelease.AllowedAuthors, status.Author) {
 		return nil, fmt.Errorf("the scm request author is not allowed")
 	}
-	if status.CreatedAt.IsZero() || status.CreatedAt.Before(*tr.AttemptStartedAt) ||
-		status.CreatedAt.After(tr.AttemptFinishedAt.Add(mergeRequestClockSkew)) {
+	head := tr.Result.HeadSHA
+	if status.CreatedAt.IsZero() || status.CreatedAt.After(tr.AttemptFinishedAt.Add(mergeRequestClockSkew)) ||
+		(status.CreatedAt.Before(*tr.AttemptStartedAt) &&
+			(!fullCommitSHA.MatchString(head) || !strings.EqualFold(head, status.HeadSHA))) {
 		return nil, fmt.Errorf("the scm request was not created during this attempt")
 	}
 	if status.BaseBranch != r.config.MergeRelease.TargetBranch {

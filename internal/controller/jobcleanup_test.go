@@ -17,16 +17,34 @@ import (
 func TestReconcileCleansUpSettledTaskRunJobs(t *testing.T) {
 	tests := []struct {
 		name      string
-		state     taskrun.State
+		run       taskrun.TaskRun
 		condition batchv1.JobConditionType
 		wantTTL   bool
 	}{
-		{"completed", taskrun.StateSucceeded, batchv1.JobComplete, true},
-		{"failed", taskrun.StateFailed, batchv1.JobFailed, true},
-		{"outcome awaiting recovery", taskrun.StateRunning, batchv1.JobComplete, false},
-		{"outcome awaiting approval", taskrun.StateNeedsHuman, batchv1.JobComplete, false},
-		{"active job", taskrun.StateSucceeded, "", false},
-		{"unknown task run", "", batchv1.JobComplete, false},
+		{"completed", taskrun.TaskRun{State: taskrun.StateSucceeded}, batchv1.JobComplete, true},
+		{"failed", taskrun.TaskRun{State: taskrun.StateFailed}, batchv1.JobFailed, true},
+		{"outcome awaiting recovery", taskrun.TaskRun{State: taskrun.StateRunning}, batchv1.JobComplete, false},
+		{"outcome awaiting approval", taskrun.TaskRun{State: taskrun.StateNeedsHuman}, batchv1.JobComplete, false},
+		{"active job", taskrun.TaskRun{State: taskrun.StateSucceeded}, "", false},
+		{"unknown task run", taskrun.TaskRun{}, batchv1.JobComplete, false},
+		{
+			name:      "pending job",
+			run:       taskrun.TaskRun{State: taskrun.StateSucceeded, PendingJobName: "osmia-tr-1-retry"},
+			condition: batchv1.JobComplete,
+		},
+		{
+			name:      "pending merge verification",
+			run:       taskrun.TaskRun{State: taskrun.StateSucceeded, MergeVerificationURL: "https://example.com/merge-requests/1"},
+			condition: batchv1.JobComplete,
+		},
+		{
+			name: "pending release job finaliser",
+			run: taskrun.TaskRun{
+				State:        taskrun.StateSucceeded,
+				MergeRelease: &taskrun.MergeRelease{JobFinalizerPending: true},
+			},
+			condition: batchv1.JobComplete,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -40,8 +58,11 @@ func TestReconcileCleansUpSettledTaskRunJobs(t *testing.T) {
 			}
 			kube := fake.NewSimpleClientset(job)
 			store := taskrun.NewMemoryStore()
-			if tt.state != "" {
-				require.NoError(t, store.Save(ctx, &taskrun.TaskRun{ID: "tr-1", JobName: job.Name, State: tt.state}))
+			if tt.run.State != "" {
+				run := tt.run
+				run.ID = "tr-1"
+				run.JobName = job.Name
+				require.NoError(t, store.Save(ctx, &run))
 			}
 			r := NewReconciler(&config.Config{}, slog.Default(), WithK8sClient(kube),
 				WithNamespace(job.Namespace), WithTaskRunStore(store), WithTicketing(newMockTicketing(nil)))

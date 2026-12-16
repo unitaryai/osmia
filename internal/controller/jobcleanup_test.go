@@ -7,7 +7,9 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/unitaryai/osmia/internal/config"
 	"github.com/unitaryai/osmia/internal/jobbuilder"
@@ -57,6 +59,20 @@ func TestReconcileCleansUpSettledTaskRunJobs(t *testing.T) {
 				"app":                     "osmia-agent",
 			}
 			kube := fake.NewSimpleClientset(job)
+			if tt.wantTTL {
+				kube.PrependReactor("list", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
+					tracker := kube.Tracker()
+					resource := action.GetResource()
+					snapshot, err := tracker.List(resource, batchv1.SchemeGroupVersion.WithKind("Job"), job.Namespace)
+					require.NoError(t, err)
+
+					// Simulate a label added after cleanup has read the Job.
+					updated := job.DeepCopy()
+					updated.Labels["updated-after-list"] = "true"
+					require.NoError(t, tracker.Update(resource, updated, job.Namespace))
+					return true, snapshot, nil
+				})
+			}
 			store := taskrun.NewMemoryStore()
 			if tt.run.State != "" {
 				run := tt.run
@@ -68,12 +84,18 @@ func TestReconcileCleansUpSettledTaskRunJobs(t *testing.T) {
 				WithNamespace(job.Namespace), WithTaskRunStore(store), WithTicketing(newMockTicketing(nil)))
 
 			require.NoError(t, r.reconcileOnce(ctx))
+			for _, action := range kube.Actions() {
+				require.False(t, action.Matches("list", "jobs"), "normal reconciliation scanned Jobs for cleanup")
+			}
+
+			r.cleanupFinishedJobs(ctx)
 
 			got, err := kube.BatchV1().Jobs(job.Namespace).Get(ctx, job.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			if tt.wantTTL {
 				require.NotNil(t, got.Spec.TTLSecondsAfterFinished)
 				require.EqualValues(t, 3600, *got.Spec.TTLSecondsAfterFinished)
+				require.Equal(t, "true", got.Labels["updated-after-list"])
 			} else {
 				require.Nil(t, got.Spec.TTLSecondsAfterFinished)
 			}

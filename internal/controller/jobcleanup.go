@@ -2,18 +2,24 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/unitaryai/osmia/internal/jobbuilder"
 )
 
 // finishedJobTTLSeconds keeps pod logs available for troubleshooting.
 const finishedJobTTLSeconds int32 = 3600
+
+// Keep namespace-wide Job and TaskRun scans off the regular reconcile tick.
+const finishedJobCleanupInterval = time.Minute
 
 func (r *Reconciler) cleanupFinishedJobs(ctx context.Context) {
 	if r.k8sClient == nil {
@@ -52,7 +58,7 @@ func (r *Reconciler) cleanupFinishedJobs(ctx context.Context) {
 		}
 	}
 
-	ttl := finishedJobTTLSeconds
+	patch := fmt.Appendf(nil, `{"spec":{"ttlSecondsAfterFinished":%d}}`, finishedJobTTLSeconds)
 	for i := range candidates {
 		job := &candidates[i]
 		if ctx.Err() != nil {
@@ -61,8 +67,7 @@ func (r *Reconciler) cleanupFinishedJobs(ctx context.Context) {
 		if !settled[job.Labels[jobbuilder.LabelTaskRunID]] {
 			continue
 		}
-		job.Spec.TTLSecondsAfterFinished = &ttl
-		_, err := jobs.Update(ctx, job, metav1.UpdateOptions{})
+		_, err := jobs.Patch(ctx, job.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
 			r.logger.WarnContext(ctx, "could not set cleanup ttl for finished task run job", "job", job.Name, "error", err)
 		}

@@ -655,6 +655,8 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	cleanupTicker := time.NewTicker(finishedJobCleanupInterval)
+	defer cleanupTicker.Stop()
 
 	startupComplete := false
 	for {
@@ -682,6 +684,10 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 			return ctx.Err()
 		case <-ticker.C:
 			jobsRecovered = r.tick(ctx, jobsRecovered)
+		case <-cleanupTicker.C:
+			if jobsRecovered {
+				r.cleanupFinishedJobs(ctx)
+			}
 		}
 	}
 }
@@ -723,8 +729,6 @@ func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 // reconcileOnce performs a single reconciliation cycle: poll for tickets,
 // check guard rails, create task runs, launch jobs, and check job statuses.
 func (r *Reconciler) reconcileOnce(ctx context.Context) error {
-	defer r.cleanupFinishedJobs(ctx)
-
 	// Always check running job status — this must run even when at the
 	// concurrent job limit, otherwise completed jobs are never reaped and
 	// the active count never decreases (causing permanent stall).

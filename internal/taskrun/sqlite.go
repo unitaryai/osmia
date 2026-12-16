@@ -91,7 +91,12 @@ func decodeStoredTaskRun(data []byte) (*TaskRun, error) {
 // runs auto-migration to ensure the task_runs table exists. Use ":memory:"
 // for an in-memory database (useful for tests).
 func NewSQLiteStore(ctx context.Context, path string, logger *slog.Logger) (*SQLiteStore, error) {
-	dsn := url.URL{Scheme: "file", Path: path, OmitHost: true, RawQuery: "_txlock=immediate"}
+	// Each connection must wait for the writer, including replacements opened by database/sql.
+	params := url.Values{
+		"_pragma": {"busy_timeout(5000)"},
+		"_txlock": {"immediate"},
+	}
+	dsn := url.URL{Scheme: "file", Path: path, OmitHost: true, RawQuery: params.Encode()}
 	if path == ":memory:" {
 		dsn.Path, dsn.Opaque = "", ":memory:"
 	}
@@ -110,13 +115,6 @@ func NewSQLiteStore(ctx context.Context, path string, logger *slog.Logger) (*SQL
 	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("setting wal mode: %w", err)
-	}
-
-	// Give concurrent callers a busy timeout so they queue and retry on
-	// SQLITE_BUSY rather than failing immediately.
-	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("setting busy timeout: %w", err)
 	}
 
 	store := &SQLiteStore{db: db, logger: logger}

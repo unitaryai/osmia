@@ -723,6 +723,8 @@ func (r *Reconciler) tick(ctx context.Context, jobsRecovered bool) bool {
 // reconcileOnce performs a single reconciliation cycle: poll for tickets,
 // check guard rails, create task runs, launch jobs, and check job statuses.
 func (r *Reconciler) reconcileOnce(ctx context.Context) error {
+	defer r.cleanupFinishedJobs(ctx)
+
 	// Always check running job status — this must run even when at the
 	// concurrent job limit, otherwise completed jobs are never reaped and
 	// the active count never decreases (causing permanent stall).

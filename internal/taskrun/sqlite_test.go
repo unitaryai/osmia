@@ -30,6 +30,15 @@ func newTestSQLiteStore(t *testing.T, path string) *SQLiteStore {
 	return store
 }
 
+func TestSQLiteStoreBusyTimeoutSurvivesConnectionReplacement(t *testing.T) {
+	store := newTestSQLiteStore(t, filepath.Join(t.TempDir(), "taskruns.db"))
+	store.db.SetMaxIdleConns(0)
+
+	var timeoutMillis int
+	require.NoError(t, store.db.QueryRowContext(t.Context(), "PRAGMA busy_timeout").Scan(&timeoutMillis))
+	require.Equal(t, 5000, timeoutMillis)
+}
+
 // fullyPopulatedTaskRun returns a TaskRun with every field set to a
 // non-zero value, used to verify round-trip fidelity through content_json.
 func fullyPopulatedTaskRun() *TaskRun {

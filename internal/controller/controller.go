@@ -655,6 +655,8 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	cleanupTicker := time.NewTicker(finishedJobCleanupInterval)
+	defer cleanupTicker.Stop()
 
 	startupComplete := false
 	for {
@@ -682,6 +684,10 @@ func (r *Reconciler) Run(ctx context.Context, pollInterval time.Duration) error 
 			return ctx.Err()
 		case <-ticker.C:
 			jobsRecovered = r.tick(ctx, jobsRecovered)
+		case <-cleanupTicker.C:
+			if jobsRecovered {
+				r.cleanupFinishedJobs(ctx)
+			}
 		}
 	}
 }

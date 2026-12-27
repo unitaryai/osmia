@@ -252,12 +252,12 @@ func (c *Config) Validate() error {
 		if c.CompetitiveExecution.Enabled && cfg.UsesRepositorySecrets() {
 			return fmt.Errorf("competitive_execution cannot be enabled with per_repository secret references")
 		}
-		if err := validateCommandResources("engines.command", cfg.ResourceRequests, cfg.ResourceLimits); err != nil {
+		if err := validateResources("engines.command", cfg.ResourceRequests, cfg.ResourceLimits); err != nil {
 			return err
 		}
 		for _, sidecar := range cfg.Sidecars {
 			prefix := fmt.Sprintf("engines.command.sidecars[%s]", sidecar.Name)
-			if err := validateCommandResources(prefix, sidecar.ResourceRequests, sidecar.ResourceLimits); err != nil {
+			if err := validateResources(prefix, sidecar.ResourceRequests, sidecar.ResourceLimits); err != nil {
 				return err
 			}
 		}
@@ -265,6 +265,13 @@ func (c *Config) Validate() error {
 		slices.Contains(c.Engines.FallbackEngines, command.Name) ||
 		c.IncidentTriage.Engine == command.Name {
 		return fmt.Errorf("engines.command is required when the command engine is selected")
+	}
+
+	for _, name := range []string{"claude-code", "codex", "aider", "opencode", "cline"} {
+		requests, limits := c.Engines.ResourcesFor(name)
+		if err := validateResources("engines."+name, requests, limits); err != nil {
+			return err
+		}
 	}
 
 	// Reject malformed agent pod annotations at startup. Otherwise the first
@@ -536,7 +543,7 @@ func validateCommandBackend(cfg *command.Config, backend string) error {
 	return nil
 }
 
-func validateCommandResources(prefix string, requests, limits engine.Resources) error {
+func validateResources(prefix string, requests, limits engine.Resources) error {
 	for _, setting := range []struct{ field, value string }{
 		{"resource_requests.cpu", requests.CPU},
 		{"resource_requests.memory", requests.Memory},

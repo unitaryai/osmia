@@ -207,6 +207,8 @@ config:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `image` | string | `ghcr.io/unitaryai/engine-claude-code:latest` | Container image override |
+| `resource_requests` | Resources | (none) | CPU and memory requested for the agent container |
+| `resource_limits` | Resources | (none) | CPU and memory limits for the agent container |
 | `fallback_model` | string | (none) | Model to use when the primary is overloaded (e.g. `haiku`) |
 | `append_system_prompt` | string | (none) | Extra text appended to Claude Code's system prompt |
 | `session_persistence` | SessionPersistenceConfig | disabled | Opt-in session-state persistence between retries (see [Session persistence](#session-persistence)) |
@@ -220,7 +222,8 @@ config:
 
 The Job's time limit is not set per engine. It comes from
 `guardrails.max_job_duration_minutes` and applies to every engine. CPU and
-memory requests and limits for agent pods cannot be configured yet.
+memory are set per engine with `resource_requests` and `resource_limits` (see
+[Agent CPU and memory](../getting-started/configuration.md#agent-cpu-and-memory)).
 
 #### Command
 

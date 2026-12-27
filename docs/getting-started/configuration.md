@@ -257,6 +257,23 @@ engines:
 
 See [Engine Reference](../plugins/engines.md) for the full list of Claude Code fields (skills, agent teams, tool whitelist/blacklist, JSON schema, etc.) and detailed per-engine configuration.
 
+### Agent CPU and memory
+
+By default Osmia sets no CPU or memory requests or limits on the agent container, so when a node runs short of memory the agent is usually among the first pods evicted. Set them per engine:
+
+```yaml
+engines:
+  claude-code:
+    resource_requests:
+      cpu: 500m
+      memory: 1Gi
+    resource_limits:
+      cpu: "2"
+      memory: 4Gi
+```
+
+`claude-code`, `codex`, `aider`, `opencode` and `cline` all take both settings, and every field is optional. An agent that goes over its memory limit can be killed, so leave room for the builds and tests it runs. An invalid quantity is rejected when the config is loaded at startup. With the Helm chart, set them under `config.engines`.
+
 ### Command engine
 
 ```yaml

@@ -426,11 +426,15 @@ func (r *Reconciler) modelEngineConfig(ctx context.Context, engineName string) e
 		}
 	}
 
+	requests, limits := r.config.Engines.ResourcesFor(engineName)
+
 	return engine.EngineConfig{
-		TimeoutSeconds: timeout,
-		Image:          r.config.Engines.ImageFor(engineName),
-		APIKeySecret:   apiKeySecret,
-		APIKeyKey:      apiKeyKey,
+		TimeoutSeconds:   timeout,
+		Image:            r.config.Engines.ImageFor(engineName),
+		ResourceRequests: requests,
+		ResourceLimits:   limits,
+		APIKeySecret:     apiKeySecret,
+		APIKeyKey:        apiKeyKey,
 	}
 }
 

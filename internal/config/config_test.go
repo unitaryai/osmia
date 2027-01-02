@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 func TestLoad(t *testing.T) {
@@ -1310,6 +1312,39 @@ func TestEnginesConfig_AuthFor(t *testing.T) {
 			assert.Equal(t, tt.wantOK, gotOK)
 			assert.Equal(t, tt.wantAuth, gotAuth)
 		})
+	}
+}
+
+func TestLoad_EngineResources(t *testing.T) {
+	for _, name := range []string{"claude-code", "codex", "aider", "opencode", "cline"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(`
+engines:
+  `+name+`:
+    resource_requests:
+      cpu: 500m
+      memory: 1Gi
+    resource_limits:
+      cpu: "2"
+      memory: 4Gi
+`), 0o600))
+
+			cfg, err := Load(path)
+			require.NoError(t, err)
+
+			requests, limits := cfg.Engines.ResourcesFor(name)
+			assert.Equal(t, engine.Resources{CPU: "500m", Memory: "1Gi"}, requests)
+			assert.Equal(t, engine.Resources{CPU: "2", Memory: "4Gi"}, limits)
+		})
+	}
+}
+
+func TestEnginesConfig_ResourcesForUnset(t *testing.T) {
+	for _, engines := range []*EnginesConfig{nil, {}, {ClaudeCode: &ClaudeCodeEngineConfig{}}} {
+		requests, limits := engines.ResourcesFor("claude-code")
+		assert.Empty(t, requests)
+		assert.Empty(t, limits)
 	}
 }
 

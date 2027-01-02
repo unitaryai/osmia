@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/unitaryai/osmia/pkg/engine"
 )
 
 // TestValidate_PodAnnotations pins that a malformed agent pod annotation is
@@ -29,6 +31,46 @@ func TestValidate_PodAnnotations(t *testing.T) {
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "execution.pod_annotations")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// TestValidate_EngineResources pins that a malformed quantity, or a request
+// above its limit, is rejected at startup. The job builders panic on the first
+// and Kubernetes refuses the pod for the second.
+func TestValidate_EngineResources(t *testing.T) {
+	bad := engine.Resources{Memory: "4 gigs"}
+	claudeCode := func(requests, limits engine.Resources) EnginesConfig {
+		return EnginesConfig{ClaudeCode: &ClaudeCodeEngineConfig{ResourceRequests: requests, ResourceLimits: limits}}
+	}
+	tests := []struct {
+		name    string
+		engines EnginesConfig
+		wantErr string
+	}{
+		{name: "valid", engines: EnginesConfig{ClaudeCode: &ClaudeCodeEngineConfig{ResourceLimits: engine.Resources{CPU: "2", Memory: "4Gi"}}}},
+		{name: "claude-code", engines: EnginesConfig{ClaudeCode: &ClaudeCodeEngineConfig{ResourceLimits: bad}}, wantErr: "engines.claude-code.resource_limits.memory"},
+		{name: "codex", engines: EnginesConfig{Codex: &CodexEngineConfig{ResourceRequests: bad}}, wantErr: "engines.codex.resource_requests.memory"},
+		{name: "aider", engines: EnginesConfig{Aider: &AiderEngineConfig{ResourceLimits: bad}}, wantErr: "engines.aider.resource_limits.memory"},
+		{name: "opencode", engines: EnginesConfig{OpenCode: &OpenCodeEngineConfig{ResourceLimits: bad}}, wantErr: "engines.opencode.resource_limits.memory"},
+		{name: "cline negative", engines: EnginesConfig{Cline: &ClineEngineConfig{ResourceRequests: engine.Resources{CPU: "-1"}}}, wantErr: "engines.cline.resource_requests.cpu"},
+		{name: "request only", engines: claudeCode(engine.Resources{CPU: "4", Memory: "8Gi"}, engine.Resources{})},
+		{name: "request equal to limit", engines: claudeCode(engine.Resources{CPU: "1000m", Memory: "1Gi"}, engine.Resources{CPU: "1", Memory: "1024Mi"})},
+		{name: "cpu request above limit", engines: claudeCode(engine.Resources{CPU: "1500m"}, engine.Resources{CPU: "1"}), wantErr: "engines.claude-code.resource_requests.cpu"},
+		{name: "memory request above limit", engines: claudeCode(engine.Resources{Memory: "4Gi"}, engine.Resources{Memory: "2Gi"}), wantErr: "engines.claude-code.resource_requests.memory"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Engines: tt.engines}
+
+			err := cfg.Validate()
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			assert.NoError(t, err)

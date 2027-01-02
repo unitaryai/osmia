@@ -536,19 +536,54 @@ func (e *EnginesConfig) AuthFor(engineName string) (AuthConfig, bool) {
 	return AuthConfig{}, false
 }
 
+// ResourcesFor returns the configured CPU and memory requests and limits for
+// the named engine. Both are empty when the engine sets none.
+func (e *EnginesConfig) ResourcesFor(engineName string) (requests, limits engine.Resources) {
+	if e == nil {
+		return engine.Resources{}, engine.Resources{}
+	}
+	switch engineName {
+	case "claude-code":
+		if e.ClaudeCode != nil {
+			return e.ClaudeCode.ResourceRequests, e.ClaudeCode.ResourceLimits
+		}
+	case "codex":
+		if e.Codex != nil {
+			return e.Codex.ResourceRequests, e.Codex.ResourceLimits
+		}
+	case "aider":
+		if e.Aider != nil {
+			return e.Aider.ResourceRequests, e.Aider.ResourceLimits
+		}
+	case "opencode":
+		if e.OpenCode != nil {
+			return e.OpenCode.ResourceRequests, e.OpenCode.ResourceLimits
+		}
+	case "cline":
+		if e.Cline != nil {
+			return e.Cline.ResourceRequests, e.Cline.ResourceLimits
+		}
+	}
+	return engine.Resources{}, engine.Resources{}
+}
+
 // OpenCodeEngineConfig holds OpenCode-specific engine settings.
 type OpenCodeEngineConfig struct {
-	Image    string     `yaml:"image,omitempty"`
-	Auth     AuthConfig `yaml:"auth"`
-	Provider string     `yaml:"provider,omitempty"` // "anthropic", "openai", "google"
+	Image            string           `yaml:"image,omitempty"`
+	Auth             AuthConfig       `yaml:"auth"`
+	Provider         string           `yaml:"provider,omitempty"` // "anthropic", "openai", "google"
+	ResourceRequests engine.Resources `yaml:"resource_requests,omitempty"`
+	ResourceLimits   engine.Resources `yaml:"resource_limits,omitempty"`
 }
 
 // ClineEngineConfig holds Cline-specific engine settings.
 type ClineEngineConfig struct {
-	Image      string     `yaml:"image,omitempty"`
-	Auth       AuthConfig `yaml:"auth"`
-	Provider   string     `yaml:"provider,omitempty"` // "anthropic", "openai", "google", "bedrock"
-	MCPEnabled bool       `yaml:"mcp_enabled,omitempty"`
+	Image            string           `yaml:"image,omitempty"`
+	Auth             AuthConfig       `yaml:"auth"`
+	Provider         string           `yaml:"provider,omitempty"` // "anthropic", "openai", "google", "bedrock"
+	MCPEnabled       bool             `yaml:"mcp_enabled,omitempty"`
+	ResourceRequests engine.Resources `yaml:"resource_requests,omitempty"`
+	ResourceLimits   engine.Resources `yaml:"resource_limits,omitempty"`
 }
 
 // SkillConfig defines a custom skill to make available to the Claude Code agent.
@@ -705,6 +740,9 @@ type SessionPersistenceConfig struct {
 type ClaudeCodeEngineConfig struct {
 	Image string     `yaml:"image,omitempty"`
 	Auth  AuthConfig `yaml:"auth"`
+	// ResourceRequests and ResourceLimits set the CPU and memory of the agent container.
+	ResourceRequests engine.Resources `yaml:"resource_requests,omitempty"`
+	ResourceLimits   engine.Resources `yaml:"resource_limits,omitempty"`
 	// AgentTeams enables Claude Code's experimental agent teams feature,
 	// which spawns multiple independent Claude Code instances that collaborate
 	// via shared task lists and inter-agent messaging.
@@ -765,14 +803,18 @@ type ClaudeCodeModels struct {
 
 // CodexEngineConfig holds OpenAI Codex-specific engine settings.
 type CodexEngineConfig struct {
-	Image string     `yaml:"image,omitempty"`
-	Auth  AuthConfig `yaml:"auth"`
+	Image            string           `yaml:"image,omitempty"`
+	Auth             AuthConfig       `yaml:"auth"`
+	ResourceRequests engine.Resources `yaml:"resource_requests,omitempty"`
+	ResourceLimits   engine.Resources `yaml:"resource_limits,omitempty"`
 }
 
 // AiderEngineConfig holds Aider-specific engine settings.
 type AiderEngineConfig struct {
-	Image string     `yaml:"image,omitempty"`
-	Auth  AuthConfig `yaml:"auth"`
+	Image            string           `yaml:"image,omitempty"`
+	Auth             AuthConfig       `yaml:"auth"`
+	ResourceRequests engine.Resources `yaml:"resource_requests,omitempty"`
+	ResourceLimits   engine.Resources `yaml:"resource_limits,omitempty"`
 }
 
 // AuthMethodBedrock is the auth method that makes Claude Code call Amazon

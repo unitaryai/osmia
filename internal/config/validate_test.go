@@ -38,10 +38,14 @@ func TestValidate_PodAnnotations(t *testing.T) {
 	}
 }
 
-// TestValidate_EngineResources pins that a malformed quantity is rejected at
-// startup, because the job builders panic on one.
+// TestValidate_EngineResources pins that a malformed quantity, or a request
+// above its limit, is rejected at startup. The job builders panic on the first
+// and Kubernetes refuses the pod for the second.
 func TestValidate_EngineResources(t *testing.T) {
 	bad := engine.Resources{Memory: "4 gigs"}
+	claudeCode := func(requests, limits engine.Resources) EnginesConfig {
+		return EnginesConfig{ClaudeCode: &ClaudeCodeEngineConfig{ResourceRequests: requests, ResourceLimits: limits}}
+	}
 	tests := []struct {
 		name    string
 		engines EnginesConfig
@@ -53,6 +57,10 @@ func TestValidate_EngineResources(t *testing.T) {
 		{name: "aider", engines: EnginesConfig{Aider: &AiderEngineConfig{ResourceLimits: bad}}, wantErr: "engines.aider.resource_limits.memory"},
 		{name: "opencode", engines: EnginesConfig{OpenCode: &OpenCodeEngineConfig{ResourceLimits: bad}}, wantErr: "engines.opencode.resource_limits.memory"},
 		{name: "cline negative", engines: EnginesConfig{Cline: &ClineEngineConfig{ResourceRequests: engine.Resources{CPU: "-1"}}}, wantErr: "engines.cline.resource_requests.cpu"},
+		{name: "request only", engines: claudeCode(engine.Resources{CPU: "4", Memory: "8Gi"}, engine.Resources{})},
+		{name: "request equal to limit", engines: claudeCode(engine.Resources{CPU: "1000m", Memory: "1Gi"}, engine.Resources{CPU: "1", Memory: "1024Mi"})},
+		{name: "cpu request above limit", engines: claudeCode(engine.Resources{CPU: "1500m"}, engine.Resources{CPU: "1"}), wantErr: "engines.claude-code.resource_requests.cpu"},
+		{name: "memory request above limit", engines: claudeCode(engine.Resources{Memory: "4Gi"}, engine.Resources{Memory: "2Gi"}), wantErr: "engines.claude-code.resource_requests.memory"},
 	}
 
 	for _, tt := range tests {

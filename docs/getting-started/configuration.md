@@ -272,7 +272,7 @@ engines:
       memory: 4Gi
 ```
 
-`claude-code`, `codex`, `aider`, `opencode` and `cline` all take both settings, and every field is optional. An agent that goes over its memory limit can be killed, so leave room for the builds and tests it runs. An invalid quantity is rejected when the config is loaded at startup. With the Helm chart, set them under `config.engines`.
+`claude-code`, `codex`, `aider`, `opencode` and `cline` all take both settings, and every field is optional. An agent that goes over its memory limit can be killed, so leave room for the builds and tests it runs. An invalid quantity, or a request above its limit, is rejected when the config is loaded at startup. With the Helm chart, set them under `config.engines`.
 
 ### Command engine
 

@@ -558,5 +558,19 @@ func validateResources(prefix string, requests, limits engine.Resources) error {
 			return fmt.Errorf("%s.%s must be a non-negative resource quantity", prefix, setting.field)
 		}
 	}
+
+	// Kubernetes rejects a pod whose request is above its limit.
+	for _, pair := range []struct{ field, request, limit string }{
+		{"cpu", requests.CPU, limits.CPU},
+		{"memory", requests.Memory, limits.Memory},
+	} {
+		if pair.request == "" || pair.limit == "" {
+			continue
+		}
+		request, limit := resource.MustParse(pair.request), resource.MustParse(pair.limit)
+		if request.Cmp(limit) > 0 {
+			return fmt.Errorf("%s.resource_requests.%s must not exceed resource_limits.%s", prefix, pair.field, pair.field)
+		}
+	}
 	return nil
 }
